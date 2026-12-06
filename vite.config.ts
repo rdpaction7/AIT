@@ -25,6 +25,22 @@ export default defineConfig(() => {
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
             fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
           }
+
+          // Generate static HTML route entries for SPA hosts like Vercel
+          const indexPath = path.resolve(distDir, 'index.html');
+          if (fs.existsSync(indexPath)) {
+            const indexHtml = fs.readFileSync(indexPath, 'utf8');
+
+            const privacyDir = path.resolve(distDir, 'privacy');
+            fs.mkdirSync(privacyDir, {recursive: true});
+            fs.writeFileSync(path.resolve(privacyDir, 'index.html'), indexHtml, 'utf8');
+            fs.writeFileSync(path.resolve(distDir, 'privacy.html'), indexHtml, 'utf8');
+
+            const termsDir = path.resolve(distDir, 'terms');
+            fs.mkdirSync(termsDir, {recursive: true});
+            fs.writeFileSync(path.resolve(termsDir, 'index.html'), indexHtml, 'utf8');
+            fs.writeFileSync(path.resolve(distDir, 'terms.html'), indexHtml, 'utf8');
+          }
         },
       },
     ],
