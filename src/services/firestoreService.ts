@@ -15,7 +15,7 @@ import {
 import { getDownloadURL, ref, uploadBytes } from 'firebase/storage';
 import type { User } from 'firebase/auth';
 import {
-  ADMIN_EMAIL,
+  ADMIN_EMAILS,
   db,
   handleFirestoreError,
   OperationType,
@@ -56,7 +56,7 @@ export const DEFAULT_PREFERENCES: UserPreferences = {
 };
 
 export function isVerifiedAdminEmail(user: User | null): boolean {
-  return Boolean(user && user.emailVerified && user.email === ADMIN_EMAIL);
+  return Boolean(user && user.emailVerified && user.email && ADMIN_EMAILS.includes(user.email));
 }
 
 // --- Media Catalog ---

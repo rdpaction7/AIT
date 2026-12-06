@@ -4,7 +4,8 @@ import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
 import { getStorage } from 'firebase/storage';
 import firebaseConfig from '../../firebase-applet-config.json';
 
-export const ADMIN_EMAIL = 'tanishqlalwani202@gmail.com';
+export const ADMIN_EMAIL = 'sapnalalwani0000@gmail.com';
+export const ADMIN_EMAILS = ['sapnalalwani0000@gmail.com', 'tanishqlalwani202@gmail.com'];
 
 const app = initializeApp(firebaseConfig);
 
