@@ -1,0 +1,23 @@
+# Security Specification — AIT (Alive Internet Theory)
+
+## 1. Data Invariants
+1. **Admin Authority**: Only the verified email `tanishqlalwani202@gmail.com` (`request.auth.token.email_verified == true`) has admin write permissions over `/media`, `/media/{mediaId}/episodes`, `/categories`, `/external_sources`, `/homepage_config`, and user management fields (`status`, `role`) on `/users`.
+2. **PII Isolation**: User profiles (`/users/{userId}`) contain email addresses and are strictly readable only by the owning user (`request.auth.uid == userId`) or the verified admin. Unauthenticated or non-owner `get` or `list` requests are denied.
+3. **Self-Assigned Role Prevention**: On `/users/{userId}` creation, `role` MUST be `'member'` and `status` MUST be `'active'`, and `uid` MUST match `request.auth.uid`. Users cannot escalate their own `role` or `status`.
+4. **Private Subcollections**: `/users/{userId}/library`, `/users/{userId}/search_history`, and `/users/{userId}/integrations` are strictly owner-only (`request.auth.uid == userId`).
+5. **Immutable Audit Fields & Server Timestamps**: `createdAt` is equal to `request.time` on creation and immutable on update; `updatedAt` equals `request.time` on creation and update.
+6. **Bounded Fields & Path Hardening**: Every document ID path variable matches `^[a-zA-Z0-9_\-]+$` and `<= 128` chars. Every string field and array field has explicit length/size bounds.
+
+## 2. The "Dirty Dozen" Payloads (Expected `PERMISSION_DENIED`)
+1. **Unauthenticated Media Create**: Anonymous user attempts `POST /media/test1` -> DENIED.
+2. **Non-Admin Media Create**: Signed-in member (`other@example.com`) attempts `POST /media/test2` -> DENIED.
+3. **Spoofed Unverified Admin Email**: User with `email: 'tanishqlalwani202@gmail.com'` and `email_verified: false` attempts `POST /media/test3` -> DENIED.
+4. **Shadow Field Injection on Media**: Admin attempts `POST /media/test4` with extra ghost field `isVerified: true` -> DENIED.
+5. **Self-Escalation on User Registration**: New user attempts `POST /users/{uid}` with `role: 'admin'` -> DENIED.
+6. **PII Cross-Read**: Signed-in user A attempts `GET /users/{userB}` -> DENIED.
+7. **PII Collection Scrape**: Non-admin user attempts `LIST /users` -> DENIED.
+8. **Role Tampering on Profile Update**: User A attempts `UPDATE /users/{uid}` changing `role` or `status` -> DENIED.
+9. **View Count Tampering**: User A attempts `UPDATE /media/{id}` changing `viewCount` by `+100` or modifying `title` -> DENIED.
+10. **ID Poisoning**: User attempts `POST /users/{uid}/library/<1500-char-id>` -> DENIED.
+11. **Oversized Description / Payload Exhaustion**: Admin attempts `POST /media/test11` with 10,000-character description -> DENIED.
+12. **Client Timestamp Spoofing**: User attempts `POST /users/{uid}/search_history/s1` with backdated `createdAt` -> DENIED.

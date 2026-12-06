@@ -1,0 +1,467 @@
+{
+  "entities": {
+    "MediaItem": {
+      "title": "MediaItem",
+      "description": "A catalog item representing a movie, TV show, anime, music track, educational course, or PDF document.",
+      "type": "object",
+      "properties": {
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "Display title of the media item."
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 3000,
+          "description": "Synopsis or description of the media item."
+        },
+        "category": {
+          "type": "string",
+          "enum": ["movie", "tv_show", "anime", "music", "course", "pdf"],
+          "description": "Primary media category."
+        },
+        "genres": {
+          "type": "array",
+          "description": "Bounded list of up to 10 genre tags."
+        },
+        "releaseYear": {
+          "type": "number",
+          "description": "Optional release year."
+        },
+        "thumbnailUrl": {
+          "type": "string",
+          "maxLength": 2048,
+          "description": "Cover or poster image URL."
+        },
+        "sourceType": {
+          "type": "string",
+          "enum": ["direct", "embed", "pdf", "jellyfin"],
+          "description": "Playback or document rendering mode."
+        },
+        "mediaUrl": {
+          "type": "string",
+          "maxLength": 2048,
+          "description": "Direct media or PDF URL."
+        },
+        "embedUrl": {
+          "type": "string",
+          "maxLength": 2048,
+          "description": "Authorized external embed URL."
+        },
+        "subtitleUrl": {
+          "type": "string",
+          "maxLength": 2048,
+          "description": "Optional WebVTT subtitle track URL."
+        },
+        "durationSeconds": {
+          "type": "number",
+          "description": "Optional duration in seconds."
+        },
+        "authorOrCreator": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Artist, instructor, studio, or author."
+        },
+        "featured": {
+          "type": "boolean",
+          "description": "Whether item is featured on homepage."
+        },
+        "viewCount": {
+          "type": "number",
+          "description": "Real playback count."
+        },
+        "externalSourceId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Optional reference to external_sources document."
+        },
+        "createdBy": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "UID of admin creator."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Creation server timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Last update server timestamp."
+        }
+      },
+      "required": [
+        "title",
+        "description",
+        "category",
+        "genres",
+        "thumbnailUrl",
+        "sourceType",
+        "mediaUrl",
+        "embedUrl",
+        "subtitleUrl",
+        "authorOrCreator",
+        "featured",
+        "viewCount",
+        "createdBy",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "EpisodeItem": {
+      "title": "EpisodeItem",
+      "description": "An episode, track, or lesson module belonging to a MediaItem.",
+      "type": "object",
+      "properties": {
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "episodeNumber": {
+          "type": "number"
+        },
+        "seasonNumber": {
+          "type": "number"
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 1500
+        },
+        "sourceType": {
+          "type": "string",
+          "enum": ["direct", "embed", "pdf", "jellyfin"]
+        },
+        "mediaUrl": {
+          "type": "string",
+          "maxLength": 2048
+        },
+        "embedUrl": {
+          "type": "string",
+          "maxLength": 2048
+        },
+        "subtitleUrl": {
+          "type": "string",
+          "maxLength": 2048
+        },
+        "durationSeconds": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "title",
+        "episodeNumber",
+        "seasonNumber",
+        "description",
+        "sourceType",
+        "mediaUrl",
+        "embedUrl",
+        "subtitleUrl",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CategoryItem": {
+      "title": "CategoryItem",
+      "description": "Admin-managed genre or category metadata.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "slug": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "pattern": "^[a-z0-9\\-]+$"
+        },
+        "mediaType": {
+          "type": "string",
+          "enum": ["all", "movie", "tv_show", "anime", "music", "course", "pdf"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["name", "slug", "mediaType", "createdAt", "updatedAt"]
+    },
+    "ExternalSource": {
+      "title": "ExternalSource",
+      "description": "Authorized external media provider configured by admin.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "baseUrl": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "sourceKind": {
+          "type": "string",
+          "enum": ["embed", "direct_video", "audio", "pdf", "jellyfin", "provider"]
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["name", "baseUrl", "sourceKind", "enabled", "notes", "createdAt", "updatedAt"]
+    },
+    "HomepageConfig": {
+      "title": "HomepageConfig",
+      "description": "Homepage section ordering and featured media IDs.",
+      "type": "object",
+      "properties": {
+        "featuredIds": {
+          "type": "array",
+          "description": "Up to 20 featured media IDs."
+        },
+        "enabledSections": {
+          "type": "array",
+          "description": "Up to 15 enabled homepage section keys."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["featuredIds", "enabledSections", "updatedAt"]
+    },
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "User account profile and preferences (PII isolated to owner and admin).",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "email": {
+          "type": "string",
+          "maxLength": 254
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "photoURL": {
+          "type": "string",
+          "maxLength": 2048
+        },
+        "role": {
+          "type": "string",
+          "enum": ["member", "admin"]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "suspended"]
+        },
+        "preferences": {
+          "type": "object"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "displayName", "photoURL", "role", "status", "preferences", "createdAt", "updatedAt"]
+    },
+    "UserLibraryEntry": {
+      "title": "UserLibraryEntry",
+      "description": "User-specific bookmark, favorite, continue watching progress, and watch history.",
+      "type": "object",
+      "properties": {
+        "mediaId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "mediaTitle": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "mediaCategory": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "thumbnailUrl": {
+          "type": "string",
+          "maxLength": 2048
+        },
+        "bookmarked": {
+          "type": "boolean"
+        },
+        "favorited": {
+          "type": "boolean"
+        },
+        "progressSeconds": {
+          "type": "number"
+        },
+        "durationSeconds": {
+          "type": "number"
+        },
+        "progressPercent": {
+          "type": "number"
+        },
+        "lastEpisodeId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "lastPage": {
+          "type": "number"
+        },
+        "completed": {
+          "type": "boolean"
+        },
+        "lastWatchedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "mediaId",
+        "mediaTitle",
+        "mediaCategory",
+        "thumbnailUrl",
+        "bookmarked",
+        "favorited",
+        "progressSeconds",
+        "durationSeconds",
+        "progressPercent",
+        "lastEpisodeId",
+        "lastPage",
+        "completed",
+        "updatedAt"
+      ]
+    },
+    "SearchHistoryEntry": {
+      "title": "SearchHistoryEntry",
+      "description": "User search history record.",
+      "type": "object",
+      "properties": {
+        "query": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "category": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["query", "category", "createdAt"]
+    },
+    "JellyfinIntegration": {
+      "title": "JellyfinIntegration",
+      "description": "User's external Jellyfin server connection metadata.",
+      "type": "object",
+      "properties": {
+        "serverUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "username": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "jellyfinUserId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "serverName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "connected": {
+          "type": "boolean"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["serverUrl", "username", "jellyfinUserId", "serverName", "connected", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/media/{mediaId}": {
+      "schema": { "$ref": "#/entities/MediaItem" },
+      "description": "Catalog of movies, TV shows, anime, music, courses, and PDFs."
+    },
+    "/media/{mediaId}/episodes/{episodeId}": {
+      "schema": { "$ref": "#/entities/EpisodeItem" },
+      "description": "Episodes, tracks, or modules belonging to a media item."
+    },
+    "/categories/{categoryId}": {
+      "schema": { "$ref": "#/entities/CategoryItem" },
+      "description": "Admin-managed categories and genres."
+    },
+    "/external_sources/{sourceId}": {
+      "schema": { "$ref": "#/entities/ExternalSource" },
+      "description": "Authorized external media providers."
+    },
+    "/homepage_config/{configId}": {
+      "schema": { "$ref": "#/entities/HomepageConfig" },
+      "description": "Homepage layout and featured configuration."
+    },
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "User account profile and preferences."
+    },
+    "/users/{userId}/library/{mediaId}": {
+      "schema": { "$ref": "#/entities/UserLibraryEntry" },
+      "description": "User watch history, continue watching, bookmarks, and favorites."
+    },
+    "/users/{userId}/search_history/{entryId}": {
+      "schema": { "$ref": "#/entities/SearchHistoryEntry" },
+      "description": "User search history entries."
+    },
+    "/users/{userId}/integrations/{integrationId}": {
+      "schema": { "$ref": "#/entities/JellyfinIntegration" },
+      "description": "User external server connection metadata (e.g., Jellyfin)."
+    }
+  }
+}

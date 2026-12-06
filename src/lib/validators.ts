@@ -1,0 +1,134 @@
+import type { MediaCategory, TopFilterPill } from '../types';
+
+export function isSafeHttpUrl(rawUrl: string): boolean {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+export function sanitizeUrlOrEmpty(rawUrl: string, maxLen = 2048): string {
+  const trimmed = rawUrl.trim().slice(0, maxLen);
+  if (!trimmed) return '';
+  return isSafeHttpUrl(trimmed) ? trimmed : '';
+}
+
+export function clampString(value: string, maxLen: number): string {
+  return value.trim().slice(0, maxLen);
+}
+
+export function generateSafeId(prefix = 'id'): string {
+  const rand = Math.random().toString(36).slice(2, 10);
+  const ts = Date.now().toString(36);
+  const cleanPrefix = prefix.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 20) || 'id';
+  return `${cleanPrefix}_${ts}_${rand}`;
+}
+
+export function slugify(text: string): string {
+  return text
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 80);
+}
+
+export function formatDuration(seconds: number | null | undefined): string {
+  if (!seconds || !Number.isFinite(seconds) || seconds <= 0) return '';
+  const total = Math.floor(seconds);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  if (h > 0) {
+    return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  }
+  return `${m}:${String(s).padStart(2, '0')}`;
+}
+
+export function categoryLabel(cat: MediaCategory | 'videos' | 'all'): string {
+  switch (cat) {
+    case 'movie':
+      return 'Movie';
+    case 'tv_show':
+      return 'TV Show';
+    case 'anime':
+      return 'Anime';
+    case 'music':
+      return 'Music';
+    case 'course':
+      return 'Course';
+    case 'pdf':
+      return 'PDF';
+    case 'videos':
+      return 'Videos';
+    case 'all':
+      return 'All';
+  }
+}
+
+export function categoryPluralLabel(cat: MediaCategory | 'videos' | 'all'): string {
+  switch (cat) {
+    case 'movie':
+      return 'Movies';
+    case 'tv_show':
+      return 'TV Shows';
+    case 'anime':
+      return 'Anime';
+    case 'music':
+      return 'Music';
+    case 'course':
+      return 'Courses';
+    case 'pdf':
+      return 'PDFs';
+    case 'videos':
+      return 'Videos';
+    case 'all':
+      return 'All';
+  }
+}
+
+export function matchesTopPill(cat: MediaCategory, pill: TopFilterPill): boolean {
+  if (pill === 'all') return true;
+  if (pill === 'videos') return cat === 'movie' || cat === 'tv_show' || cat === 'anime';
+  if (pill === 'music') return cat === 'music';
+  if (pill === 'courses') return cat === 'course';
+  if (pill === 'pdfs') return cat === 'pdf';
+  return true;
+}
+
+/**
+ * Converts common authorised share URLs (YouTube, Vimeo, Google Drive preview, Archive.org)
+ * into safe embed URLs when an admin pastes a watch link into the embed field.
+ */
+export function normalizeEmbedUrl(rawUrl: string): string {
+  const safe = sanitizeUrlOrEmpty(rawUrl);
+  if (!safe) return '';
+  try {
+    const parsed = new URL(safe);
+    const host = parsed.hostname.toLowerCase();
+
+    if (host.includes('youtube.com')) {
+      const v = parsed.searchParams.get('v');
+      if (v) return `https://www.youtube.com/embed/${encodeURIComponent(v)}`;
+      if (parsed.pathname.startsWith('/embed/')) return safe;
+    }
+    if (host === 'youtu.be') {
+      const id = parsed.pathname.replace(/^\//, '');
+      if (id) return `https://www.youtube.com/embed/${encodeURIComponent(id)}`;
+    }
+    if (host === 'vimeo.com') {
+      const id = parsed.pathname.replace(/^\//, '').split('/')[0];
+      if (/^\d+$/.test(id)) return `https://player.vimeo.com/video/${id}`;
+    }
+    if (host === 'drive.google.com' && parsed.pathname.includes('/view')) {
+      return safe.replace(/\/view(\?.*)?$/, '/preview');
+    }
+    return safe;
+  } catch {
+    return safe;
+  }
+}

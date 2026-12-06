@@ -1,0 +1,6 @@
+{
+  "name": "AIT — Alive Internet Theory",
+  "description": "A unified minimalist streaming and digital media platform for discovering, organizing, and watching movies, TV shows, anime, music, educational courses, and PDFs from authorized external sources.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

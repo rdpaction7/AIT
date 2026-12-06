@@ -1,0 +1,392 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global safety net: deny everything by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Helper Primitives ---
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isVerified() && request.auth.token.email == 'tanishqlalwani202@gmail.com';
+    }
+
+    function isValidString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isValidGenresList(list) {
+      return list is list && list.size() <= 10 && (
+        list.size() == 0 || (list[0] is string && list[0].size() >= 1 && list[0].size() <= 50)
+      );
+    }
+
+    function isValidStringList(list, maxItems, maxItemLen) {
+      return list is list && list.size() <= maxItems && (
+        list.size() == 0 || (list[0] is string && list[0].size() >= 1 && list[0].size() <= maxItemLen)
+      );
+    }
+
+    // --- Validation Blueprints ---
+    function isValidMediaItem(data) {
+      return data.keys().hasAll([
+        'title', 'description', 'category', 'genres', 'thumbnailUrl',
+        'sourceType', 'mediaUrl', 'embedUrl', 'subtitleUrl', 'authorOrCreator',
+        'featured', 'viewCount', 'createdBy', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'title', 'description', 'category', 'genres', 'releaseYear',
+        'thumbnailUrl', 'sourceType', 'mediaUrl', 'embedUrl', 'subtitleUrl',
+        'durationSeconds', 'authorOrCreator', 'featured', 'viewCount',
+        'externalSourceId', 'createdBy', 'createdAt', 'updatedAt'
+      ])
+      && isValidString(data.title, 1, 200)
+      && isValidString(data.description, 0, 3000)
+      && data.category in ['movie', 'tv_show', 'anime', 'music', 'course', 'pdf']
+      && isValidGenresList(data.genres)
+      && (!('releaseYear' in data) || data.releaseYear == null || (data.releaseYear is number && data.releaseYear >= 1888 && data.releaseYear <= 2100))
+      && isValidString(data.thumbnailUrl, 0, 2048)
+      && data.sourceType in ['direct', 'embed', 'pdf', 'jellyfin']
+      && isValidString(data.mediaUrl, 0, 2048)
+      && isValidString(data.embedUrl, 0, 2048)
+      && isValidString(data.subtitleUrl, 0, 2048)
+      && (!('durationSeconds' in data) || data.durationSeconds == null || (data.durationSeconds is number && data.durationSeconds >= 0 && data.durationSeconds <= 864000))
+      && isValidString(data.authorOrCreator, 0, 200)
+      && data.featured is bool
+      && data.viewCount is number && data.viewCount >= 0
+      && (!('externalSourceId' in data) || isValidString(data.externalSourceId, 0, 128))
+      && isValidString(data.createdBy, 1, 128)
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidEpisodeItem(data) {
+      return data.keys().hasAll([
+        'title', 'episodeNumber', 'seasonNumber', 'description',
+        'sourceType', 'mediaUrl', 'embedUrl', 'subtitleUrl', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'title', 'episodeNumber', 'seasonNumber', 'description',
+        'sourceType', 'mediaUrl', 'embedUrl', 'subtitleUrl',
+        'durationSeconds', 'createdAt', 'updatedAt'
+      ])
+      && isValidString(data.title, 1, 200)
+      && data.episodeNumber is number && data.episodeNumber >= 1 && data.episodeNumber <= 10000
+      && data.seasonNumber is number && data.seasonNumber >= 1 && data.seasonNumber <= 500
+      && isValidString(data.description, 0, 1500)
+      && data.sourceType in ['direct', 'embed', 'pdf', 'jellyfin']
+      && isValidString(data.mediaUrl, 0, 2048)
+      && isValidString(data.embedUrl, 0, 2048)
+      && isValidString(data.subtitleUrl, 0, 2048)
+      && (!('durationSeconds' in data) || data.durationSeconds == null || (data.durationSeconds is number && data.durationSeconds >= 0 && data.durationSeconds <= 864000))
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidCategoryItem(data) {
+      return data.keys().hasAll(['name', 'slug', 'mediaType', 'createdAt', 'updatedAt'])
+      && data.keys().hasOnly(['name', 'slug', 'mediaType', 'createdAt', 'updatedAt'])
+      && isValidString(data.name, 1, 80)
+      && isValidString(data.slug, 1, 80) && data.slug.matches('^[a-z0-9\\-]+$')
+      && data.mediaType in ['all', 'movie', 'tv_show', 'anime', 'music', 'course', 'pdf']
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidExternalSource(data) {
+      return data.keys().hasAll(['name', 'baseUrl', 'sourceKind', 'enabled', 'notes', 'createdAt', 'updatedAt'])
+      && data.keys().hasOnly(['name', 'baseUrl', 'sourceKind', 'enabled', 'notes', 'createdAt', 'updatedAt'])
+      && isValidString(data.name, 1, 120)
+      && isValidString(data.baseUrl, 1, 500)
+      && data.sourceKind in ['embed', 'direct_video', 'audio', 'pdf', 'jellyfin', 'provider']
+      && data.enabled is bool
+      && isValidString(data.notes, 0, 500)
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidHomepageConfig(data) {
+      return data.keys().hasAll(['featuredIds', 'enabledSections', 'updatedAt'])
+      && data.keys().hasOnly(['featuredIds', 'enabledSections', 'updatedAt'])
+      && isValidStringList(data.featuredIds, 20, 128)
+      && isValidStringList(data.enabledSections, 15, 60)
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidUserPreferences(prefs) {
+      return prefs is map
+      && prefs.keys().hasOnly(['defaultPlaybackSpeed', 'autoplayNext', 'preferredQuality'])
+      && (!('defaultPlaybackSpeed' in prefs) || (prefs.defaultPlaybackSpeed is number && prefs.defaultPlaybackSpeed >= 0.25 && prefs.defaultPlaybackSpeed <= 3.0))
+      && (!('autoplayNext' in prefs) || prefs.autoplayNext is bool)
+      && (!('preferredQuality' in prefs) || isValidString(prefs.preferredQuality, 1, 20));
+    }
+
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'photoURL', 'role', 'status', 'preferences', 'createdAt', 'updatedAt'])
+      && data.keys().hasOnly(['uid', 'email', 'displayName', 'photoURL', 'role', 'status', 'preferences', 'createdAt', 'updatedAt'])
+      && isValidString(data.uid, 1, 128)
+      && isValidString(data.email, 1, 254)
+      && isValidString(data.displayName, 0, 120)
+      && isValidString(data.photoURL, 0, 2048)
+      && data.role in ['member', 'admin']
+      && data.status in ['active', 'suspended']
+      && isValidUserPreferences(data.preferences)
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidUserLibraryEntry(data) {
+      return data.keys().hasAll([
+        'mediaId', 'mediaTitle', 'mediaCategory', 'thumbnailUrl',
+        'bookmarked', 'favorited', 'progressSeconds', 'durationSeconds',
+        'progressPercent', 'lastEpisodeId', 'lastPage', 'completed', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'mediaId', 'mediaTitle', 'mediaCategory', 'thumbnailUrl',
+        'bookmarked', 'favorited', 'progressSeconds', 'durationSeconds',
+        'progressPercent', 'lastEpisodeId', 'lastPage', 'completed',
+        'lastWatchedAt', 'updatedAt'
+      ])
+      && isValidString(data.mediaId, 1, 128)
+      && isValidString(data.mediaTitle, 0, 200)
+      && isValidString(data.mediaCategory, 0, 40)
+      && isValidString(data.thumbnailUrl, 0, 2048)
+      && data.bookmarked is bool
+      && data.favorited is bool
+      && data.progressSeconds is number && data.progressSeconds >= 0
+      && data.durationSeconds is number && data.durationSeconds >= 0
+      && data.progressPercent is number && data.progressPercent >= 0 && data.progressPercent <= 100
+      && isValidString(data.lastEpisodeId, 0, 128)
+      && data.lastPage is number && data.lastPage >= 0
+      && data.completed is bool
+      && (!('lastWatchedAt' in data) || data.lastWatchedAt == null || data.lastWatchedAt is timestamp)
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidSearchHistoryEntry(data) {
+      return data.keys().hasAll(['query', 'category', 'createdAt'])
+      && data.keys().hasOnly(['query', 'category', 'createdAt'])
+      && isValidString(data.query, 1, 200)
+      && isValidString(data.category, 0, 40)
+      && data.createdAt is timestamp;
+    }
+
+    function isValidJellyfinIntegration(data) {
+      return data.keys().hasAll(['serverUrl', 'username', 'jellyfinUserId', 'serverName', 'connected', 'updatedAt'])
+      && data.keys().hasOnly(['serverUrl', 'username', 'jellyfinUserId', 'serverName', 'connected', 'updatedAt'])
+      && isValidString(data.serverUrl, 0, 500)
+      && isValidString(data.username, 0, 120)
+      && isValidString(data.jellyfinUserId, 0, 128)
+      && isValidString(data.serverName, 0, 120)
+      && data.connected is bool
+      && data.updatedAt is timestamp;
+    }
+
+    // --- Collection Rules ---
+
+    // Public catalog (no PII)
+    match /media/{mediaId} {
+      allow get: if isValidId(mediaId);
+      allow list: if true;
+      allow create: if isAdmin()
+        && isValidId(mediaId)
+        && isValidMediaItem(incoming())
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(mediaId)
+        && isValidMediaItem(incoming())
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (
+            isVerified()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['viewCount', 'updatedAt'])
+            && incoming().viewCount == existing().viewCount + 1
+          )
+        );
+      allow delete: if isAdmin() && isValidId(mediaId);
+
+      // Master Gate subcollection for episodes / tracks / course modules
+      match /episodes/{episodeId} {
+        allow get: if isValidId(mediaId) && isValidId(episodeId)
+          && exists(/databases/$(database)/documents/media/$(mediaId));
+        allow list: if isValidId(mediaId)
+          && exists(/databases/$(database)/documents/media/$(mediaId));
+        allow create: if isAdmin()
+          && isValidId(mediaId) && isValidId(episodeId)
+          && exists(/databases/$(database)/documents/media/$(mediaId))
+          && isValidEpisodeItem(incoming())
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isAdmin()
+          && isValidId(mediaId) && isValidId(episodeId)
+          && exists(/databases/$(database)/documents/media/$(mediaId))
+          && isValidEpisodeItem(incoming())
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time;
+        allow delete: if isAdmin() && isValidId(mediaId) && isValidId(episodeId);
+      }
+    }
+
+    match /categories/{categoryId} {
+      allow get: if isValidId(categoryId);
+      allow list: if true;
+      allow create: if isAdmin()
+        && isValidId(categoryId)
+        && isValidCategoryItem(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isAdmin()
+        && isValidId(categoryId)
+        && isValidCategoryItem(incoming())
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if isAdmin() && isValidId(categoryId);
+    }
+
+    match /external_sources/{sourceId} {
+      allow get: if isValidId(sourceId);
+      allow list: if true;
+      allow create: if isAdmin()
+        && isValidId(sourceId)
+        && isValidExternalSource(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isAdmin()
+        && isValidId(sourceId)
+        && isValidExternalSource(incoming())
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if isAdmin() && isValidId(sourceId);
+    }
+
+    match /homepage_config/{configId} {
+      allow get: if isValidId(configId);
+      allow list: if true;
+      allow create: if isAdmin()
+        && isValidId(configId)
+        && isValidHomepageConfig(incoming())
+        && incoming().updatedAt == request.time;
+      allow update: if isAdmin()
+        && isValidId(configId)
+        && isValidHomepageConfig(incoming())
+        && incoming().updatedAt == request.time;
+      allow delete: if isAdmin() && isValidId(configId);
+    }
+
+    // PII-isolated User Profiles
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isVerified()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming())
+        && incoming().uid == request.auth.uid
+        && incoming().email == request.auth.token.email
+        && incoming().role == 'member'
+        && incoming().status == 'active'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+        && isValidId(userId)
+        && isValidUserProfile(incoming())
+        && incoming().uid == existing().uid
+        && incoming().email == existing().email
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (
+            isOwner(userId)
+            && incoming().role == existing().role
+            && incoming().status == existing().status
+            && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'preferences', 'updatedAt'])
+          )
+        );
+      allow delete: if isAdmin() && isValidId(userId);
+
+      // User private library: Watchlist, Favorites, Continue Watching, Watch History
+      match /library/{mediaId} {
+        allow get: if isValidId(userId) && isValidId(mediaId) && isOwner(userId);
+        allow list: if isValidId(userId) && isOwner(userId);
+        allow create: if isVerified()
+          && isValidId(userId) && isValidId(mediaId)
+          && isOwner(userId)
+          && isValidUserLibraryEntry(incoming())
+          && incoming().mediaId == mediaId
+          && incoming().updatedAt == request.time;
+        allow update: if isVerified()
+          && isValidId(userId) && isValidId(mediaId)
+          && isOwner(userId)
+          && isValidUserLibraryEntry(incoming())
+          && incoming().mediaId == existing().mediaId
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'mediaTitle', 'mediaCategory', 'thumbnailUrl',
+            'bookmarked', 'favorited', 'progressSeconds', 'durationSeconds',
+            'progressPercent', 'lastEpisodeId', 'lastPage', 'completed',
+            'lastWatchedAt', 'updatedAt'
+          ]);
+        allow delete: if isVerified() && isValidId(userId) && isValidId(mediaId) && isOwner(userId);
+      }
+
+      // User private search history
+      match /search_history/{entryId} {
+        allow get: if isValidId(userId) && isValidId(entryId) && isOwner(userId);
+        allow list: if isValidId(userId) && isOwner(userId);
+        allow create: if isVerified()
+          && isValidId(userId) && isValidId(entryId)
+          && isOwner(userId)
+          && isValidSearchHistoryEntry(incoming())
+          && incoming().createdAt == request.time;
+        allow delete: if isVerified() && isValidId(userId) && isValidId(entryId) && isOwner(userId);
+      }
+
+      // User private external server metadata (Jellyfin)
+      match /integrations/{integrationId} {
+        allow get: if isValidId(userId) && isValidId(integrationId) && isOwner(userId);
+        allow list: if isValidId(userId) && isOwner(userId);
+        allow create: if isVerified()
+          && isValidId(userId) && isValidId(integrationId)
+          && isOwner(userId)
+          && isValidJellyfinIntegration(incoming())
+          && incoming().updatedAt == request.time;
+        allow update: if isVerified()
+          && isValidId(userId) && isValidId(integrationId)
+          && isOwner(userId)
+          && isValidJellyfinIntegration(incoming())
+          && incoming().updatedAt == request.time;
+        allow delete: if isVerified() && isValidId(userId) && isValidId(integrationId) && isOwner(userId);
+      }
+    }
+  }
+}

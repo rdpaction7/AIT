@@ -1,0 +1,1197 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  Bookmark,
+  BookOpen,
+  Compass,
+  Film,
+  GraduationCap,
+  Home,
+  Library,
+  Music,
+  Shield,
+  Sparkles,
+  Tv,
+  User as UserIcon,
+} from 'lucide-react';
+import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
+import { auth, googleProvider } from './lib/firebase';
+import {
+  DEFAULT_HOMEPAGE_SECTIONS,
+  DEFAULT_PREFERENCES,
+  addSearchHistory,
+  deleteSearchHistoryEntry,
+  ensureUserProfile,
+  fetchAllMedia,
+  fetchCategories,
+  fetchExternalSources,
+  fetchHomepageConfig,
+  fetchJellyfinConfig,
+  fetchSearchHistory,
+  fetchUserLibrary,
+  incrementMediaViewCount,
+  isVerifiedAdminEmail,
+  upsertUserLibraryEntry,
+} from './services/firestoreService';
+import { aiRecommendMedia, aiSearchCatalog } from './services/nvidiaAiService';
+import { categoryPluralLabel, matchesTopPill } from './lib/validators';
+import type {
+  ActiveTab,
+  AppView,
+  CategoryItem,
+  ExternalSource,
+  HomepageConfig,
+  JellyfinConfig,
+  JellyfinSession,
+  MediaCategory,
+  MediaItem,
+  NvidiaAiConfig,
+  SearchHistoryEntry,
+  TopFilterPill,
+  UserLibraryEntry,
+  UserProfile,
+} from './types';
+import { ErrorBoundary } from './components/ErrorBoundary';
+import { MediaCard } from './components/MediaCard';
+import { SearchBar } from './components/SearchBar';
+import { CategoryBrowseView } from './components/CategoryBrowseView';
+import { MediaDetailView } from './components/MediaDetailView';
+import { MediaPlayerView } from './components/MediaPlayerView';
+import { MiniAudioPlayer } from './components/MiniAudioPlayer';
+import { AdminPanelView } from './components/AdminPanelView';
+import {
+  BookmarksView,
+  LibraryView,
+  ProfileView,
+} from './components/ProfileAndLibraryViews';
+
+// ============================================================================
+// NVIDIA AI API CONFIGURATION
+// Note: A frontend API key is publicly exposed. Use a backend proxy before
+// production deployment. Replace `apiKey` below with your NVIDIA AI API key
+// (or configure NVIDIA_API_KEY in the server environment).
+// ============================================================================
+export const NVIDIA_AI_CONFIG: NvidiaAiConfig = {
+  apiKey: 'YOUR_NVIDIA_API_KEY_HERE',
+  endpoint: 'https://integrate.api.nvidia.com/v1/chat/completions',
+  model: 'meta/llama-3.1-70b-instruct',
+};
+
+const TOP_PILLS: { key: TopFilterPill; label: string }[] = [
+  { key: 'all', label: 'All' },
+  { key: 'videos', label: 'Videos' },
+  { key: 'music', label: 'Music' },
+  { key: 'courses', label: 'Courses' },
+  { key: 'pdfs', label: 'PDFs' },
+];
+
+export default function App() {
+  // Auth & User state
+  const [authReady, setAuthReady] = useState(false);
+  const [user, setUser] = useState<User | null>(null);
+  const [profile, setProfile] = useState<UserProfile | null>(null);
+  const [authError, setAuthError] = useState<string | null>(null);
+
+  // Navigation
+  const [view, setView] = useState<AppView>({ name: 'tab', tab: 'home' });
+  const [viewHistory, setViewHistory] = useState<AppView[]>([]);
+
+  // Catalog & Platform config
+  const [loadingCatalog, setLoadingCatalog] = useState(true);
+  const [catalogError, setCatalogError] = useState<string | null>(null);
+  const [catalog, setCatalog] = useState<MediaItem[]>([]);
+  const [categories, setCategories] = useState<CategoryItem[]>([]);
+  const [externalSources, setExternalSources] = useState<ExternalSource[]>([]);
+  const [homepageConfig, setHomepageConfig] = useState<HomepageConfig>({
+    featuredIds: [],
+    enabledSections: DEFAULT_HOMEPAGE_SECTIONS,
+  });
+
+  // User library & history
+  const [libraryEntries, setLibraryEntries] = useState<UserLibraryEntry[]>([]);
+  const [searchHistory, setSearchHistory] = useState<SearchHistoryEntry[]>([]);
+
+  // Jellyfin integration
+  const [jellyfinConfig, setJellyfinConfig] = useState<JellyfinConfig | null>(null);
+  const [jellyfinSession, setJellyfinSession] = useState<JellyfinSession | null>(null);
+  const [jellyfinItems, setJellyfinItems] = useState<MediaItem[]>([]);
+
+  // Homepage search & filters
+  const [topPill, setTopPill] = useState<TopFilterPill>('all');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [activeSearchQuery, setActiveSearchQuery] = useState('');
+  const [aiSearching, setAiSearching] = useState(false);
+  const [aiSearchResult, setAiSearchResult] = useState<{
+    matchedIds: string[];
+    interpretation: string;
+  } | null>(null);
+  const [aiError, setAiError] = useState<string | null>(null);
+
+  // AI Recommendations
+  const [aiRecommendedIds, setAiRecommendedIds] = useState<string[]>([]);
+  const [aiRecommendNote, setAiRecommendNote] = useState<string>('');
+  const [aiRecommendLoading, setAiRecommendLoading] = useState(false);
+
+  // Global Background Music Queue
+  const [audioQueue, setAudioQueue] = useState<MediaItem[]>([]);
+  const [audioIndex, setAudioIndex] = useState(0);
+  const [audioStartSeconds, setAudioStartSeconds] = useState(0);
+
+  const isAdmin = isVerifiedAdminEmail(user);
+
+  // Combined catalog (Firestore catalog + synced Jellyfin items)
+  const combinedCatalog = useMemo(() => {
+    if (jellyfinItems.length === 0) return catalog;
+    return [...catalog, ...jellyfinItems];
+  }, [catalog, jellyfinItems]);
+
+  const libraryMap = useMemo(() => {
+    const map: Record<string, UserLibraryEntry> = {};
+    for (const entry of libraryEntries) {
+      map[entry.mediaId] = entry;
+    }
+    return map;
+  }, [libraryEntries]);
+
+  const loadCatalogData = useCallback(async () => {
+    setLoadingCatalog(true);
+    setCatalogError(null);
+    try {
+      const [mediaList, cats, sources, hpConfig] = await Promise.all([
+        fetchAllMedia(),
+        fetchCategories(),
+        fetchExternalSources(),
+        fetchHomepageConfig(),
+      ]);
+      setCatalog(mediaList);
+      setCategories(cats);
+      setExternalSources(sources);
+      setHomepageConfig(hpConfig);
+    } catch (err) {
+      setCatalogError(
+        err instanceof Error ? err.message : 'Unable to load media catalog.'
+      );
+    } finally {
+      setLoadingCatalog(false);
+    }
+  }, []);
+
+  const loadUserData = useCallback(async (currentUser: User) => {
+    try {
+      const [prof, lib, hist, jf] = await Promise.all([
+        ensureUserProfile(currentUser),
+        fetchUserLibrary(currentUser.uid),
+        fetchSearchHistory(currentUser.uid),
+        fetchJellyfinConfig(currentUser.uid),
+      ]);
+      setProfile(prof);
+      setLibraryEntries(lib);
+      setSearchHistory(hist);
+      setJellyfinConfig(jf);
+    } catch (err) {
+      console.error('Failed loading user data:', err);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadCatalogData();
+  }, [loadCatalogData]);
+
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, (firebaseUser) => {
+      setUser(firebaseUser);
+      setAuthReady(true);
+      if (firebaseUser) {
+        void loadUserData(firebaseUser);
+      } else {
+        setProfile(null);
+        setLibraryEntries([]);
+        setSearchHistory([]);
+        setJellyfinConfig(null);
+      }
+    });
+    return unsub;
+  }, [loadUserData]);
+
+  const navigateTo = useCallback((nextView: AppView) => {
+    setView((prev) => {
+      setViewHistory((hist) => [...hist.slice(-15), prev]);
+      return nextView;
+    });
+    window.scrollTo({ top: 0 });
+  }, []);
+
+  const navigateBack = useCallback(() => {
+    setViewHistory((hist) => {
+      if (hist.length === 0) {
+        setView({ name: 'tab', tab: 'home' });
+        return [];
+      }
+      const prev = hist[hist.length - 1];
+      setView(prev);
+      return hist.slice(0, -1);
+    });
+  }, []);
+
+  const switchTab = useCallback((tab: ActiveTab) => {
+    setViewHistory([]);
+    setView({ name: 'tab', tab });
+    window.scrollTo({ top: 0 });
+  }, []);
+
+  const handleSignIn = async () => {
+    setAuthError(null);
+    try {
+      await signInWithPopup(auth, googleProvider);
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Sign-in failed.');
+    }
+  };
+
+  const handleSignOut = async () => {
+    await signOut(auth);
+    switchTab('home');
+  };
+
+  const handleToggleBookmark = async (item: MediaItem) => {
+    if (!user) {
+      await handleSignIn();
+      return;
+    }
+    const existing = libraryMap[item.id];
+    await upsertUserLibraryEntry(user.uid, item, existing, {
+      bookmarked: !(existing?.bookmarked ?? false),
+    });
+    setLibraryEntries(await fetchUserLibrary(user.uid));
+  };
+
+  const handleToggleFavorite = async (item: MediaItem) => {
+    if (!user) {
+      await handleSignIn();
+      return;
+    }
+    const existing = libraryMap[item.id];
+    await upsertUserLibraryEntry(user.uid, item, existing, {
+      favorited: !(existing?.favorited ?? false),
+    });
+    setLibraryEntries(await fetchUserLibrary(user.uid));
+  };
+
+  const handleSaveProgress = useCallback(
+    async (
+      item: MediaItem,
+      progressSeconds: number,
+      durationSeconds: number,
+      episodeId: string,
+      lastPage = 0
+    ) => {
+      if (!user) return;
+      const existing = libraryMap[item.id];
+      const percent =
+        lastPage > 0
+          ? Math.min(100, lastPage * 10)
+          : durationSeconds > 0
+          ? Math.min(100, (progressSeconds / durationSeconds) * 100)
+          : existing?.progressPercent || 0;
+      const completed = durationSeconds > 0 && progressSeconds >= durationSeconds - 5;
+
+      await upsertUserLibraryEntry(user.uid, item, existing, {
+        progressSeconds,
+        durationSeconds,
+        progressPercent: percent,
+        lastEpisodeId: episodeId,
+        lastPage: lastPage || existing?.lastPage || 0,
+        completed,
+        markWatched: true,
+      });
+      setLibraryEntries(await fetchUserLibrary(user.uid));
+    },
+    [user, libraryMap]
+  );
+
+  const handleOpenPlayer = (mediaId: string, episodeId?: string) => {
+    const item = combinedCatalog.find((m) => m.id === mediaId);
+    if (item && user) {
+      void incrementMediaViewCount(item.id);
+      void upsertUserLibraryEntry(user.uid, item, libraryMap[item.id], {
+        markWatched: true,
+      }).then(async () => {
+        setLibraryEntries(await fetchUserLibrary(user.uid));
+      });
+    }
+    navigateTo({ name: 'player', mediaId, episodeId });
+  };
+
+  const handleStartAudioTrack = useCallback(
+    (item: MediaItem, startAtSeconds = 0) => {
+      setAudioStartSeconds(startAtSeconds);
+      setAudioQueue((prev) => {
+        const existingIdx = prev.findIndex((t) => t.id === item.id && t.title === item.title);
+        if (existingIdx !== -1) {
+          setAudioIndex(existingIdx);
+          return prev;
+        }
+        const next = [...prev, item];
+        setAudioIndex(next.length - 1);
+        return next;
+      });
+    },
+    []
+  );
+
+  const handleAddToQueue = (item: MediaItem) => {
+    setAudioQueue((prev) => {
+      if (prev.some((t) => t.id === item.id)) return prev;
+      return [...prev, item];
+    });
+  };
+
+  const handleSubmitSearch = async (q: string) => {
+    const clean = q.trim();
+    setActiveSearchQuery(clean);
+    setAiSearchResult(null);
+    setAiError(null);
+    if (clean && user) {
+      await addSearchHistory(user.uid, clean, topPill);
+      setSearchHistory(await fetchSearchHistory(user.uid));
+    }
+  };
+
+  const handleAiSearch = async (q: string) => {
+    const clean = q.trim();
+    if (!clean) return;
+    setAiSearching(true);
+    setAiError(null);
+    setActiveSearchQuery(clean);
+    try {
+      if (user) {
+        await addSearchHistory(user.uid, clean, topPill);
+        setSearchHistory(await fetchSearchHistory(user.uid));
+      }
+      const res = await aiSearchCatalog(NVIDIA_AI_CONFIG, clean, combinedCatalog);
+      setAiSearchResult({
+        matchedIds: res.matchedIds,
+        interpretation: res.interpretation,
+      });
+    } catch (err) {
+      setAiError(err instanceof Error ? err.message : 'AI search failed.');
+      setAiSearchResult(null);
+    } finally {
+      setAiSearching(false);
+    }
+  };
+
+  const handleTriggerAiRecommendations = async () => {
+    setAiRecommendLoading(true);
+    setAiError(null);
+    try {
+      const historyTitles = libraryEntries
+        .slice(0, 10)
+        .map((e) => e.mediaTitle)
+        .filter(Boolean);
+      const res = await aiRecommendMedia(NVIDIA_AI_CONFIG, historyTitles, combinedCatalog);
+      setAiRecommendedIds(res.recommendedIds);
+      setAiRecommendNote(res.rationale);
+    } catch (err) {
+      setAiError(err instanceof Error ? err.message : 'Unable to generate AI recommendations.');
+    } finally {
+      setAiRecommendLoading(false);
+    }
+  };
+
+  // Filtered catalog for Homepage grid
+  const filteredCatalog = useMemo(() => {
+    if (aiSearchResult) {
+      const byId = new Map(combinedCatalog.map((m) => [m.id, m]));
+      return aiSearchResult.matchedIds
+        .map((id) => byId.get(id))
+        .filter((m): m is MediaItem => Boolean(m))
+        .filter((m) => matchesTopPill(m.category, topPill));
+    }
+
+    const q = activeSearchQuery.trim().toLowerCase();
+    return combinedCatalog.filter((item) => {
+      if (!matchesTopPill(item.category, topPill)) return false;
+      if (!q) return true;
+      return (
+        item.title.toLowerCase().includes(q) ||
+        item.description.toLowerCase().includes(q) ||
+        item.authorOrCreator.toLowerCase().includes(q) ||
+        item.genres.some((g) => g.toLowerCase().includes(q))
+      );
+    });
+  }, [combinedCatalog, topPill, activeSearchQuery, aiSearchResult]);
+
+  // Derived homepage sections (hidden automatically if empty)
+  const sectionsMap = useMemo(() => {
+    const enabled = new Set(homepageConfig.enabledSections || DEFAULT_HOMEPAGE_SECTIONS);
+    const featured = combinedCatalog.filter(
+      (m) => m.featured || homepageConfig.featuredIds?.includes(m.id)
+    );
+    const continueWatching = libraryEntries
+      .filter((e) => e.progressPercent > 0 && !e.completed)
+      .map((e) => combinedCatalog.find((m) => m.id === e.mediaId))
+      .filter((m): m is MediaItem => Boolean(m));
+    const recentlyAdded = [...combinedCatalog].slice(0, 8);
+    const trending = [...combinedCatalog]
+      .filter((m) => (m.viewCount || 0) > 0)
+      .sort((a, b) => (b.viewCount || 0) - (a.viewCount || 0))
+      .slice(0, 8);
+    const recommended = aiRecommendedIds
+      .map((id) => combinedCatalog.find((m) => m.id === id))
+      .filter((m): m is MediaItem => Boolean(m));
+
+    const byCategory = (cat: MediaCategory) =>
+      combinedCatalog.filter((m) => m.category === cat).slice(0, 8);
+
+    const list: { key: string; title: string; items: MediaItem[]; onMore?: () => void }[] = [
+      { key: 'featured', title: 'Featured', items: featured },
+      { key: 'continue_watching', title: 'Continue Watching', items: continueWatching },
+      { key: 'recently_added', title: 'Recently Added', items: recentlyAdded },
+      { key: 'trending', title: 'Trending', items: trending },
+      { key: 'recommended', title: 'Recommended for You', items: recommended },
+      {
+        key: 'movie',
+        title: 'Movies',
+        items: byCategory('movie'),
+        onMore: () => navigateTo({ name: 'category', category: 'movie' }),
+      },
+      {
+        key: 'tv_show',
+        title: 'TV Shows',
+        items: byCategory('tv_show'),
+        onMore: () => navigateTo({ name: 'category', category: 'tv_show' }),
+      },
+      {
+        key: 'anime',
+        title: 'Anime',
+        items: byCategory('anime'),
+        onMore: () => navigateTo({ name: 'category', category: 'anime' }),
+      },
+      {
+        key: 'music',
+        title: 'Music',
+        items: byCategory('music'),
+        onMore: () => navigateTo({ name: 'category', category: 'music' }),
+      },
+      {
+        key: 'course',
+        title: 'Courses',
+        items: byCategory('course'),
+        onMore: () => navigateTo({ name: 'category', category: 'course' }),
+      },
+      {
+        key: 'pdf',
+        title: 'PDFs',
+        items: byCategory('pdf'),
+        onMore: () => navigateTo({ name: 'category', category: 'pdf' }),
+      },
+    ];
+
+    return list.filter((s) => enabled.has(s.key) && s.items.length > 0);
+  }, [combinedCatalog, homepageConfig, libraryEntries, aiRecommendedIds, navigateTo]);
+
+  const categoryCounts = useMemo(() => {
+    const counts = {
+      videos: 0,
+      movie: 0,
+      tv_show: 0,
+      anime: 0,
+      music: 0,
+      course: 0,
+      pdf: 0,
+    };
+    for (const item of combinedCatalog) {
+      counts[item.category] += 1;
+      if (item.category === 'movie' || item.category === 'tv_show' || item.category === 'anime') {
+        counts.videos += 1;
+      }
+    }
+    return counts;
+  }, [combinedCatalog]);
+
+  const activeTab: ActiveTab | null = view.name === 'tab' ? view.tab : null;
+
+  const renderMainContent = () => {
+    if (view.name === 'admin') {
+      return (
+        <AdminPanelView
+          user={user}
+          catalog={catalog}
+          categories={categories}
+          externalSources={externalSources}
+          homepageConfig={homepageConfig}
+          aiConfig={NVIDIA_AI_CONFIG}
+          onBack={navigateBack}
+          onRefreshData={loadCatalogData}
+        />
+      );
+    }
+
+    if (view.name === 'category') {
+      return (
+        <CategoryBrowseView
+          category={view.category}
+          catalog={combinedCatalog}
+          categories={categories}
+          libraryMap={libraryMap}
+          onBack={navigateBack}
+          onSelectMedia={(id) => navigateTo({ name: 'detail', mediaId: id })}
+          onToggleBookmark={handleToggleBookmark}
+        />
+      );
+    }
+
+    if (view.name === 'detail') {
+      const found = combinedCatalog.find((m) => m.id === view.mediaId);
+      if (!found) {
+        return (
+          <div className="border border-neutral-800 rounded-2xl p-8 text-center space-y-3">
+            <p className="text-sm text-neutral-400">Media item not found.</p>
+            <button
+              type="button"
+              onClick={navigateBack}
+              className="h-10 px-5 rounded-full bg-white text-black text-xs font-medium"
+            >
+              Go back
+            </button>
+          </div>
+        );
+      }
+      return (
+        <MediaDetailView
+          item={found}
+          catalog={combinedCatalog}
+          libraryEntry={libraryMap[found.id]}
+          onBack={navigateBack}
+          onPlay={handleOpenPlayer}
+          onSelectRelated={(id) => navigateTo({ name: 'detail', mediaId: id })}
+          onToggleBookmark={handleToggleBookmark}
+          onToggleFavorite={handleToggleFavorite}
+          onAddToQueue={handleAddToQueue}
+        />
+      );
+    }
+
+    if (view.name === 'player') {
+      const found = combinedCatalog.find((m) => m.id === view.mediaId);
+      if (!found) {
+        return (
+          <div className="border border-neutral-800 rounded-2xl p-8 text-center space-y-3">
+            <p className="text-sm text-neutral-400">Media source unavailable.</p>
+            <button
+              type="button"
+              onClick={navigateBack}
+              className="h-10 px-5 rounded-full bg-white text-black text-xs font-medium"
+            >
+              Go back
+            </button>
+          </div>
+        );
+      }
+      return (
+        <MediaPlayerView
+          item={found}
+          initialEpisodeId={view.episodeId}
+          libraryEntry={libraryMap[found.id]}
+          preferences={profile?.preferences || DEFAULT_PREFERENCES}
+          onBack={navigateBack}
+          onSaveProgress={(item, prog, dur, epId, page) => {
+            void handleSaveProgress(item, prog, dur, epId, page);
+          }}
+          onStartAudioTrack={handleStartAudioTrack}
+          onSelectEpisode={(epId) =>
+            setView({ name: 'player', mediaId: found.id, episodeId: epId })
+          }
+        />
+      );
+    }
+
+    if (view.tab === 'explore') {
+      const allCats: { key: MediaCategory; label: string; icon: React.ReactNode }[] = [
+        { key: 'movie', label: 'Movies', icon: <Film className="w-5 h-5" strokeWidth={1.5} /> },
+        { key: 'tv_show', label: 'TV Shows', icon: <Tv className="w-5 h-5" strokeWidth={1.5} /> },
+        { key: 'anime', label: 'Anime', icon: <Tv className="w-5 h-5" strokeWidth={1.5} /> },
+        { key: 'music', label: 'Music', icon: <Music className="w-5 h-5" strokeWidth={1.5} /> },
+        {
+          key: 'course',
+          label: 'Courses',
+          icon: <GraduationCap className="w-5 h-5" strokeWidth={1.5} />,
+        },
+        { key: 'pdf', label: 'PDFs', icon: <BookOpen className="w-5 h-5" strokeWidth={1.5} /> },
+      ];
+
+      return (
+        <div className="space-y-8">
+          <div className="space-y-4">
+            <h1 className="text-2xl sm:text-3xl font-semibold tracking-tight text-white">
+              Explore
+            </h1>
+            <SearchBar
+              query={searchQuery}
+              onQueryChange={(val) => {
+                setSearchQuery(val);
+                if (!val.trim()) {
+                  setActiveSearchQuery('');
+                  setAiSearchResult(null);
+                }
+              }}
+              onSubmitSearch={handleSubmitSearch}
+              onAiSearch={handleAiSearch}
+              aiSearching={aiSearching}
+              catalog={combinedCatalog}
+              searchHistory={searchHistory}
+              onDeleteHistory={async (id) => {
+                if (!user) return;
+                await deleteSearchHistoryEntry(user.uid, id);
+                setSearchHistory(await fetchSearchHistory(user.uid));
+              }}
+              onSelectMedia={(id) => navigateTo({ name: 'detail', mediaId: id })}
+            />
+          </div>
+
+          {/* All 6 Media Categories */}
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+            {allCats.map((c) => (
+              <button
+                key={c.key}
+                type="button"
+                onClick={() => navigateTo({ name: 'category', category: c.key })}
+                className="border border-neutral-800 rounded-2xl p-4 text-left hover:border-neutral-600 transition-colors flex flex-col justify-between min-h-[104px]"
+              >
+                <div className="text-neutral-300">{c.icon}</div>
+                <div className="mt-4">
+                  <div className="text-sm font-medium text-white">{c.label}</div>
+                  <div className="text-xs text-neutral-500 font-mono-tabular">
+                    {categoryCounts[c.key]} items
+                  </div>
+                </div>
+              </button>
+            ))}
+          </div>
+
+          {/* AI Recommendations trigger */}
+          {combinedCatalog.length > 0 && (
+            <div className="border border-neutral-800 rounded-2xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div>
+                <h2 className="text-sm font-medium text-white">AI Discovery</h2>
+                <p className="text-xs text-neutral-400 mt-1">
+                  {aiRecommendNote ||
+                    'Generate personalized recommendations from your catalog and watch history via NVIDIA AI.'}
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={aiRecommendLoading}
+                onClick={handleTriggerAiRecommendations}
+                className="h-10 px-4 rounded-full bg-white text-black text-xs font-medium hover:bg-neutral-200 disabled:opacity-50 flex items-center gap-1.5 shrink-0"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                <span>{aiRecommendLoading ? 'Analyzing...' : 'Recommend for Me'}</span>
+              </button>
+            </div>
+          )}
+
+          {aiError && (
+            <div className="border border-neutral-700 rounded-xl px-4 py-3 text-xs text-neutral-200">
+              {aiError}
+            </div>
+          )}
+
+          {aiRecommendedIds.length > 0 && (
+            <section className="space-y-3">
+              <h2 className="text-base font-semibold text-white">AI Picks</h2>
+              <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4">
+                {aiRecommendedIds
+                  .map((id) => combinedCatalog.find((m) => m.id === id))
+                  .filter((m): m is MediaItem => Boolean(m))
+                  .map((item) => (
+                    <MediaCard
+                      key={item.id}
+                      item={item}
+                      libraryEntry={libraryMap[item.id]}
+                      onSelect={(id) => navigateTo({ name: 'detail', mediaId: id })}
+                      onToggleBookmark={handleToggleBookmark}
+                    />
+                  ))}
+              </div>
+            </section>
+          )}
+        </div>
+      );
+    }
+
+    if (view.tab === 'bookmarks') {
+      return (
+        <BookmarksView
+          user={user}
+          catalog={combinedCatalog}
+          libraryEntries={libraryEntries}
+          onSelectMedia={(id) => navigateTo({ name: 'detail', mediaId: id })}
+          onToggleBookmark={handleToggleBookmark}
+          onSignIn={handleSignIn}
+        />
+      );
+    }
+
+    if (view.tab === 'library') {
+      return (
+        <LibraryView
+          user={user}
+          catalog={combinedCatalog}
+          libraryEntries={libraryEntries}
+          jellyfinConfig={jellyfinConfig}
+          jellyfinSession={jellyfinSession}
+          jellyfinItems={jellyfinItems}
+          onSetJellyfinSession={(session, items) => {
+            setJellyfinSession(session);
+            setJellyfinItems(items);
+          }}
+          onRefreshJellyfinConfig={async () => {
+            if (user) setJellyfinConfig(await fetchJellyfinConfig(user.uid));
+          }}
+          onSelectMedia={(id) => navigateTo({ name: 'detail', mediaId: id })}
+          onToggleBookmark={handleToggleBookmark}
+          onSignIn={handleSignIn}
+        />
+      );
+    }
+
+    if (view.tab === 'profile') {
+      return (
+        <ProfileView
+          user={user}
+          profile={profile}
+          onSignIn={handleSignIn}
+          onSignOut={handleSignOut}
+          onOpenAdmin={() => navigateTo({ name: 'admin' })}
+          onProfileUpdated={async () => {
+            if (user) await loadUserData(user);
+          }}
+        />
+      );
+    }
+
+    // --- HOMEPAGE ---
+    const exploreCards: {
+      key: MediaCategory | 'videos';
+      title: string;
+      count: number;
+      icon: React.ReactNode;
+    }[] = [
+      {
+        key: 'videos',
+        title: 'Videos',
+        count: categoryCounts.videos,
+        icon: <Film className="w-5 h-5" strokeWidth={1.5} />,
+      },
+      {
+        key: 'music',
+        title: 'Music',
+        count: categoryCounts.music,
+        icon: <Music className="w-5 h-5" strokeWidth={1.5} />,
+      },
+      {
+        key: 'pdf',
+        title: 'Reading',
+        count: categoryCounts.pdf,
+        icon: <BookOpen className="w-5 h-5" strokeWidth={1.5} />,
+      },
+      {
+        key: 'course',
+        title: 'Learning',
+        count: categoryCounts.course,
+        icon: <GraduationCap className="w-5 h-5" strokeWidth={1.5} />,
+      },
+    ];
+
+    const isSearchingOrFiltered = Boolean(activeSearchQuery || aiSearchResult || topPill !== 'all');
+
+    return (
+      <div className="space-y-8">
+        {/* Heading */}
+        <div className="space-y-5">
+          <h1 className="text-3xl sm:text-4xl font-semibold tracking-tight text-white">
+            Everything, in one place.
+          </h1>
+
+          <SearchBar
+            query={searchQuery}
+            onQueryChange={(val) => {
+              setSearchQuery(val);
+              if (!val.trim()) {
+                setActiveSearchQuery('');
+                setAiSearchResult(null);
+              }
+            }}
+            onSubmitSearch={handleSubmitSearch}
+            onAiSearch={handleAiSearch}
+            aiSearching={aiSearching}
+            catalog={combinedCatalog}
+            searchHistory={searchHistory}
+            onDeleteHistory={async (id) => {
+              if (!user) return;
+              await deleteSearchHistoryEntry(user.uid, id);
+              setSearchHistory(await fetchSearchHistory(user.uid));
+            }}
+            onSelectMedia={(id) => navigateTo({ name: 'detail', mediaId: id })}
+          />
+
+          {/* Minimal Category Pills */}
+          <div className="flex items-center gap-2 overflow-x-auto pb-1">
+            {TOP_PILLS.map((pill) => (
+              <button
+                key={pill.key}
+                type="button"
+                onClick={() => setTopPill(pill.key)}
+                className={`px-4 py-2 rounded-full text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+                  topPill === pill.key
+                    ? 'bg-white text-black'
+                    : 'bg-black text-neutral-400 border border-neutral-800 hover:text-white'
+                }`}
+              >
+                {pill.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {authError && (
+          <div className="border border-neutral-700 rounded-xl px-4 py-3 text-xs text-neutral-200">
+            {authError}
+          </div>
+        )}
+        {aiError && (
+          <div className="border border-neutral-700 rounded-xl px-4 py-3 text-xs text-neutral-200">
+            {aiError}
+          </div>
+        )}
+        {aiSearchResult && (
+          <div className="border border-neutral-800 rounded-2xl px-4 py-3 flex items-center justify-between gap-3">
+            <p className="text-xs text-neutral-300">{aiSearchResult.interpretation}</p>
+            <button
+              type="button"
+              onClick={() => {
+                setSearchQuery('');
+                setActiveSearchQuery('');
+                setAiSearchResult(null);
+              }}
+              className="text-xs text-white underline shrink-0"
+            >
+              Reset
+            </button>
+          </div>
+        )}
+
+        {/* Explore Section (Videos, Music, Reading, Learning) */}
+        {!isSearchingOrFiltered && (
+          <section className="space-y-3">
+            <div className="flex items-center justify-between">
+              <h2 className="text-base font-semibold text-white">Explore</h2>
+              <button
+                type="button"
+                onClick={() => switchTab('explore')}
+                className="text-xs text-neutral-400 hover:text-white"
+              >
+                All categories
+              </button>
+            </div>
+            <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+              {exploreCards.map((card) => (
+                <button
+                  key={card.key}
+                  type="button"
+                  onClick={() => navigateTo({ name: 'category', category: card.key })}
+                  className="border border-neutral-800 rounded-2xl p-4 text-left hover:border-neutral-600 transition-colors flex flex-col justify-between min-h-[104px] bg-black"
+                >
+                  <div className="text-white">{card.icon}</div>
+                  <div className="mt-4">
+                    <div className="text-sm font-medium text-white">{card.title}</div>
+                    <div className="text-xs text-neutral-500 font-mono-tabular">
+                      {card.count} {card.count === 1 ? 'item' : 'items'}
+                    </div>
+                  </div>
+                </button>
+              ))}
+            </div>
+          </section>
+        )}
+
+        {/* Loading Skeleton */}
+        {loadingCatalog ? (
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+            {[1, 2, 3, 4].map((n) => (
+              <div key={n} className="space-y-2">
+                <div className="aspect-[4/3] rounded-2xl bg-neutral-950 border border-neutral-900 animate-pulse" />
+                <div className="h-3.5 w-3/4 rounded bg-neutral-950 animate-pulse" />
+              </div>
+            ))}
+          </div>
+        ) : catalogError ? (
+          <div className="border border-neutral-800 rounded-2xl p-6 text-center space-y-3">
+            <p className="text-sm text-neutral-300">{catalogError}</p>
+            <button
+              type="button"
+              onClick={loadCatalogData}
+              className="h-10 px-5 rounded-full bg-white text-black text-xs font-medium"
+            >
+              Retry
+            </button>
+          </div>
+        ) : combinedCatalog.length === 0 ? (
+          <div className="border border-neutral-800 rounded-2xl p-8 text-center space-y-4">
+            <h2 className="text-base font-medium text-white">Your AIT catalog is empty</h2>
+            <p className="text-sm text-neutral-400 max-w-md mx-auto">
+              Add movies, TV shows, anime, music, courses, or PDFs via the Admin Panel, or connect your Jellyfin server in Library.
+            </p>
+            <div className="flex flex-wrap items-center justify-center gap-3">
+              {isAdmin ? (
+                <button
+                  type="button"
+                  onClick={() => navigateTo({ name: 'admin' })}
+                  className="h-10 px-5 rounded-full bg-white text-black text-xs font-medium hover:bg-neutral-200"
+                >
+                  Open Admin Panel
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => switchTab('library')}
+                  className="h-10 px-5 rounded-full border border-neutral-800 text-xs text-white hover:bg-neutral-900"
+                >
+                  Connect Jellyfin Server
+                </button>
+              )}
+            </div>
+          </div>
+        ) : isSearchingOrFiltered ? (
+          <section className="space-y-3">
+            <div className="flex items-center justify-between">
+              <h2 className="text-base font-semibold text-white">
+                {activeSearchQuery
+                  ? `Results for "${activeSearchQuery}"`
+                  : categoryPluralLabel(topPill === 'videos' ? 'videos' : topPill === 'music' ? 'music' : topPill === 'courses' ? 'course' : 'pdf')}
+              </h2>
+              <span className="text-xs text-neutral-500 font-mono-tabular">
+                {filteredCatalog.length}
+              </span>
+            </div>
+            {filteredCatalog.length === 0 ? (
+              <div className="border border-neutral-800 rounded-2xl p-8 text-center">
+                <p className="text-sm text-neutral-400">No matching media found.</p>
+              </div>
+            ) : (
+              <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4">
+                {filteredCatalog.map((item) => (
+                  <MediaCard
+                    key={item.id}
+                    item={item}
+                    libraryEntry={libraryMap[item.id]}
+                    onSelect={(id) => navigateTo({ name: 'detail', mediaId: id })}
+                    onToggleBookmark={handleToggleBookmark}
+                  />
+                ))}
+              </div>
+            )}
+          </section>
+        ) : (
+          <div className="space-y-8">
+            {/* Conditional Non-Empty Sections */}
+            {sectionsMap.map((sec) => (
+              <section key={sec.key} className="space-y-3">
+                <div className="flex items-center justify-between">
+                  <h2 className="text-base font-semibold text-white">{sec.title}</h2>
+                  {sec.onMore && (
+                    <button
+                      type="button"
+                      onClick={sec.onMore}
+                      className="text-xs text-neutral-400 hover:text-white"
+                    >
+                      View all
+                    </button>
+                  )}
+                </div>
+                <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4">
+                  {sec.items.map((item) => (
+                    <MediaCard
+                      key={`${sec.key}-${item.id}`}
+                      item={item}
+                      libraryEntry={libraryMap[item.id]}
+                      onSelect={(id) => navigateTo({ name: 'detail', mediaId: id })}
+                      onToggleBookmark={handleToggleBookmark}
+                    />
+                  ))}
+                </div>
+              </section>
+            ))}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const navItems: { tab: ActiveTab; label: string; icon: React.ReactNode }[] = [
+    { tab: 'home', label: 'Home', icon: <Home className="w-5 h-5" strokeWidth={1.75} /> },
+    { tab: 'explore', label: 'Explore', icon: <Compass className="w-5 h-5" strokeWidth={1.75} /> },
+    {
+      tab: 'bookmarks',
+      label: 'Bookmarks',
+      icon: <Bookmark className="w-5 h-5" strokeWidth={1.75} />,
+    },
+    { tab: 'library', label: 'Library', icon: <Library className="w-5 h-5" strokeWidth={1.75} /> },
+    { tab: 'profile', label: 'Profile', icon: <UserIcon className="w-5 h-5" strokeWidth={1.75} /> },
+  ];
+
+  return (
+    <ErrorBoundary>
+      <div className="min-h-screen bg-black text-white flex">
+        {/* Desktop Sidebar */}
+        <aside className="hidden md:flex flex-col w-56 fixed inset-y-0 left-0 border-r border-neutral-900 bg-black px-4 py-6 z-30">
+          <button
+            type="button"
+            onClick={() => switchTab('home')}
+            className="text-left px-3 mb-8 focus-visible:outline-none"
+          >
+            <span className="text-lg font-semibold tracking-tight text-white">AIT</span>
+          </button>
+
+          <nav className="flex-1 space-y-1">
+            {navItems.map((item) => {
+              const active = activeTab === item.tab;
+              return (
+                <button
+                  key={item.tab}
+                  type="button"
+                  onClick={() => switchTab(item.tab)}
+                  className={`w-full px-3 h-11 rounded-xl flex items-center gap-3 text-sm transition-colors ${
+                    active
+                      ? 'bg-neutral-950 text-white font-medium border border-neutral-800'
+                      : 'text-neutral-400 hover:text-white'
+                  }`}
+                >
+                  {item.icon}
+                  <span>{item.label}</span>
+                </button>
+              );
+            })}
+
+            {isAdmin && (
+              <button
+                type="button"
+                onClick={() => navigateTo({ name: 'admin' })}
+                className={`w-full px-3 h-11 rounded-xl flex items-center gap-3 text-sm transition-colors mt-4 ${
+                  view.name === 'admin'
+                    ? 'bg-neutral-950 text-white font-medium border border-neutral-800'
+                    : 'text-neutral-400 hover:text-white'
+                }`}
+              >
+                <Shield className="w-5 h-5" strokeWidth={1.75} />
+                <span>Admin Panel</span>
+              </button>
+            )}
+          </nav>
+
+          {authReady && !user && (
+            <button
+              type="button"
+              onClick={handleSignIn}
+              className="h-10 px-4 rounded-full bg-white text-black text-xs font-medium hover:bg-neutral-200 transition-colors"
+            >
+              Sign in
+            </button>
+          )}
+        </aside>
+
+        {/* Main Content Column */}
+        <div className="flex-1 md:pl-56 flex flex-col min-w-0">
+          {/* Mobile Compact Top Header */}
+          <header className="md:hidden flex items-center justify-between px-4 h-13 border-b border-neutral-900 bg-black sticky top-0 z-20">
+            <button
+              type="button"
+              onClick={() => switchTab('home')}
+              className="text-base font-semibold tracking-tight text-white"
+            >
+              AIT
+            </button>
+
+            <div className="flex items-center gap-2">
+              {isAdmin && (
+                <button
+                  type="button"
+                  onClick={() => navigateTo({ name: 'admin' })}
+                  className="h-9 px-3 rounded-full border border-neutral-800 text-xs text-white flex items-center gap-1.5"
+                >
+                  <Shield className="w-3.5 h-3.5" />
+                  <span>Admin</span>
+                </button>
+              )}
+              {authReady && !user && (
+                <button
+                  type="button"
+                  onClick={handleSignIn}
+                  className="h-9 px-3.5 rounded-full bg-white text-black text-xs font-medium"
+                >
+                  Sign in
+                </button>
+              )}
+            </div>
+          </header>
+
+          <main
+            className={`flex-1 w-full max-w-5xl mx-auto px-4 sm:px-6 pt-6 ${
+              audioQueue.length > 0 ? 'pb-40 md:pb-24' : 'pb-24 md:pb-12'
+            }`}
+          >
+            {renderMainContent()}
+          </main>
+        </div>
+
+        {/* Persistent Background Music Player */}
+        <MiniAudioPlayer
+          queue={audioQueue}
+          currentIndex={audioIndex}
+          startAtSeconds={audioStartSeconds}
+          onChangeIndex={(idx) => setAudioIndex(idx)}
+          onRemoveFromQueue={(idx) => {
+            setAudioQueue((prev) => {
+              const next = prev.filter((_, i) => i !== idx);
+              if (audioIndex >= next.length) {
+                setAudioIndex(Math.max(0, next.length - 1));
+              }
+              return next;
+            });
+          }}
+          onClearQueue={() => {
+            setAudioQueue([]);
+            setAudioIndex(0);
+          }}
+          onSaveProgress={(item, cur, dur) => {
+            void handleSaveProgress(item, cur, dur, '', 0);
+          }}
+        />
+
+        {/* Thin Mobile Bottom Navigation: Home | Explore | Bookmarks | Library | Profile */}
+        <nav
+          aria-label="Bottom Navigation"
+          className="md:hidden fixed bottom-0 left-0 right-0 z-40 h-16 bg-black border-t border-neutral-900 grid grid-cols-5 items-center"
+        >
+          {navItems.map((item) => {
+            const active = activeTab === item.tab;
+            return (
+              <button
+                key={item.tab}
+                type="button"
+                onClick={() => switchTab(item.tab)}
+                className={`h-full flex flex-col items-center justify-center gap-1 transition-colors ${
+                  active ? 'text-white' : 'text-neutral-500 hover:text-neutral-300'
+                }`}
+              >
+                {item.icon}
+                <span className="text-[10px] font-medium tracking-tight">{item.label}</span>
+              </button>
+            );
+          })}
+        </nav>
+      </div>
+    </ErrorBoundary>
+  );
+}
