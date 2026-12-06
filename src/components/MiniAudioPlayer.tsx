@@ -11,7 +11,7 @@ import {
   Volume2,
   X,
 } from 'lucide-react';
-import { formatDuration, isSafeHttpUrl } from '../lib/validators';
+import { formatDuration } from '../lib/validators';
 import type { MediaItem } from '../types';
 
 interface MiniAudioPlayerProps {
@@ -44,13 +44,19 @@ export const MiniAudioPlayer: React.FC<MiniAudioPlayerProps> = ({
   const lastSavedRef = useRef<number>(0);
 
   const track = queue[currentIndex] || null;
-  const safeUrl = track && isSafeHttpUrl(track.mediaUrl) ? track.mediaUrl : '';
+  const streamUrl = track
+    ? track.isJellyfin && track.jellyfinStreamUrl
+      ? track.jellyfinStreamUrl
+      : track.streamRef
+      ? `/api/stream/play?ref=${encodeURIComponent(track.streamRef)}`
+      : ''
+    : '';
 
   useEffect(() => {
     setAudioError(null);
-    if (!track || !safeUrl || !audioRef.current) return;
+    if (!track || !streamUrl || !audioRef.current) return;
     const audio = audioRef.current;
-    audio.src = safeUrl;
+    audio.src = streamUrl;
     audio.load();
     audio
       .play()
@@ -78,7 +84,7 @@ export const MiniAudioPlayer: React.FC<MiniAudioPlayerProps> = ({
         if (currentIndex < queue.length - 1) onChangeIndex(currentIndex + 1);
       });
     }
-  }, [track?.id, safeUrl]);
+  }, [track?.id, streamUrl]);
 
   if (!track) return null;
 
@@ -98,9 +104,13 @@ export const MiniAudioPlayer: React.FC<MiniAudioPlayerProps> = ({
   };
 
   return (
-    <div className="fixed bottom-16 md:bottom-0 left-0 md:left-56 right-0 z-40 bg-black border-t border-neutral-800">
+    <div
+      className="fixed bottom-16 md:bottom-0 left-0 md:left-56 right-0 z-40 bg-black border-t border-neutral-800 select-none"
+      onContextMenu={(e) => e.preventDefault()}
+    >
       <audio
         ref={audioRef}
+        controlsList="nodownload"
         onLoadedMetadata={() => {
           const a = audioRef.current;
           if (!a) return;
@@ -135,7 +145,6 @@ export const MiniAudioPlayer: React.FC<MiniAudioPlayerProps> = ({
         }}
       />
 
-      {/* Queue Drawer */}
       {showQueue && (
         <div className="border-b border-neutral-800 max-h-64 overflow-y-auto bg-black">
           <div className="flex items-center justify-between px-4 py-2.5 border-b border-neutral-900">
@@ -192,7 +201,6 @@ export const MiniAudioPlayer: React.FC<MiniAudioPlayerProps> = ({
         </div>
       )}
 
-      {/* Seek bar */}
       <input
         type="range"
         min={0}

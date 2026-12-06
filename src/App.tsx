@@ -37,6 +37,9 @@ import {
   fetchUserLibrary,
   incrementMediaViewCount,
   isVerifiedAdminEmail,
+  subscribeToCatalog,
+  subscribeToCategories,
+  subscribeToHomepageConfig,
   upsertUserLibraryEntry,
 } from './services/firestoreService';
 import { aiRecommendMedia, aiSearchCatalog } from './services/nvidiaAiService';
@@ -53,6 +56,7 @@ import type {
   MediaItem,
   NvidiaAiConfig,
   SearchHistoryEntry,
+  TmdbApiConfig,
   TopFilterPill,
   UserLibraryEntry,
   UserProfile,
@@ -70,6 +74,7 @@ import {
   LibraryView,
   ProfileView,
 } from './components/ProfileAndLibraryViews';
+import { LegalView } from './components/LegalViews';
 
 // ============================================================================
 // NVIDIA AI API CONFIGURATION
@@ -81,6 +86,17 @@ export const NVIDIA_AI_CONFIG: NvidiaAiConfig = {
   apiKey: 'YOUR_NVIDIA_API_KEY_HERE',
   endpoint: 'https://integrate.api.nvidia.com/v1/chat/completions',
   model: 'meta/llama-3.1-70b-instruct',
+};
+
+// ============================================================================
+// TMDB API CONFIGURATION
+// Replace `apiKey` below with your TMDB v3 API key or v4 Read Access Token
+// (or configure TMDB_API_KEY in the server environment).
+// ============================================================================
+export const TMDB_API_CONFIG: TmdbApiConfig = {
+  apiKey: 'YOUR_TMDB_API_KEY_HERE',
+  endpoint: 'https://api.themoviedb.org/3',
+  imageBaseUrl: 'https://image.tmdb.org/t/p/w780',
 };
 
 const TOP_PILLS: { key: TopFilterPill; label: string }[] = [
@@ -100,7 +116,14 @@ export default function App() {
   const [authError, setAuthError] = useState<{ code: string; message: string } | null>(null);
 
   // Navigation
-  const [view, setView] = useState<AppView>({ name: 'tab', tab: 'home' });
+  const [view, setView] = useState<AppView>(() => {
+    if (typeof window !== 'undefined') {
+      const p = window.location.pathname.toLowerCase().replace(/\/+$/, '');
+      if (p === '/privacy') return { name: 'privacy' };
+      if (p === '/terms') return { name: 'terms' };
+    }
+    return { name: 'tab', tab: 'home' };
+  });
   const [viewHistory, setViewHistory] = useState<AppView[]>([]);
 
   // Catalog & Platform config
@@ -164,16 +187,20 @@ export default function App() {
     setLoadingCatalog(true);
     setCatalogError(null);
     try {
-      const [mediaList, cats, sources, hpConfig] = await Promise.all([
+      const [mediaList, cats, hpConfig] = await Promise.all([
         fetchAllMedia(),
         fetchCategories(),
-        fetchExternalSources(),
         fetchHomepageConfig(),
       ]);
       setCatalog(mediaList);
       setCategories(cats);
-      setExternalSources(sources);
       setHomepageConfig(hpConfig);
+      if (isVerifiedAdminEmail(auth.currentUser)) {
+        const sources = await fetchExternalSources();
+        setExternalSources(sources);
+      } else {
+        setExternalSources([]);
+      }
     } catch (err) {
       setCatalogError(
         err instanceof Error ? err.message : 'Unable to load media catalog.'
@@ -195,6 +222,12 @@ export default function App() {
       setLibraryEntries(lib);
       setSearchHistory(hist);
       setJellyfinConfig(jf);
+      if (isVerifiedAdminEmail(currentUser)) {
+        const sources = await fetchExternalSources();
+        setExternalSources(sources);
+      } else {
+        setExternalSources([]);
+      }
     } catch (err) {
       console.error('Failed loading user data:', err);
       const raw = err instanceof Error ? err.message : String(err);
@@ -211,8 +244,30 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    void loadCatalogData();
-  }, [loadCatalogData]);
+    setLoadingCatalog(true);
+    setCatalogError(null);
+    const unsubMedia = subscribeToCatalog(
+      (items) => {
+        setCatalog(items);
+        setLoadingCatalog(false);
+      },
+      (err) => {
+        setCatalogError(err.message || 'Unable to load media catalog.');
+        setLoadingCatalog(false);
+      }
+    );
+    const unsubCats = subscribeToCategories((cats) => {
+      setCategories(cats);
+    });
+    const unsubHp = subscribeToHomepageConfig((cfg) => {
+      setHomepageConfig(cfg);
+    });
+    return () => {
+      unsubMedia();
+      unsubCats();
+      unsubHp();
+    };
+  }, []);
 
   useEffect(() => {
     void getRedirectResult(auth).catch((err) => {
@@ -230,26 +285,85 @@ export default function App() {
         setLibraryEntries([]);
         setSearchHistory([]);
         setJellyfinConfig(null);
+        setExternalSources([]);
       }
     });
     return unsub;
   }, [loadUserData]);
+
+  useEffect(() => {
+    const handlePopState = () => {
+      if (typeof window === 'undefined') return;
+      const p = window.location.pathname.toLowerCase().replace(/\/+$/, '');
+      if (p === '/privacy') {
+        setView({ name: 'privacy' });
+      } else if (p === '/terms') {
+        setView({ name: 'terms' });
+      } else {
+        setView((prev) =>
+          prev.name === 'privacy' || prev.name === 'terms'
+            ? { name: 'tab', tab: 'home' }
+            : prev
+        );
+      }
+    };
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, []);
 
   const navigateTo = useCallback((nextView: AppView) => {
     setView((prev) => {
       setViewHistory((hist) => [...hist.slice(-15), prev]);
       return nextView;
     });
+    if (typeof window !== 'undefined') {
+      if (nextView.name === 'privacy') {
+        if (window.location.pathname !== '/privacy') {
+          window.history.pushState({ view: 'privacy' }, '', '/privacy');
+        }
+      } else if (nextView.name === 'terms') {
+        if (window.location.pathname !== '/terms') {
+          window.history.pushState({ view: 'terms' }, '', '/terms');
+        }
+      } else if (
+        window.location.pathname === '/privacy' ||
+        window.location.pathname === '/terms'
+      ) {
+        window.history.pushState(null, '', '/');
+      }
+    }
     window.scrollTo({ top: 0 });
   }, []);
 
   const navigateBack = useCallback(() => {
     setViewHistory((hist) => {
       if (hist.length === 0) {
+        if (
+          typeof window !== 'undefined' &&
+          (window.location.pathname === '/privacy' || window.location.pathname === '/terms')
+        ) {
+          window.history.pushState(null, '', '/');
+        }
         setView({ name: 'tab', tab: 'home' });
         return [];
       }
       const prev = hist[hist.length - 1];
+      if (typeof window !== 'undefined') {
+        if (prev.name === 'privacy') {
+          if (window.location.pathname !== '/privacy') {
+            window.history.pushState({ view: 'privacy' }, '', '/privacy');
+          }
+        } else if (prev.name === 'terms') {
+          if (window.location.pathname !== '/terms') {
+            window.history.pushState({ view: 'terms' }, '', '/terms');
+          }
+        } else if (
+          window.location.pathname === '/privacy' ||
+          window.location.pathname === '/terms'
+        ) {
+          window.history.pushState(null, '', '/');
+        }
+      }
       setView(prev);
       return hist.slice(0, -1);
     });
@@ -257,6 +371,12 @@ export default function App() {
 
   const switchTab = useCallback((tab: ActiveTab) => {
     setViewHistory([]);
+    if (
+      typeof window !== 'undefined' &&
+      (window.location.pathname === '/privacy' || window.location.pathname === '/terms')
+    ) {
+      window.history.pushState(null, '', '/');
+    }
     setView({ name: 'tab', tab });
     window.scrollTo({ top: 0 });
   }, []);
@@ -451,6 +571,18 @@ export default function App() {
     }
 
     const q = activeSearchQuery.trim().toLowerCase();
+    const genreAliases: Record<string, string[]> = {
+      funny: ['comedy', 'parody', 'sitcom'],
+      scary: ['horror', 'thriller'],
+      spooky: ['horror'],
+      cartoon: ['animation'],
+      animated: ['animation'],
+      love: ['romance'],
+      space: ['sci-fi', 'science fiction'],
+      scifi: ['sci-fi', 'science fiction'],
+      fight: ['action'],
+    };
+    const aliasMatches = genreAliases[q] || [];
     return combinedCatalog.filter((item) => {
       if (!matchesTopPill(item.category, topPill)) return false;
       if (!q) return true;
@@ -458,7 +590,10 @@ export default function App() {
         item.title.toLowerCase().includes(q) ||
         item.description.toLowerCase().includes(q) ||
         item.authorOrCreator.toLowerCase().includes(q) ||
-        item.genres.some((g) => g.toLowerCase().includes(q))
+        item.genres.some((g) => {
+          const gl = g.toLowerCase();
+          return gl.includes(q) || aliasMatches.some((alias) => gl.includes(alias));
+        })
       );
     });
   }, [combinedCatalog, topPill, activeSearchQuery, aiSearchResult]);
@@ -554,6 +689,16 @@ export default function App() {
   const activeTab: ActiveTab | null = view.name === 'tab' ? view.tab : null;
 
   const renderMainContent = () => {
+    if (view.name === 'privacy' || view.name === 'terms') {
+      return (
+        <LegalView
+          page={view.name}
+          onNavigate={(target) => navigateTo({ name: target })}
+          onBack={navigateBack}
+        />
+      );
+    }
+
     if (view.name === 'admin') {
       return (
         <AdminPanelView
@@ -563,6 +708,7 @@ export default function App() {
           externalSources={externalSources}
           homepageConfig={homepageConfig}
           aiConfig={NVIDIA_AI_CONFIG}
+          tmdbConfig={TMDB_API_CONFIG}
           onBack={navigateBack}
           onRefreshData={loadCatalogData}
         />
@@ -573,6 +719,7 @@ export default function App() {
       return (
         <CategoryBrowseView
           category={view.category}
+          initialGenre={view.initialGenre}
           catalog={combinedCatalog}
           categories={categories}
           libraryMap={libraryMap}
@@ -711,6 +858,33 @@ export default function App() {
             ))}
           </div>
 
+          {/* Browse by Genre (Auto-populated from TMDB & catalog) */}
+          {(() => {
+            const genreSet = new Set<string>();
+            combinedCatalog.forEach((m) => m.genres.forEach((g) => genreSet.add(g)));
+            const activeGenres = Array.from(genreSet).sort((a, b) => a.localeCompare(b));
+            if (activeGenres.length === 0) return null;
+            return (
+              <section className="space-y-2.5">
+                <h2 className="text-sm font-medium text-neutral-400">Browse by Genre</h2>
+                <div className="flex flex-wrap gap-2">
+                  {activeGenres.map((genre) => (
+                    <button
+                      key={genre}
+                      type="button"
+                      onClick={() =>
+                        navigateTo({ name: 'category', category: 'videos', initialGenre: genre })
+                      }
+                      className="px-3.5 py-1.5 rounded-full border border-neutral-800 text-xs text-neutral-200 hover:border-white hover:text-white transition-colors"
+                    >
+                      {genre}
+                    </button>
+                  ))}
+                </div>
+              </section>
+            );
+          })()}
+
           {/* AI Recommendations trigger */}
           {combinedCatalog.length > 0 && (
             <div className="border border-neutral-800 rounded-2xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
@@ -812,6 +986,8 @@ export default function App() {
             if (user) await loadUserData(user);
           }}
           authLoading={authLoading}
+          onOpenPrivacy={() => navigateTo({ name: 'privacy' })}
+          onOpenTerms={() => navigateTo({ name: 'terms' })}
         />
       );
     }
@@ -882,7 +1058,7 @@ export default function App() {
           />
 
           {/* Minimal Category Pills */}
-          <div className="flex items-center gap-2 overflow-x-auto pb-1">
+          <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-1">
             {TOP_PILLS.map((pill) => (
               <button
                 key={pill.key}
@@ -1083,7 +1259,7 @@ export default function App() {
 
   return (
     <ErrorBoundary>
-      <div className="min-h-screen bg-black text-white flex">
+      <div className="min-h-screen w-full max-w-full overflow-x-clip bg-black text-white flex">
         {/* Desktop Sidebar */}
         <aside className="hidden md:flex flex-col w-56 fixed inset-y-0 left-0 border-r border-neutral-900 bg-black px-4 py-6 z-30">
           <button
@@ -1140,6 +1316,34 @@ export default function App() {
               {authLoading ? 'Signing in...' : 'Sign in'}
             </button>
           )}
+
+          {/* Desktop Sidebar Aggregator & Legal Links */}
+          <div className="pt-4 mt-auto border-t border-neutral-900/80 space-y-2">
+            <p className="text-[11px] text-neutral-500 leading-snug">
+              AIT is a stream aggregator. Content is indexed from external providers.
+            </p>
+            <div className="flex items-center gap-2 text-[11px] text-neutral-400">
+              <button
+                type="button"
+                onClick={() => navigateTo({ name: 'terms' })}
+                className={`hover:text-white transition-colors ${
+                  view.name === 'terms' ? 'text-white underline' : ''
+                }`}
+              >
+                Terms
+              </button>
+              <span className="text-neutral-600">·</span>
+              <button
+                type="button"
+                onClick={() => navigateTo({ name: 'privacy' })}
+                className={`hover:text-white transition-colors ${
+                  view.name === 'privacy' ? 'text-white underline' : ''
+                }`}
+              >
+                Privacy
+              </button>
+            </div>
+          </div>
         </aside>
 
         {/* Main Content Column */}
@@ -1179,7 +1383,7 @@ export default function App() {
           </header>
 
           <main
-            className={`flex-1 w-full max-w-5xl mx-auto px-4 sm:px-6 pt-6 ${
+            className={`flex-1 w-full min-w-0 max-w-5xl mx-auto px-4 sm:px-6 pt-6 ${
               audioQueue.length > 0 ? 'pb-40 md:pb-24' : 'pb-24 md:pb-12'
             }`}
           >
@@ -1216,6 +1420,33 @@ export default function App() {
               </div>
             )}
             {renderMainContent()}
+
+            {/* Global Aggregator Disclaimer & Legal Links */}
+            <footer className="mt-16 pt-8 border-t border-neutral-900 text-xs text-neutral-500 flex flex-col sm:flex-row items-center justify-between gap-4">
+              <div className="space-y-1 text-center sm:text-left">
+                <div className="font-medium text-neutral-300">Alive Internet Theory (AIT)</div>
+                <div className="text-neutral-500 max-w-md">
+                  Unified media indexer & stream aggregator. Media is streamed on demand from external hosts and personal servers without platform file storage.
+                </div>
+              </div>
+              <div className="flex items-center gap-4 text-xs text-neutral-400 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => navigateTo({ name: 'terms' })}
+                  className="hover:text-white transition-colors"
+                >
+                  Terms of Service
+                </button>
+                <span className="text-neutral-700">·</span>
+                <button
+                  type="button"
+                  onClick={() => navigateTo({ name: 'privacy' })}
+                  className="hover:text-white transition-colors"
+                >
+                  Privacy Policy
+                </button>
+              </div>
+            </footer>
           </main>
         </div>
 

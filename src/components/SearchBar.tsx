@@ -31,12 +31,23 @@ export const SearchBar: React.FC<SearchBarProps> = ({
   const suggestions = useMemo(() => {
     const trimmed = query.trim().toLowerCase();
     if (!trimmed) return [];
+    const aliases: Record<string, string[]> = {
+      funny: ['comedy', 'parody', 'sitcom'],
+      scary: ['horror', 'thriller'],
+      cartoon: ['animation'],
+      love: ['romance'],
+      space: ['sci-fi', 'science fiction'],
+    };
+    const aliasMatches = aliases[trimmed] || [];
     return catalog
       .filter(
         (item) =>
           item.title.toLowerCase().includes(trimmed) ||
           item.authorOrCreator.toLowerCase().includes(trimmed) ||
-          item.genres.some((g) => g.toLowerCase().includes(trimmed))
+          item.genres.some((g) => {
+            const gl = g.toLowerCase();
+            return gl.includes(trimmed) || aliasMatches.some((a) => gl.includes(a));
+          })
       )
       .slice(0, 5);
   }, [catalog, query]);

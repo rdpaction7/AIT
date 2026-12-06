@@ -1,5 +1,8 @@
+import crypto from 'crypto';
 import express from 'express';
+import fs from 'fs';
 import path from 'path';
+import { Readable } from 'stream';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
 import { createServer as createViteServer } from 'vite';
@@ -8,6 +11,59 @@ dotenv.config();
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+
+const ADMIN_EMAILS = new Set([
+  'sapnalalwani0000@gmail.com',
+  'tanishqlalwani202@gmail.com',
+]);
+
+// Read Firebase web config safely for ID token verification (requires zero IAM)
+let FIREBASE_API_KEY = '';
+try {
+  const fbRaw = fs.readFileSync(path.resolve(__dirname, 'firebase-applet-config.json'), 'utf8');
+  const fbJson = JSON.parse(fbRaw) as { apiKey?: string };
+  FIREBASE_API_KEY = fbJson.apiKey || '';
+} catch {
+  FIREBASE_API_KEY = '';
+}
+
+// Signing / encryption key for opaque streamRef tokens (AES-256-GCM)
+const STREAM_KEY: Buffer = process.env.STREAM_SIGNING_SECRET
+  ? crypto.createHash('sha256').update(process.env.STREAM_SIGNING_SECRET).digest()
+  : crypto.randomBytes(32);
+
+interface SealedSourcePayload {
+  mediaUrl: string;
+  embedUrl: string;
+  subtitleUrl: string;
+  sourceType: string;
+  iat: number;
+}
+
+function sealToken(payload: unknown): string {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', STREAM_KEY, iv);
+  const plaintext = Buffer.from(JSON.stringify(payload), 'utf8');
+  const encrypted = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `v1.${iv.toString('base64url')}.${tag.toString('base64url')}.${encrypted.toString('base64url')}`;
+}
+
+function unsealToken<T>(token: string): T | null {
+  try {
+    const parts = token.split('.');
+    if (parts.length !== 4 || parts[0] !== 'v1') return null;
+    const iv = Buffer.from(parts[1], 'base64url');
+    const tag = Buffer.from(parts[2], 'base64url');
+    const ciphertext = Buffer.from(parts[3], 'base64url');
+    const decipher = crypto.createDecipheriv('aes-256-gcm', STREAM_KEY, iv);
+    decipher.setAuthTag(tag);
+    const decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+    return JSON.parse(decrypted.toString('utf8')) as T;
+  } catch {
+    return null;
+  }
+}
 
 function isBlockedHost(hostname: string): boolean {
   const host = hostname.toLowerCase().replace(/^\[|\]$/g, '');
@@ -22,7 +78,6 @@ function isBlockedHost(hostname: string): boolean {
     return true;
   }
 
-  // Block IPv4 loopback, link-local, and RFC1918 private addresses
   const ipv4Match = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
   if (ipv4Match) {
     const [, a, b] = ipv4Match.map(Number);
@@ -38,7 +93,6 @@ function isBlockedHost(hostname: string): boolean {
     }
   }
 
-  // Block IPv6 link-local / unique local
   if (host.startsWith('fe80:') || host.startsWith('fc') || host.startsWith('fd')) {
     return true;
   }
@@ -47,7 +101,7 @@ function isBlockedHost(hostname: string): boolean {
 }
 
 function validatePublicUrl(rawUrl: string, requireHttps = false): URL {
-  const parsed = new URL(rawUrl);
+  const parsed = new URL(rawUrl.trim());
   if (requireHttps && parsed.protocol !== 'https:') {
     throw new Error('Only HTTPS endpoints are permitted.');
   }
@@ -60,21 +114,799 @@ function validatePublicUrl(rawUrl: string, requireHttps = false): URL {
   return parsed;
 }
 
+async function verifyAdminFirebaseToken(idToken: string): Promise<{ uid: string; email: string }> {
+  if (!FIREBASE_API_KEY) {
+    throw new Error('Firebase configuration missing on server.');
+  }
+  const resp = await fetch(
+    `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(FIREBASE_API_KEY)}`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ idToken }),
+    }
+  );
+  if (!resp.ok) {
+    throw new Error('Invalid authentication token.');
+  }
+  const data = (await resp.json()) as {
+    users?: Array<{ localId?: string; email?: string; emailVerified?: boolean }>;
+  };
+  const user = data.users?.[0];
+  if (!user || !user.emailVerified || !user.email || !ADMIN_EMAILS.has(user.email) || !user.localId) {
+    throw new Error('Admin authorization required.');
+  }
+  return { uid: user.localId, email: user.email };
+}
+
+/**
+ * Fetches an external URL while manually validating every redirect hop against SSRF.
+ */
+async function safeFetchWithRedirects(
+  initialUrl: string,
+  options: {
+    method?: 'GET' | 'HEAD';
+    headers?: Record<string, string>;
+    signal?: AbortSignal;
+  },
+  maxRedirects = 5
+): Promise<{ response: Response; finalUrl: string }> {
+  let currentUrl = validatePublicUrl(initialUrl, false).toString();
+  for (let hop = 0; hop <= maxRedirects; hop += 1) {
+    const res = await fetch(currentUrl, {
+      method: options.method || 'GET',
+      headers: options.headers,
+      redirect: 'manual',
+      signal: options.signal,
+    });
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get('location');
+      if (!location) {
+        return { response: res, finalUrl: currentUrl };
+      }
+      // Cancel unread redirect body immediately
+      await res.body?.cancel().catch(() => {});
+      const resolved = new URL(location, currentUrl).toString();
+      currentUrl = validatePublicUrl(resolved, false).toString();
+      continue;
+    }
+    return { response: res, finalUrl: currentUrl };
+  }
+  throw new Error('Too many redirects from external media source.');
+}
+
+function detectFormatFromHints(urlStr: string, contentType: string | null): string {
+  const ct = (contentType || '').toLowerCase();
+  const cleanPath = urlStr.split('?')[0].split('#')[0].toLowerCase();
+  if (ct.includes('mpegurl') || cleanPath.endsWith('.m3u8')) return 'hls';
+  if (ct.includes('video/webm') || cleanPath.endsWith('.webm')) return 'webm';
+  if (ct.includes('matroska') || cleanPath.endsWith('.mkv')) return 'mkv';
+  if (ct.includes('video/mp4') || cleanPath.endsWith('.mp4') || cleanPath.endsWith('.m4v')) return 'mp4';
+  if (ct.startsWith('audio/') || cleanPath.endsWith('.mp3') || cleanPath.endsWith('.aac') || cleanPath.endsWith('.ogg') || cleanPath.endsWith('.flac')) return 'audio';
+  if (ct.includes('application/pdf') || cleanPath.endsWith('.pdf')) return 'pdf';
+  if (ct.startsWith('video/')) return 'mp4';
+  return 'unknown';
+}
+
+function inferInlineContentType(urlStr: string, upstreamCt: string | null): string {
+  const ct = (upstreamCt || '').split(';')[0].trim().toLowerCase();
+  if (ct && ct !== 'application/octet-stream' && ct !== 'binary/octet-stream') {
+    return ct;
+  }
+  const cleanPath = urlStr.split('?')[0].split('#')[0].toLowerCase();
+  if (cleanPath.endsWith('.m3u8')) return 'application/vnd.apple.mpegurl';
+  if (cleanPath.endsWith('.ts')) return 'video/mp2t';
+  if (cleanPath.endsWith('.m4s')) return 'video/iso.segment';
+  if (cleanPath.endsWith('.webm')) return 'video/webm';
+  if (cleanPath.endsWith('.mkv')) return 'video/x-matroska';
+  if (cleanPath.endsWith('.mp3')) return 'audio/mpeg';
+  if (cleanPath.endsWith('.ogg')) return 'audio/ogg';
+  if (cleanPath.endsWith('.pdf')) return 'application/pdf';
+  return 'video/mp4';
+}
+
+function rewriteHlsPlaylist(playlistText: string, baseUrl: string): string {
+  const lines = playlistText.split(/\r?\n/);
+  return lines
+    .map((line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return line;
+      if (trimmed.startsWith('#')) {
+        // Rewrite URI="..." attributes inside tags like #EXT-X-KEY or #EXT-X-MAP or #EXT-X-MEDIA
+        return line.replace(/URI="([^"]+)"/g, (_match, uriVal: string) => {
+          try {
+            const abs = new URL(uriVal, baseUrl).toString();
+            validatePublicUrl(abs, false);
+            const segToken = sealToken({ url: abs, iat: Date.now() });
+            return `URI="/api/stream/hls-seg?t=${encodeURIComponent(segToken)}"`;
+          } catch {
+            return `URI=""`;
+          }
+        });
+      }
+      // Segment or variant playlist URL
+      try {
+        const abs = new URL(trimmed, baseUrl).toString();
+        validatePublicUrl(abs, false);
+        const segToken = sealToken({ url: abs, iat: Date.now() });
+        return `/api/stream/hls-seg?t=${encodeURIComponent(segToken)}`;
+      } catch {
+        return line;
+      }
+    })
+    .join('\n');
+}
+
+function convertSrtToVtt(srtText: string): string {
+  const normalized = srtText.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  const converted = normalized.replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g, '$1.$2');
+  return `WEBVTT\n\n${converted}`;
+}
+
 async function startServer() {
   const app = express();
   const PORT = Number(process.env.PORT) || 3000;
 
   app.use(express.json({ limit: '1mb' }));
 
-  // Health check
   app.get('/api/health', (_req, res) => {
     res.json({ status: 'ok', service: 'ait-media-platform' });
   });
 
-  // NVIDIA AI Proxy (forwards real API calls without browser CORS blocking)
+  // --- Admin-only Source Sealing Endpoint (Hides Real Provider URLs from Users) ---
+  app.post('/api/admin/seal-source', async (req, res) => {
+    try {
+      const authHeader = req.headers.authorization || '';
+      const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      if (!idToken) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      await verifyAdminFirebaseToken(idToken);
+
+      const { mediaUrl = '', embedUrl = '', subtitleUrl = '', sourceType = 'direct' } =
+        (req.body ?? {}) as Record<string, string>;
+
+      const cleanMedia = typeof mediaUrl === 'string' && mediaUrl.trim() ? validatePublicUrl(mediaUrl).toString() : '';
+      const cleanEmbed = typeof embedUrl === 'string' && embedUrl.trim() ? validatePublicUrl(embedUrl).toString() : '';
+      const cleanSub = typeof subtitleUrl === 'string' && subtitleUrl.trim() ? validatePublicUrl(subtitleUrl).toString() : '';
+
+      if (!cleanMedia && !cleanEmbed) {
+        res.json({ streamRef: '', hasSubtitle: Boolean(cleanSub) });
+        return;
+      }
+
+      const payload: SealedSourcePayload = {
+        mediaUrl: cleanMedia,
+        embedUrl: cleanEmbed,
+        subtitleUrl: cleanSub,
+        sourceType: typeof sourceType === 'string' ? sourceType : 'direct',
+        iat: Date.now(),
+      };
+
+      res.json({
+        streamRef: sealToken(payload),
+        hasSubtitle: Boolean(cleanSub),
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to seal media source.';
+      res.status(msg.includes('Admin') ? 403 : 400).json({ error: msg });
+    }
+  });
+
+  // --- Universal Streaming Engine: Probe Format & HTTP Range Support ---
+  app.get('/api/stream/probe', async (req, res) => {
+    const refToken = typeof req.query.ref === 'string' ? req.query.ref : '';
+    const sealed = unsealToken<SealedSourcePayload>(refToken);
+    if (!sealed) {
+      res.status(400).json({
+        status: 'error',
+        error: 'Stream reference is invalid or expired. Ask an administrator to re-save this item.',
+      });
+      return;
+    }
+
+    if (sealed.sourceType === 'embed' && !sealed.mediaUrl && sealed.embedUrl) {
+      res.json({
+        status: 'ready',
+        format: 'embed',
+        rangeSupported: false,
+        embedUrl: sealed.embedUrl,
+      });
+      return;
+    }
+
+    const targetUrl = sealed.mediaUrl || sealed.embedUrl;
+    if (!targetUrl) {
+      res.status(404).json({ status: 'error', error: 'No playable URL configured.' });
+      return;
+    }
+
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 12000);
+    req.on('close', () => controller.abort());
+
+    try {
+      const { response: upstream, finalUrl } = await safeFetchWithRedirects(
+        targetUrl,
+        {
+          method: 'GET',
+          headers: {
+            Range: 'bytes=0-1',
+            'User-Agent': 'AIT-Streaming-Engine/1.0',
+          },
+          signal: controller.signal,
+        }
+      );
+
+      // Immediately cancel body stream so we never download the file during probe
+      await upstream.body?.cancel().catch(() => {});
+
+      const ct = upstream.headers.get('content-type');
+      const cd = (upstream.headers.get('content-disposition') || '').toLowerCase();
+      const acceptRanges = (upstream.headers.get('accept-ranges') || '').toLowerCase();
+      const contentRange = upstream.headers.get('content-range');
+      const contentLength = upstream.headers.get('content-length');
+
+      if (!upstream.ok && upstream.status !== 206) {
+        res.status(upstream.status === 401 || upstream.status === 403 ? 403 : 502).json({
+          status: 'error',
+          statusCode: upstream.status,
+          error:
+            upstream.status === 401 || upstream.status === 403
+              ? 'External source requires authorization or blocked access.'
+              : `External source returned HTTP ${upstream.status}.`,
+        });
+        return;
+      }
+
+      if (ct && ct.toLowerCase().includes('text/html') && !finalUrl.toLowerCase().includes('.m3u8')) {
+        res.status(415).json({
+          status: 'error',
+          error: 'Source URL returned an HTML webpage instead of a streamable media file.',
+        });
+        return;
+      }
+
+      const format = detectFormatFromHints(finalUrl, ct);
+      const rangeSupported = upstream.status === 206 || acceptRanges.includes('bytes');
+
+      let totalBytes: number | null = null;
+      if (contentRange) {
+        const m = contentRange.match(/\/(\d+)$/);
+        if (m) totalBytes = Number(m[1]);
+      } else if (contentLength) {
+        totalBytes = Number(contentLength);
+      }
+
+      res.json({
+        status: 'ready',
+        format,
+        rangeSupported,
+        forcedAttachment: cd.includes('attachment'),
+        contentType: inferInlineContentType(finalUrl, ct),
+        totalBytes,
+        hasSubtitle: Boolean(sealed.subtitleUrl),
+      });
+    } catch (err) {
+      const msg =
+        err instanceof Error && err.name === 'AbortError'
+          ? 'Timed out probing external media source.'
+          : err instanceof Error
+          ? err.message
+          : 'Failed to probe external media source.';
+      res.status(502).json({ status: 'error', error: msg });
+    } finally {
+      clearTimeout(timeoutId);
+    }
+  });
+
+  // --- Universal Streaming Engine: Progressive Range & HLS Proxy ---
+  app.get('/api/stream/play', async (req, res) => {
+    const refToken = typeof req.query.ref === 'string' ? req.query.ref : '';
+    const sealed = unsealToken<SealedSourcePayload>(refToken);
+    if (!sealed || (!sealed.mediaUrl && !sealed.embedUrl)) {
+      res.status(400).json({ error: 'Invalid or expired stream token.' });
+      return;
+    }
+
+    const targetUrl = sealed.mediaUrl || sealed.embedUrl;
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 30000);
+    req.on('close', () => controller.abort());
+
+    try {
+      const upstreamHeaders: Record<string, string> = {
+        'User-Agent': 'AIT-Streaming-Engine/1.0',
+      };
+      if (typeof req.headers.range === 'string') {
+        upstreamHeaders.Range = req.headers.range;
+      }
+
+      const { response: upstream, finalUrl } = await safeFetchWithRedirects(targetUrl, {
+        method: 'GET',
+        headers: upstreamHeaders,
+        signal: controller.signal,
+      });
+
+      clearTimeout(timeoutId);
+
+      if (!upstream.ok && upstream.status !== 206) {
+        await upstream.body?.cancel().catch(() => {});
+        res.status(upstream.status === 401 || upstream.status === 403 ? 403 : 502).json({
+          error: `Upstream source returned HTTP ${upstream.status}.`,
+        });
+        return;
+      }
+
+      const ct = upstream.headers.get('content-type');
+      if (ct && ct.toLowerCase().includes('text/html') && !finalUrl.toLowerCase().includes('.m3u8')) {
+        await upstream.body?.cancel().catch(() => {});
+        res.status(415).json({ error: 'External URL points to an HTML page, not a playable stream.' });
+        return;
+      }
+
+      const format = detectFormatFromHints(finalUrl, ct);
+
+      // HLS Manifest Rewriting (keeps segment URLs completely hidden from browser)
+      if (format === 'hls') {
+        const text = await upstream.text();
+        if (text.length > 2 * 1024 * 1024) {
+          res.status(413).json({ error: 'HLS manifest exceeded maximum allowed size.' });
+          return;
+        }
+        const rewritten = rewriteHlsPlaylist(text, finalUrl);
+        res.status(200);
+        res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
+        res.setHeader('Content-Disposition', 'inline');
+        res.setHeader('Cache-Control', 'no-store');
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.send(rewritten);
+        return;
+      }
+
+      // Progressive Binary Stream (HTTP 206 Partial Content / 200 OK)
+      const contentType = inferInlineContentType(finalUrl, ct);
+      const contentLength = upstream.headers.get('content-length');
+      const contentRange = upstream.headers.get('content-range');
+
+      res.status(upstream.status === 206 ? 206 : 200);
+      res.setHeader('Content-Type', contentType);
+      res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('Content-Disposition', 'inline');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'no-store');
+      if (contentLength) res.setHeader('Content-Length', contentLength);
+      if (contentRange) res.setHeader('Content-Range', contentRange);
+
+      if (!upstream.body) {
+        res.end();
+        return;
+      }
+
+      const nodeStream = Readable.fromWeb(upstream.body as unknown as import('stream/web').ReadableStream);
+      nodeStream.on('error', () => {
+        if (!res.headersSent) res.status(502).end();
+        else res.end();
+      });
+      req.on('close', () => {
+        nodeStream.destroy();
+      });
+      nodeStream.pipe(res);
+    } catch (err) {
+      clearTimeout(timeoutId);
+      if (!res.headersSent) {
+        const msg =
+          err instanceof Error && err.name === 'AbortError'
+            ? 'Upstream stream timed out.'
+            : err instanceof Error
+            ? err.message
+            : 'Streaming proxy failure.';
+        res.status(502).json({ error: msg });
+      }
+    }
+  });
+
+  // --- HLS Segment & Child Playlist Proxy ---
+  app.get('/api/stream/hls-seg', async (req, res) => {
+    const token = typeof req.query.t === 'string' ? req.query.t : '';
+    const sealed = unsealToken<{ url: string }>(token);
+    if (!sealed?.url) {
+      res.status(400).json({ error: 'Invalid HLS segment token.' });
+      return;
+    }
+
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 20000);
+    req.on('close', () => controller.abort());
+
+    try {
+      const headers: Record<string, string> = {
+        'User-Agent': 'AIT-Streaming-Engine/1.0',
+      };
+      if (typeof req.headers.range === 'string') {
+        headers.Range = req.headers.range;
+      }
+
+      const { response: upstream, finalUrl } = await safeFetchWithRedirects(sealed.url, {
+        method: 'GET',
+        headers,
+        signal: controller.signal,
+      });
+
+      clearTimeout(timeoutId);
+      if (!upstream.ok && upstream.status !== 206) {
+        await upstream.body?.cancel().catch(() => {});
+        res.status(502).end();
+        return;
+      }
+
+      const ct = upstream.headers.get('content-type');
+      if (detectFormatFromHints(finalUrl, ct) === 'hls') {
+        const text = await upstream.text();
+        res.status(200);
+        res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
+        res.setHeader('Cache-Control', 'no-store');
+        res.send(rewriteHlsPlaylist(text, finalUrl));
+        return;
+      }
+
+      res.status(upstream.status === 206 ? 206 : 200);
+      res.setHeader('Content-Type', inferInlineContentType(finalUrl, ct));
+      res.setHeader('Content-Disposition', 'inline');
+      res.setHeader('Cache-Control', 'no-store');
+      const len = upstream.headers.get('content-length');
+      const range = upstream.headers.get('content-range');
+      if (len) res.setHeader('Content-Length', len);
+      if (range) res.setHeader('Content-Range', range);
+
+      if (!upstream.body) {
+        res.end();
+        return;
+      }
+      const nodeStream = Readable.fromWeb(upstream.body as unknown as import('stream/web').ReadableStream);
+      nodeStream.on('error', () => res.end());
+      req.on('close', () => nodeStream.destroy());
+      nodeStream.pipe(res);
+    } catch {
+      clearTimeout(timeoutId);
+      if (!res.headersSent) res.status(502).end();
+    }
+  });
+
+  // --- Subtitle Proxy (Supports VTT & SRT without exposing provider URL) ---
+  app.get('/api/stream/sub', async (req, res) => {
+    const refToken = typeof req.query.ref === 'string' ? req.query.ref : '';
+    const sealed = unsealToken<SealedSourcePayload>(refToken);
+    if (!sealed?.subtitleUrl) {
+      res.status(404).end();
+      return;
+    }
+
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 10000);
+    try {
+      const { response: upstream, finalUrl } = await safeFetchWithRedirects(sealed.subtitleUrl, {
+        method: 'GET',
+        signal: controller.signal,
+      });
+      clearTimeout(timeoutId);
+      if (!upstream.ok) {
+        res.status(404).end();
+        return;
+      }
+      const text = await upstream.text();
+      const vtt = finalUrl.toLowerCase().includes('.srt') || !text.trim().startsWith('WEBVTT')
+        ? convertSrtToVtt(text)
+        : text;
+      res.setHeader('Content-Type', 'text/vtt; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(vtt);
+    } catch {
+      clearTimeout(timeoutId);
+      res.status(502).end();
+    }
+  });
+
+  // --- TMDB Metadata Lookup Proxy (Admin Only) ---
+  async function tmdbFetchJson(
+    endpointBase: string,
+    apiPath: string,
+    clientKey?: string
+  ): Promise<{ ok: boolean; status: number; data: Record<string, unknown> }> {
+    const cleanBase = validatePublicUrl(endpointBase || 'https://api.themoviedb.org/3', true)
+      .toString()
+      .replace(/\/+$/, '');
+    const keyFromClient =
+      typeof clientKey === 'string' && clientKey !== 'YOUR_TMDB_API_KEY_HERE'
+        ? clientKey.trim()
+        : '';
+    const effectiveKey = keyFromClient || (process.env.TMDB_API_KEY || '').trim();
+    if (!effectiveKey || effectiveKey === 'YOUR_TMDB_API_KEY_HERE') {
+      throw new Error(
+        'TMDB API key is not configured. Replace YOUR_TMDB_API_KEY_HERE in TMDB_API_CONFIG inside src/App.tsx or configure TMDB_API_KEY.'
+      );
+    }
+
+    const url = new URL(`${cleanBase}${apiPath}`);
+    const headers: Record<string, string> = { Accept: 'application/json' };
+    if (effectiveKey.startsWith('eyJ')) {
+      headers.Authorization = `Bearer ${effectiveKey}`;
+    } else {
+      url.searchParams.set('api_key', effectiveKey);
+    }
+
+    const upstream = await fetch(url.toString(), { method: 'GET', headers });
+    const data = (await upstream.json().catch(() => ({}))) as Record<string, unknown>;
+    return { ok: upstream.ok, status: upstream.status, data };
+  }
+
+  function mapTmdbGenres(rawGenres: Array<{ id?: number; name?: string }> | undefined): string[] {
+    const out: string[] = [];
+    for (const g of rawGenres || []) {
+      const name = (g.name || '').trim();
+      if (!name) continue;
+      if (name === 'Science Fiction') out.push('Sci-Fi');
+      else if (name === 'Action & Adventure') out.push('Action', 'Adventure');
+      else if (name === 'Sci-Fi & Fantasy') out.push('Sci-Fi', 'Fantasy');
+      else if (name === 'War & Politics') out.push('War', 'Politics');
+      else out.push(name);
+    }
+    return Array.from(new Set(out)).slice(0, 8);
+  }
+
+  function classifyTmdbCategory(
+    mediaType: 'movie' | 'tv',
+    genres: Array<{ id?: number; name?: string }> | undefined,
+    originalLanguage?: string,
+    originCountries?: string[]
+  ): 'movie' | 'tv_show' | 'anime' {
+    const isAnimation = (genres || []).some(
+      (g) => g.id === 16 || (g.name || '').toLowerCase() === 'animation'
+    );
+    const isJapanese =
+      (originalLanguage || '').toLowerCase() === 'ja' ||
+      (originCountries || []).some((c) => c.toUpperCase() === 'JP');
+    if (isAnimation && isJapanese) return 'anime';
+    return mediaType === 'tv' ? 'tv_show' : 'movie';
+  }
+
+  app.post('/api/tmdb/search', async (req, res) => {
+    try {
+      const authHeader = req.headers.authorization || '';
+      const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      if (!idToken) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      await verifyAdminFirebaseToken(idToken);
+
+      const { query: rawQuery = '', mediaType = 'multi', endpoint, apiKey } = (req.body ?? {}) as Record<string, string>;
+      const q = String(rawQuery).trim();
+      if (!q) {
+        res.status(400).json({ error: 'Enter a movie/series title or TMDB code.' });
+        return;
+      }
+
+      const typeSeg = mediaType === 'movie' || mediaType === 'tv' ? mediaType : 'multi';
+      const { ok, status, data } = await tmdbFetchJson(
+        endpoint || 'https://api.themoviedb.org/3',
+        `/search/${typeSeg}?query=${encodeURIComponent(q)}&include_adult=false&language=en-US&page=1`,
+        apiKey
+      );
+      if (!ok) {
+        res.status(status === 401 ? 401 : 502).json({
+          error: (data.status_message as string) || `TMDB returned HTTP ${status}.`,
+        });
+        return;
+      }
+
+      const rawResults = Array.isArray(data.results) ? (data.results as Array<Record<string, unknown>>) : [];
+      const items = rawResults
+        .filter((r) => {
+          const mt = (r.media_type as string) || typeSeg;
+          return mt === 'movie' || mt === 'tv';
+        })
+        .slice(0, 12)
+        .map((r) => {
+          const mt = ((r.media_type as string) || typeSeg) === 'tv' ? 'tv' : 'movie';
+          const dateStr = String(r.release_date || r.first_air_date || '');
+          const yearMatch = dateStr.match(/^(\d{4})/);
+          return {
+            tmdbId: Number(r.id),
+            mediaType: mt as 'movie' | 'tv',
+            title: String(r.title || r.name || ''),
+            releaseYear: yearMatch ? Number(yearMatch[1]) : null,
+            posterPath: typeof r.poster_path === 'string' ? r.poster_path : '',
+            overview: typeof r.overview === 'string' ? r.overview : '',
+            originalLanguage: typeof r.original_language === 'string' ? r.original_language : '',
+          };
+        });
+
+      res.json({ results: items });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'TMDB search failed.';
+      res.status(msg.includes('Admin') ? 403 : 400).json({ error: msg });
+    }
+  });
+
+  app.post('/api/tmdb/details', async (req, res) => {
+    try {
+      const authHeader = req.headers.authorization || '';
+      const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      if (!idToken) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      await verifyAdminFirebaseToken(idToken);
+
+      const { tmdbId, mediaType = 'auto', endpoint, apiKey } = (req.body ?? {}) as {
+        tmdbId?: number | string;
+        mediaType?: string;
+        endpoint?: string;
+        apiKey?: string;
+      };
+
+      const numId = Number(tmdbId);
+      if (!Number.isInteger(numId) || numId <= 0) {
+        res.status(400).json({ error: 'Valid numeric TMDB ID code is required.' });
+        return;
+      }
+
+      const tryTypes: Array<'movie' | 'tv'> =
+        mediaType === 'tv' ? ['tv'] : mediaType === 'movie' ? ['movie'] : ['movie', 'tv'];
+
+      let resolvedType: 'movie' | 'tv' = tryTypes[0];
+      let details: Record<string, unknown> | null = null;
+      let lastError = 'TMDB item not found.';
+
+      for (const t of tryTypes) {
+        const resp = await tmdbFetchJson(
+          endpoint || 'https://api.themoviedb.org/3',
+          `/${t}/${numId}?append_to_response=credits&language=en-US`,
+          apiKey
+        );
+        if (resp.ok) {
+          resolvedType = t;
+          details = resp.data;
+          break;
+        }
+        lastError = (resp.data.status_message as string) || `TMDB returned HTTP ${resp.status}.`;
+        if (resp.status === 401) {
+          res.status(401).json({ error: lastError });
+          return;
+        }
+      }
+
+      if (!details) {
+        res.status(404).json({ error: lastError });
+        return;
+      }
+
+      const rawGenres = Array.isArray(details.genres)
+        ? (details.genres as Array<{ id?: number; name?: string }>)
+        : [];
+      const originalLanguage =
+        typeof details.original_language === 'string' ? details.original_language : '';
+      const originCountries = Array.isArray(details.origin_country)
+        ? (details.origin_country as string[])
+        : [];
+
+      const dateStr = String(details.release_date || details.first_air_date || '');
+      const yearMatch = dateStr.match(/^(\d{4})/);
+
+      let durationSeconds: number | null = null;
+      if (typeof details.runtime === 'number' && details.runtime > 0) {
+        durationSeconds = Math.round(details.runtime * 60);
+      } else if (Array.isArray(details.episode_run_time) && details.episode_run_time.length > 0) {
+        const mins = Number(details.episode_run_time[0]);
+        if (mins > 0) durationSeconds = Math.round(mins * 60);
+      }
+
+      let authorOrCreator = '';
+      if (resolvedType === 'movie') {
+        const credits = details.credits as { crew?: Array<{ job?: string; name?: string }> } | undefined;
+        const directors = (credits?.crew || [])
+          .filter((c) => c.job === 'Director' && c.name)
+          .map((c) => String(c.name));
+        authorOrCreator = directors.slice(0, 2).join(', ');
+      } else {
+        const creators = Array.isArray(details.created_by)
+          ? (details.created_by as Array<{ name?: string }>)
+              .map((c) => String(c.name || '').trim())
+              .filter(Boolean)
+          : [];
+        authorOrCreator = creators.slice(0, 2).join(', ');
+      }
+
+      const seasons = Array.isArray(details.seasons)
+        ? (details.seasons as Array<Record<string, unknown>>)
+            .filter((s) => Number(s.season_number) > 0)
+            .map((s) => ({
+              seasonNumber: Number(s.season_number),
+              name: String(s.name || `Season ${s.season_number}`),
+              episodeCount: Number(s.episode_count || 0),
+            }))
+        : [];
+
+      res.json({
+        tmdbId: numId,
+        tmdbMediaType: resolvedType,
+        title: String(details.title || details.name || ''),
+        description: String(details.overview || ''),
+        releaseYear: yearMatch ? Number(yearMatch[1]) : null,
+        posterPath: typeof details.poster_path === 'string' ? details.poster_path : '',
+        backdropPath: typeof details.backdrop_path === 'string' ? details.backdrop_path : '',
+        durationSeconds,
+        authorOrCreator,
+        category: classifyTmdbCategory(resolvedType, rawGenres, originalLanguage, originCountries),
+        genres: mapTmdbGenres(rawGenres),
+        seasons,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to fetch TMDB details.';
+      res.status(msg.includes('Admin') ? 403 : 400).json({ error: msg });
+    }
+  });
+
+  app.post('/api/tmdb/season', async (req, res) => {
+    try {
+      const authHeader = req.headers.authorization || '';
+      const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      if (!idToken) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      await verifyAdminFirebaseToken(idToken);
+
+      const { tmdbId, seasonNumber = 1, endpoint, apiKey } = (req.body ?? {}) as {
+        tmdbId?: number | string;
+        seasonNumber?: number | string;
+        endpoint?: string;
+        apiKey?: string;
+      };
+      const numId = Number(tmdbId);
+      const sNum = Number(seasonNumber);
+      if (!Number.isInteger(numId) || numId <= 0 || !Number.isInteger(sNum) || sNum <= 0) {
+        res.status(400).json({ error: 'Valid TMDB ID and season number are required.' });
+        return;
+      }
+
+      const { ok, status, data } = await tmdbFetchJson(
+        endpoint || 'https://api.themoviedb.org/3',
+        `/tv/${numId}/season/${sNum}?language=en-US`,
+        apiKey
+      );
+      if (!ok) {
+        res.status(status === 401 ? 401 : 502).json({
+          error: (data.status_message as string) || `TMDB returned HTTP ${status}.`,
+        });
+        return;
+      }
+
+      const eps = Array.isArray(data.episodes)
+        ? (data.episodes as Array<Record<string, unknown>>).map((ep) => ({
+            episodeNumber: Number(ep.episode_number || 1),
+            seasonNumber: Number(ep.season_number || sNum),
+            title: String(ep.name || `Episode ${ep.episode_number}`),
+            description: String(ep.overview || ''),
+            durationSeconds:
+              typeof ep.runtime === 'number' && ep.runtime > 0 ? Math.round(ep.runtime * 60) : null,
+          }))
+        : [];
+
+      res.json({ episodes: eps });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to fetch TMDB season.';
+      res.status(msg.includes('Admin') ? 403 : 400).json({ error: msg });
+    }
+  });
+
+  // --- NVIDIA AI Proxy ---
   app.post('/api/nvidia/chat', async (req, res) => {
     try {
-      const { endpoint, model, apiKey, messages, temperature = 0.2, max_tokens = 1024 } = req.body ?? {};
+      const { endpoint, model, apiKey, messages, temperature = 0.2, max_tokens = 1024 } =
+        req.body ?? {};
 
       if (typeof endpoint !== 'string' || typeof model !== 'string' || !Array.isArray(messages)) {
         res.status(400).json({ error: 'Invalid request payload: endpoint, model, and messages are required.' });
@@ -82,8 +914,8 @@ async function startServer() {
       }
 
       const parsedEndpoint = validatePublicUrl(endpoint, true);
-
-      const clientKey = typeof apiKey === 'string' && apiKey !== 'YOUR_NVIDIA_API_KEY_HERE' ? apiKey.trim() : '';
+      const clientKey =
+        typeof apiKey === 'string' && apiKey !== 'YOUR_NVIDIA_API_KEY_HERE' ? apiKey.trim() : '';
       const serverKey = (process.env.NVIDIA_API_KEY || '').trim();
       const effectiveKey = clientKey || serverKey;
 
@@ -133,7 +965,7 @@ async function startServer() {
     }
   });
 
-  // Jellyfin Public Server Proxy (for external Jellyfin servers without CORS headers)
+  // --- Jellyfin Public Server Proxy ---
   app.post('/api/jellyfin/proxy', async (req, res) => {
     try {
       const { serverUrl, apiPath, method = 'GET', headers = {}, body } = req.body ?? {};
@@ -157,9 +989,7 @@ async function startServer() {
         return;
       }
 
-      const forwardHeaders: Record<string, string> = {
-        Accept: 'application/json',
-      };
+      const forwardHeaders: Record<string, string> = { Accept: 'application/json' };
       if (typeof headers['Content-Type'] === 'string') {
         forwardHeaders['Content-Type'] = headers['Content-Type'];
       }

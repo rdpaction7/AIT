@@ -159,9 +159,9 @@ export async function fetchJellyfinLibraryItems(session: JellyfinSession): Promi
       releaseYear: typeof item.ProductionYear === 'number' ? item.ProductionYear : null,
       thumbnailUrl,
       sourceType: 'jellyfin',
-      mediaUrl: streamUrl,
-      embedUrl: '',
-      subtitleUrl: '',
+      streamRef: '',
+      hasSubtitle: false,
+      jellyfinStreamUrl: streamUrl,
       durationSeconds: item.RunTimeTicks ? Math.round(item.RunTimeTicks / 10_000_000) : null,
       authorOrCreator:
         item.AlbumArtist ||

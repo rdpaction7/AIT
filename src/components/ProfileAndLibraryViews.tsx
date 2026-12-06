@@ -18,6 +18,7 @@ import type {
   UserPreferences,
   UserProfile,
 } from '../types';
+import { CustomSelect } from './CustomSelect';
 import { MediaCard } from './MediaCard';
 
 function resolveEntryAsMedia(
@@ -35,9 +36,8 @@ function resolveEntryAsMedia(
     releaseYear: null,
     thumbnailUrl: entry.thumbnailUrl || '',
     sourceType: 'direct',
-    mediaUrl: '',
-    embedUrl: '',
-    subtitleUrl: '',
+    streamRef: '',
+    hasSubtitle: false,
     durationSeconds: entry.durationSeconds || null,
     authorOrCreator: '',
     featured: false,
@@ -101,7 +101,7 @@ export const BookmarksView: React.FC<BookmarksViewProps> = ({
   }
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-6 min-w-0 w-full">
       <h1 className="text-2xl font-semibold tracking-tight text-white">Bookmarks</h1>
 
       <div className="flex items-center gap-2">
@@ -249,10 +249,10 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   };
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-6 min-w-0 w-full">
       <h1 className="text-2xl font-semibold tracking-tight text-white">Library</h1>
 
-      <div className="flex items-center gap-2 overflow-x-auto pb-1">
+      <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-1">
         <button
           type="button"
           onClick={() => setSubTab('continue')}
@@ -483,6 +483,8 @@ interface ProfileViewProps {
   onOpenAdmin: () => void;
   onProfileUpdated: () => Promise<void>;
   authLoading?: boolean;
+  onOpenPrivacy?: () => void;
+  onOpenTerms?: () => void;
 }
 
 export const ProfileView: React.FC<ProfileViewProps> = ({
@@ -493,6 +495,8 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   onOpenAdmin,
   onProfileUpdated,
   authLoading = false,
+  onOpenPrivacy,
+  onOpenTerms,
 }) => {
   const [displayName, setDisplayName] = useState(profile?.displayName || user?.displayName || '');
   const [prefs, setPrefs] = useState<UserPreferences>(
@@ -525,18 +529,46 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             {authLoading ? 'Signing in...' : 'Continue with Google'}
           </button>
         </div>
+
+        {/* Legal card for unauthenticated users as well */}
+        <div className="border border-neutral-800 rounded-2xl p-5 space-y-2 text-xs text-neutral-400">
+          <div className="font-medium text-white text-sm">Stream Aggregator Notice</div>
+          <p className="leading-relaxed">
+            Alive Internet Theory (AIT) indexes and aggregates media from authorized third-party providers and personal servers. AIT does not host media files on its servers.
+          </p>
+          <div className="flex items-center gap-3 pt-1 text-neutral-300">
+            {onOpenTerms && (
+              <button
+                type="button"
+                onClick={onOpenTerms}
+                className="hover:text-white underline underline-offset-4"
+              >
+                Terms of Service
+              </button>
+            )}
+            {onOpenPrivacy && (
+              <button
+                type="button"
+                onClick={onOpenPrivacy}
+                className="hover:text-white underline underline-offset-4"
+              >
+                Privacy Policy
+              </button>
+            )}
+          </div>
+        </div>
       </div>
     );
   }
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-6 min-w-0 w-full">
       <div className="flex items-center justify-between gap-4">
         <h1 className="text-2xl font-semibold tracking-tight text-white">Profile</h1>
         <button
           type="button"
           onClick={onSignOut}
-          className="h-10 px-4 rounded-full border border-neutral-800 text-xs text-neutral-300 hover:text-white hover:bg-neutral-900 flex items-center gap-2"
+          className="h-10 px-4 rounded-full border border-neutral-800 text-xs text-neutral-300 hover:text-white hover:bg-neutral-900 flex items-center gap-2 shrink-0"
         >
           <LogOut className="w-3.5 h-3.5" />
           <span>Sign out</span>
@@ -544,8 +576,8 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       </div>
 
       {/* User Card */}
-      <div className="border border-neutral-800 rounded-2xl p-5 flex items-center justify-between gap-4">
-        <div className="flex items-center gap-3.5 min-w-0">
+      <div className="border border-neutral-800 rounded-2xl p-5 flex flex-wrap items-center justify-between gap-4">
+        <div className="flex items-center gap-3.5 min-w-0 flex-1">
           {user.photoURL ? (
             <img
               src={user.photoURL}
@@ -620,32 +652,34 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             <label className="block text-xs text-neutral-400 mb-1.5">
               Default Playback Speed
             </label>
-            <select
-              value={prefs.defaultPlaybackSpeed}
-              onChange={(e) =>
-                setPrefs((p) => ({ ...p, defaultPlaybackSpeed: Number(e.target.value) }))
+            <CustomSelect
+              value={String(prefs.defaultPlaybackSpeed)}
+              options={[
+                { value: '0.75', label: '0.75x' },
+                { value: '1', label: '1x' },
+                { value: '1.25', label: '1.25x' },
+                { value: '1.5', label: '1.5x' },
+                { value: '2', label: '2x' },
+              ]}
+              onChange={(val) =>
+                setPrefs((p) => ({ ...p, defaultPlaybackSpeed: Number(val) }))
               }
-              className="w-full h-11 px-3.5 rounded-xl bg-black border border-neutral-800 text-sm text-white"
-            >
-              {[0.75, 1, 1.25, 1.5, 2].map((s) => (
-                <option key={s} value={s}>
-                  {s}x
-                </option>
-              ))}
-            </select>
+              ariaLabel="Default Playback Speed"
+            />
           </div>
 
           <div>
             <label className="block text-xs text-neutral-400 mb-1.5">Preferred Quality</label>
-            <select
+            <CustomSelect
               value={prefs.preferredQuality}
-              onChange={(e) => setPrefs((p) => ({ ...p, preferredQuality: e.target.value }))}
-              className="w-full h-11 px-3.5 rounded-xl bg-black border border-neutral-800 text-sm text-white"
-            >
-              <option value="auto">Auto</option>
-              <option value="1080p">1080p</option>
-              <option value="720p">720p</option>
-            </select>
+              options={[
+                { value: 'auto', label: 'Auto' },
+                { value: '1080p', label: '1080p' },
+                { value: '720p', label: '720p' },
+              ]}
+              onChange={(val) => setPrefs((p) => ({ ...p, preferredQuality: val }))}
+              ariaLabel="Preferred Quality"
+            />
           </div>
         </div>
 
@@ -667,6 +701,35 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
           {saving ? 'Saving...' : 'Save Preferences'}
         </button>
       </form>
+
+      {/* Legal & Platform Info Card */}
+      <div className="border border-neutral-800 rounded-2xl p-5 space-y-3">
+        <h2 className="text-base font-semibold text-white">Platform & Stream Aggregation</h2>
+        <p className="text-xs text-neutral-400 leading-relaxed">
+          Alive Internet Theory (AIT) operates as a search index and stream aggregator. AIT does not host, store, or broadcast media files on platform servers. Content is streamed directly from authorized external endpoints or your personal media server.
+        </p>
+        <div className="flex flex-wrap items-center gap-3 pt-1">
+          {onOpenTerms && (
+            <button
+              type="button"
+              onClick={onOpenTerms}
+              className="h-9 px-4 rounded-full border border-neutral-800 text-xs text-neutral-300 hover:text-white hover:bg-neutral-900 transition-colors"
+            >
+              Terms of Service
+            </button>
+          )}
+          {onOpenPrivacy && (
+            <button
+              type="button"
+              onClick={onOpenPrivacy}
+              className="h-9 px-4 rounded-full border border-neutral-800 text-xs text-neutral-300 hover:text-white hover:bg-neutral-900 transition-colors"
+            >
+              Privacy Policy
+            </button>
+          )}
+        </div>
+      </div>
     </div>
   );
 };
+

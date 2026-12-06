@@ -1,8 +1,12 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowLeft,
+  DownloadCloud,
   Edit3,
+  Film,
   Plus,
+  RefreshCw,
+  Search,
   Sparkles,
   Star,
   Trash2,
@@ -17,12 +21,15 @@ import {
   deleteMediaItem,
   fetchAllUsersAdmin,
   fetchEpisodes,
+  fetchMediaSourceSecret,
   isVerifiedAdminEmail,
+  reSealAllAdminSources,
   saveCategory,
   saveEpisodeItem,
   saveExternalSource,
   saveHomepageConfig,
   saveMediaItem,
+  syncGenreCategories,
   updateUserStatusAdmin,
   uploadPosterImage,
 } from '../services/firestoreService';
@@ -30,6 +37,17 @@ import {
   aiGenerateDescription,
   aiSuggestMetadata,
 } from '../services/nvidiaAiService';
+import {
+  buildTmdbTemplateUrl,
+  fetchTmdbDetails,
+  fetchTmdbSeasonEpisodes,
+  parseTmdbCodeInput,
+  searchTmdb,
+} from '../services/tmdbService';
+import {
+  authenticateJellyfin,
+  fetchJellyfinLibraryItems,
+} from '../services/jellyfinService';
 import { categoryLabel, categoryPluralLabel } from '../lib/validators';
 import type {
   CategoryItem,
@@ -41,8 +59,13 @@ import type {
   MediaItem,
   MediaSourceType,
   NvidiaAiConfig,
+  TmdbApiConfig,
+  TmdbMediaDetails,
+  TmdbSearchResult,
+  TmdbSeasonSummary,
   UserProfile,
 } from '../types';
+import { CustomSelect } from './CustomSelect';
 
 interface AdminPanelViewProps {
   user: User | null;
@@ -51,6 +74,7 @@ interface AdminPanelViewProps {
   externalSources: ExternalSource[];
   homepageConfig: HomepageConfig;
   aiConfig: NvidiaAiConfig;
+  tmdbConfig: TmdbApiConfig;
   onBack: () => void;
   onRefreshData: () => Promise<void>;
 }
@@ -73,6 +97,34 @@ const SECTION_LABELS: Record<string, string> = {
   pdf: 'PDFs',
 };
 
+const SOURCE_KIND_OPTIONS: { value: ExternalSourceKind; label: string }[] = [
+  { value: 'tmdb_embed', label: 'TMDB Provider Template' },
+  { value: 'provider', label: 'Provider' },
+  { value: 'embed', label: 'Video Embed' },
+  { value: 'direct_video', label: 'Direct Video' },
+  { value: 'audio', label: 'Audio Source' },
+  { value: 'pdf', label: 'PDF Repository' },
+  { value: 'jellyfin', label: 'Jellyfin' },
+];
+
+const SOURCE_TYPE_OPTIONS: { value: MediaSourceType; label: string }[] = [
+  { value: 'direct', label: 'Direct Media URL (MP4 / WebM / MKV / HLS)' },
+  { value: 'embed', label: 'External Embed URL' },
+  { value: 'pdf', label: 'PDF Document URL' },
+];
+
+const EPISODE_SOURCE_OPTIONS: { value: MediaSourceType; label: string }[] = [
+  { value: 'direct', label: 'Direct Stream URL' },
+  { value: 'embed', label: 'Embed URL' },
+  { value: 'pdf', label: 'PDF URL' },
+];
+
+const TMDB_MODE_OPTIONS = [
+  { value: 'auto', label: 'Auto (Name or Code)' },
+  { value: 'movie', label: 'Movie Only' },
+  { value: 'tv', label: 'TV Series Only' },
+];
+
 export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
   user,
   catalog,
@@ -80,6 +132,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
   externalSources,
   homepageConfig,
   aiConfig,
+  tmdbConfig,
   onBack,
   onRefreshData,
 }) => {
@@ -103,7 +156,16 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
   const [durationSeconds, setDurationSeconds] = useState('');
   const [authorOrCreator, setAuthorOrCreator] = useState('');
   const [externalSourceId, setExternalSourceId] = useState('');
+  const [tmdbId, setTmdbId] = useState<number | null>(null);
+  const [tmdbMediaType, setTmdbMediaType] = useState<'movie' | 'tv' | ''>('');
   const [featured, setFeatured] = useState(false);
+
+  // TMDB Lookup state
+  const [tmdbQuery, setTmdbQuery] = useState('');
+  const [tmdbMode, setTmdbMode] = useState<'auto' | 'movie' | 'tv'>('auto');
+  const [tmdbResults, setTmdbResults] = useState<TmdbSearchResult[]>([]);
+  const [tmdbSeasons, setTmdbSeasons] = useState<TmdbSeasonSummary[]>([]);
+  const [tmdbBusy, setTmdbBusy] = useState(false);
 
   // Episode manager state
   const [episodeParent, setEpisodeParent] = useState<MediaItem | null>(null);
@@ -116,16 +178,21 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
   const [epEmbedUrl, setEpEmbedUrl] = useState('');
   const [epSubtitleUrl, setEpSubtitleUrl] = useState('');
   const [epDescription, setEpDescription] = useState('');
+  const [epTmdbSeason, setEpTmdbSeason] = useState('1');
+  const [epTmdbTemplate, setEpTmdbTemplate] = useState('');
 
   // Categories form
   const [catName, setCatName] = useState('');
   const [catMediaType, setCatMediaType] = useState<CategoryItem['mediaType']>('all');
 
-  // External sources form
+  // External sources form & Jellyfin publish helper
   const [srcName, setSrcName] = useState('');
   const [srcBaseUrl, setSrcBaseUrl] = useState('');
-  const [srcKind, setSrcKind] = useState<ExternalSourceKind>('provider');
+  const [srcKind, setSrcKind] = useState<ExternalSourceKind>('tmdb_embed');
   const [srcNotes, setSrcNotes] = useState('');
+  const [publishingJellyfinSource, setPublishingJellyfinSource] = useState<ExternalSource | null>(null);
+  const [jfAdminUser, setJfAdminUser] = useState('');
+  const [jfAdminPass, setJfAdminPass] = useState('');
 
   // Homepage section order/enabled
   const [enabledSections, setEnabledSections] = useState<string[]>(
@@ -183,6 +250,27 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
     };
   }, [catalog, usersList.length, externalSources.length]);
 
+  const categoryOptions = useMemo(
+    () => ALL_CATEGORIES.map((c) => ({ value: c, label: categoryLabel(c) })),
+    []
+  );
+
+  const catMediaTypeOptions = useMemo(
+    () => [
+      { value: 'all', label: 'All Media Types' },
+      ...ALL_CATEGORIES.map((c) => ({ value: c, label: categoryPluralLabel(c) })),
+    ],
+    []
+  );
+
+  const providerOptions = useMemo(
+    () => [
+      { value: '', label: 'None' },
+      ...externalSources.map((s) => ({ value: s.id, label: s.name })),
+    ],
+    [externalSources]
+  );
+
   if (!authorized || !user) {
     return (
       <div className="space-y-6">
@@ -219,10 +307,105 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
     setDurationSeconds('');
     setAuthorOrCreator('');
     setExternalSourceId('');
+    setTmdbId(null);
+    setTmdbMediaType('');
+    setTmdbResults([]);
+    setTmdbSeasons([]);
     setFeatured(false);
   };
 
-  const startEditItem = (item: MediaItem) => {
+  const applyTmdbDetails = (details: TmdbMediaDetails) => {
+    setTitle(details.title);
+    setDescription(details.description);
+    setCategory(details.category);
+    setGenresText(details.genres.join(', '));
+    setReleaseYear(details.releaseYear ? String(details.releaseYear) : '');
+    setDurationSeconds(details.durationSeconds ? String(details.durationSeconds) : '');
+    setAuthorOrCreator(details.authorOrCreator);
+    setTmdbId(details.tmdbId);
+    setTmdbMediaType(details.tmdbMediaType);
+    setTmdbSeasons(details.seasons || []);
+    setTmdbResults([]);
+
+    const imgPath = details.posterPath || details.backdropPath;
+    if (imgPath) {
+      const base = tmdbConfig.imageBaseUrl.replace(/\/+$/, '');
+      setThumbnailUrl(`${base}${imgPath}`);
+    }
+
+    // Auto-fill embed URL if a TMDB Provider Template source is selected or enabled
+    const selectedSrc = externalSources.find((s) => s.id === externalSourceId);
+    const tmdbTemplateSrc =
+      (selectedSrc && selectedSrc.sourceKind === 'tmdb_embed' ? selectedSrc : null) ||
+      externalSources.find((s) => s.enabled && s.sourceKind === 'tmdb_embed');
+
+    if (tmdbTemplateSrc && !embedUrl.trim() && !mediaUrl.trim()) {
+      const built = buildTmdbTemplateUrl(tmdbTemplateSrc.baseUrl, {
+        tmdbId: details.tmdbId,
+        mediaType: details.tmdbMediaType,
+        season: 1,
+        episode: 1,
+      });
+      if (built) {
+        setExternalSourceId(tmdbTemplateSrc.id);
+        setSourceType('embed');
+        setEmbedUrl(built);
+      }
+    }
+
+    setStatusMsg(
+      `Imported "${details.title}" (${categoryLabel(details.category)}${
+        details.genres.length ? ` · ${details.genres.join(', ')}` : ''
+      }) from TMDB #${details.tmdbId}.`
+    );
+  };
+
+  const handleTmdbLookup = async () => {
+    const q = tmdbQuery.trim();
+    if (!q) {
+      setErrorMsg('Enter a movie/series title or TMDB code (e.g. 550 or tv/1399).');
+      return;
+    }
+    setErrorMsg(null);
+    setStatusMsg(null);
+    setTmdbBusy(true);
+    try {
+      const parsedCode = parseTmdbCodeInput(q);
+      if (parsedCode) {
+        const effectiveType =
+          parsedCode.mediaType || (tmdbMode === 'auto' ? 'auto' : tmdbMode);
+        const details = await fetchTmdbDetails(tmdbConfig, parsedCode.tmdbId, effectiveType);
+        applyTmdbDetails(details);
+      } else {
+        const searchType = tmdbMode === 'auto' ? 'multi' : tmdbMode;
+        const results = await searchTmdb(tmdbConfig, q, searchType);
+        setTmdbResults(results);
+        if (results.length === 0) {
+          setErrorMsg(`No TMDB results found for "${q}".`);
+        }
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'TMDB lookup failed.');
+    } finally {
+      setTmdbBusy(false);
+    }
+  };
+
+  const handleSelectTmdbResult = async (result: TmdbSearchResult) => {
+    setErrorMsg(null);
+    setTmdbBusy(true);
+    try {
+      const details = await fetchTmdbDetails(tmdbConfig, result.tmdbId, result.mediaType);
+      applyTmdbDetails(details);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to load TMDB details.');
+    } finally {
+      setTmdbBusy(false);
+    }
+  };
+
+  const startEditItem = async (item: MediaItem) => {
+    setErrorMsg(null);
     setEditingId(item.id);
     setTitle(item.title);
     setDescription(item.description);
@@ -231,15 +414,26 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
     setReleaseYear(item.releaseYear ? String(item.releaseYear) : '');
     setThumbnailUrl(item.thumbnailUrl);
     setSourceType(item.sourceType);
-    setMediaUrl(item.mediaUrl);
-    setEmbedUrl(item.embedUrl);
-    setSubtitleUrl(item.subtitleUrl);
     setDurationSeconds(item.durationSeconds ? String(item.durationSeconds) : '');
     setAuthorOrCreator(item.authorOrCreator);
-    setExternalSourceId(item.externalSourceId || '');
+    setTmdbId(item.tmdbId ?? null);
+    setTmdbMediaType(item.tmdbMediaType ?? '');
     setFeatured(item.featured);
     setSection('content');
     window.scrollTo({ top: 0, behavior: 'smooth' });
+
+    try {
+      const secret = await fetchMediaSourceSecret(item.id);
+      setMediaUrl(secret?.mediaUrl || '');
+      setEmbedUrl(secret?.embedUrl || '');
+      setSubtitleUrl(secret?.subtitleUrl || '');
+      setExternalSourceId(secret?.externalSourceId || '');
+    } catch {
+      setMediaUrl('');
+      setEmbedUrl('');
+      setSubtitleUrl('');
+      setExternalSourceId('');
+    }
   };
 
   const handleSaveMedia = async (e: React.FormEvent) => {
@@ -252,16 +446,18 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
     }
     setBusy(true);
     try {
+      const parsedGenres = genresText
+        .split(',')
+        .map((g) => g.trim())
+        .filter(Boolean);
+
       await saveMediaItem(
         {
           id: editingId,
           title,
           description,
           category,
-          genres: genresText
-            .split(',')
-            .map((g) => g.trim())
-            .filter(Boolean),
+          genres: parsedGenres,
           releaseYear: releaseYear ? Number(releaseYear) : null,
           thumbnailUrl,
           sourceType,
@@ -272,11 +468,20 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
           authorOrCreator,
           featured,
           externalSourceId,
+          tmdbId,
+          tmdbMediaType,
         },
         user.uid
       );
+      if (parsedGenres.length > 0) {
+        await syncGenreCategories(parsedGenres, category, categories);
+      }
       await onRefreshData();
-      setStatusMsg(editingId ? 'Media item updated.' : 'Media item published.');
+      setStatusMsg(
+        editingId
+          ? 'Media item updated and stream token sealed.'
+          : 'Media item published and live for all users.'
+      );
       resetContentForm();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to save media item.');
@@ -346,12 +551,58 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
 
   const openEpisodesManager = async (item: MediaItem) => {
     setEpisodeParent(item);
+    const defaultTpl =
+      externalSources.find((s) => s.enabled && s.sourceKind === 'tmdb_embed')?.baseUrl || '';
+    setEpTmdbTemplate(defaultTpl);
     try {
       const list = await fetchEpisodes(item.id);
       setEpisodes(list);
       setEpNumber(String(list.length + 1));
     } catch {
       setEpisodes([]);
+    }
+  };
+
+  const handleImportTmdbSeason = async () => {
+    if (!episodeParent?.tmdbId) return;
+    const seasonNum = Math.max(1, Number(epTmdbSeason) || 1);
+    setErrorMsg(null);
+    setBusy(true);
+    try {
+      const seasonEps = await fetchTmdbSeasonEpisodes(tmdbConfig, episodeParent.tmdbId, seasonNum);
+      if (seasonEps.length === 0) {
+        setErrorMsg(`No episodes found on TMDB for Season ${seasonNum}.`);
+        return;
+      }
+      let addedCount = 0;
+      for (const ep of seasonEps) {
+        const builtEmbed = epTmdbTemplate.trim()
+          ? buildTmdbTemplateUrl(epTmdbTemplate.trim(), {
+              tmdbId: episodeParent.tmdbId,
+              mediaType: 'tv',
+              season: ep.seasonNumber,
+              episode: ep.episodeNumber,
+            })
+          : '';
+        await saveEpisodeItem(episodeParent.id, {
+          title: ep.title,
+          seasonNumber: ep.seasonNumber,
+          episodeNumber: ep.episodeNumber,
+          description: ep.description,
+          sourceType: builtEmbed ? 'embed' : 'direct',
+          mediaUrl: '',
+          embedUrl: builtEmbed,
+          subtitleUrl: '',
+          durationSeconds: ep.durationSeconds,
+        });
+        addedCount += 1;
+      }
+      setEpisodes(await fetchEpisodes(episodeParent.id));
+      setStatusMsg(`Imported ${addedCount} Season ${seasonNum} episodes from TMDB.`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to import TMDB season episodes.');
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -380,7 +631,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
       setEpSubtitleUrl('');
       setEpDescription('');
       setEpNumber(String(list.length + 1));
-      setStatusMsg('Episode added.');
+      setStatusMsg('Episode added with protected stream token.');
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to save episode.');
     } finally {
@@ -389,26 +640,50 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
   };
 
   return (
-    <div className="space-y-6">
-      <div className="flex items-center justify-between gap-4">
-        <div className="flex items-center gap-3">
+    <div className="space-y-6 min-w-0 w-full">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-3 min-w-0 flex-1">
           <button
             type="button"
             onClick={onBack}
-            className="min-w-[44px] min-h-[44px] rounded-full border border-neutral-800 flex items-center justify-center text-white hover:bg-neutral-900"
+            className="min-w-[44px] min-h-[44px] rounded-full border border-neutral-800 flex items-center justify-center text-white hover:bg-neutral-900 shrink-0"
             aria-label="Back to profile"
           >
             <ArrowLeft className="w-5 h-5" />
           </button>
-          <div>
-            <h1 className="text-2xl font-semibold tracking-tight text-white">Admin Panel</h1>
-            <p className="text-xs text-neutral-500">{user.email}</p>
+          <div className="min-w-0">
+            <h1 className="text-xl sm:text-2xl font-semibold tracking-tight text-white truncate">
+              Admin Panel
+            </h1>
+            <p className="text-xs text-neutral-500 truncate">{user.email}</p>
           </div>
         </div>
+
+        <button
+          type="button"
+          disabled={busy || catalog.length === 0}
+          onClick={async () => {
+            setBusy(true);
+            setErrorMsg(null);
+            try {
+              const updated = await reSealAllAdminSources(catalog);
+              await onRefreshData();
+              setStatusMsg(`Re-sealed ${updated} stream tokens.`);
+            } catch (err) {
+              setErrorMsg(err instanceof Error ? err.message : 'Failed to sync stream tokens.');
+            } finally {
+              setBusy(false);
+            }
+          }}
+          className="h-9 px-3.5 rounded-full border border-neutral-800 text-xs text-white hover:bg-neutral-900 disabled:opacity-40 flex items-center gap-1.5 shrink-0 ml-auto"
+        >
+          <RefreshCw className="w-3.5 h-3.5" />
+          <span>Sync Streams</span>
+        </button>
       </div>
 
       {/* Navigation Tabs */}
-      <div className="flex items-center gap-2 overflow-x-auto pb-1">
+      <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-1">
         {(
           [
             ['overview', 'Overview'],
@@ -497,11 +772,106 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
       {/* CONTENT */}
       {section === 'content' && (
         <div className="space-y-8">
+          {/* TMDB Auto-Import Bar */}
+          <div className="border border-neutral-800 rounded-2xl p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-base font-semibold text-white">Import from TMDB</h2>
+                <p className="text-xs text-neutral-500 mt-0.5">
+                  Search by movie/series name or enter a TMDB ID code to auto-fill poster, details, category (Movie / TV / Anime), and genres.
+                </p>
+              </div>
+              {tmdbId && (
+                <span className="px-3 py-1 rounded-full border border-neutral-800 text-xs font-mono-tabular text-neutral-300">
+                  TMDB #{tmdbId}
+                </span>
+              )}
+            </div>
+
+            <div className="flex flex-col sm:flex-row gap-2.5">
+              <div className="relative flex-1">
+                <Search
+                  className="w-4 h-4 text-neutral-500 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                  strokeWidth={1.75}
+                />
+                <input
+                  type="text"
+                  value={tmdbQuery}
+                  onChange={(e) => setTmdbQuery(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      void handleTmdbLookup();
+                    }
+                  }}
+                  placeholder="Title or TMDB code (e.g. Inception, 550, tv/1399)"
+                  className="w-full h-11 pl-10 pr-3.5 rounded-xl bg-black border border-neutral-800 text-sm text-white placeholder:text-neutral-500 focus:outline-none focus:border-neutral-500"
+                />
+              </div>
+
+              <CustomSelect
+                value={tmdbMode}
+                options={TMDB_MODE_OPTIONS}
+                onChange={(v) => setTmdbMode(v as 'auto' | 'movie' | 'tv')}
+                ariaLabel="TMDB Lookup Mode"
+                className="sm:w-48"
+              />
+
+              <button
+                type="button"
+                disabled={tmdbBusy}
+                onClick={handleTmdbLookup}
+                className="h-11 px-5 rounded-full bg-white text-black text-xs font-medium hover:bg-neutral-200 disabled:opacity-50 flex items-center justify-center gap-1.5 shrink-0"
+              >
+                <DownloadCloud className="w-4 h-4" />
+                <span>{tmdbBusy ? 'Fetching...' : 'Fetch TMDB'}</span>
+              </button>
+            </div>
+
+            {tmdbResults.length > 0 && (
+              <div className="border border-neutral-800 rounded-xl divide-y divide-neutral-900 max-h-72 overflow-y-auto">
+                {tmdbResults.map((res) => (
+                  <button
+                    key={`${res.mediaType}-${res.tmdbId}`}
+                    type="button"
+                    onClick={() => handleSelectTmdbResult(res)}
+                    className="w-full p-3 text-left hover:bg-neutral-950 transition-colors flex items-center gap-3"
+                  >
+                    {res.posterPath ? (
+                      <img
+                        src={`${tmdbConfig.imageBaseUrl.replace(/\/+$/, '')}${res.posterPath}`}
+                        alt={res.title}
+                        className="w-10 h-14 rounded-lg object-cover border border-neutral-800 shrink-0"
+                      />
+                    ) : (
+                      <div className="w-10 h-14 rounded-lg border border-neutral-800 bg-neutral-950 flex items-center justify-center shrink-0">
+                        <Film className="w-4 h-4 text-neutral-600" />
+                      </div>
+                    )}
+                    <div className="min-w-0 flex-1">
+                      <div className="text-sm font-medium text-white truncate">{res.title}</div>
+                      <div className="text-xs text-neutral-500 font-mono-tabular mt-0.5">
+                        {res.mediaType === 'tv' ? 'TV Series' : 'Movie'}
+                        {res.releaseYear ? ` · ${res.releaseYear}` : ''} · TMDB #{res.tmdbId}
+                      </div>
+                    </div>
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {tmdbSeasons.length > 0 && (
+              <p className="text-xs text-neutral-400">
+                Detected {tmdbSeasons.length} seasons on TMDB. Publish this series first, then click <span className="text-white">Episodes</span> below to batch-import any season.
+              </p>
+            )}
+          </div>
+
           <form
             onSubmit={handleSaveMedia}
             className="border border-neutral-800 rounded-2xl p-5 space-y-4"
           >
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <h2 className="text-base font-semibold text-white">
                 {editingId ? 'Edit Media Item' : 'Add Media Item'}
               </h2>
@@ -541,21 +911,16 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
 
               <div>
                 <label className="block text-xs text-neutral-400 mb-1.5">Category *</label>
-                <select
+                <CustomSelect
                   value={category}
-                  onChange={(e) => {
-                    const nextCat = e.target.value as MediaCategory;
+                  options={categoryOptions}
+                  onChange={(val) => {
+                    const nextCat = val as MediaCategory;
                     setCategory(nextCat);
                     if (nextCat === 'pdf') setSourceType('pdf');
                   }}
-                  className="w-full h-11 px-3.5 rounded-xl bg-black border border-neutral-800 text-sm text-white focus:outline-none"
-                >
-                  {ALL_CATEGORIES.map((c) => (
-                    <option key={c} value={c}>
-                      {categoryLabel(c)}
-                    </option>
-                  ))}
-                </select>
+                  ariaLabel="Media Category"
+                />
               </div>
 
               <div>
@@ -597,33 +962,30 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
 
               <div>
                 <label className="block text-xs text-neutral-400 mb-1.5">Source Type</label>
-                <select
+                <CustomSelect
                   value={sourceType}
-                  onChange={(e) => setSourceType(e.target.value as MediaSourceType)}
-                  className="w-full h-11 px-3.5 rounded-xl bg-black border border-neutral-800 text-sm text-white focus:outline-none"
-                >
-                  <option value="direct">Direct Media URL</option>
-                  <option value="embed">External Embed URL</option>
-                  <option value="pdf">PDF Document URL</option>
-                </select>
+                  options={SOURCE_TYPE_OPTIONS}
+                  onChange={(val) => setSourceType(val as MediaSourceType)}
+                  ariaLabel="Source Type"
+                />
               </div>
 
               <div>
                 <label className="block text-xs text-neutral-400 mb-1.5">
-                  Direct Media / Audio / PDF URL
+                  Direct Download / Stream / PDF URL (Hidden from users)
                 </label>
                 <input
                   type="url"
                   value={mediaUrl}
                   onChange={(e) => setMediaUrl(e.target.value)}
-                  placeholder="https://..."
+                  placeholder="https://... (.mp4, .webm, .mkv, .m3u8, .mp3, .pdf)"
                   className="w-full h-11 px-3.5 rounded-xl bg-black border border-neutral-800 text-sm text-white focus:outline-none focus:border-neutral-500"
                 />
               </div>
 
               <div>
                 <label className="block text-xs text-neutral-400 mb-1.5">
-                  External Embed URL
+                  External Embed URL (Hidden from public catalog)
                 </label>
                 <input
                   type="url"
@@ -636,7 +998,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
 
               <div>
                 <label className="block text-xs text-neutral-400 mb-1.5">
-                  Subtitle Track URL (.vtt)
+                  Subtitle Track URL (.vtt or .srt)
                 </label>
                 <input
                   type="url"
@@ -691,18 +1053,12 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                 <label className="block text-xs text-neutral-400 mb-1.5">
                   Authorized Provider
                 </label>
-                <select
+                <CustomSelect
                   value={externalSourceId}
-                  onChange={(e) => setExternalSourceId(e.target.value)}
-                  className="w-full h-11 px-3.5 rounded-xl bg-black border border-neutral-800 text-sm text-white focus:outline-none"
-                >
-                  <option value="">None</option>
-                  {externalSources.map((src) => (
-                    <option key={src.id} value={src.id}>
-                      {src.name}
-                    </option>
-                  ))}
-                </select>
+                  options={providerOptions}
+                  onChange={setExternalSourceId}
+                  ariaLabel="Authorized Provider"
+                />
               </div>
             )}
 
@@ -762,6 +1118,39 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                 </button>
               </div>
 
+              {episodeParent.tmdbId && (
+                <div className="border border-neutral-800 rounded-xl p-3.5 space-y-2.5">
+                  <div className="text-xs font-medium text-neutral-300">
+                    Batch Import Season from TMDB #{episodeParent.tmdbId}
+                  </div>
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <input
+                      type="number"
+                      min={1}
+                      value={epTmdbSeason}
+                      onChange={(e) => setEpTmdbSeason(e.target.value)}
+                      placeholder="Season #"
+                      className="sm:w-28 h-10 px-3 rounded-xl bg-black border border-neutral-800 text-xs text-white"
+                    />
+                    <input
+                      type="text"
+                      value={epTmdbTemplate}
+                      onChange={(e) => setEpTmdbTemplate(e.target.value)}
+                      placeholder="Optional embed template: https://.../{type}/{id}/{season}/{episode}"
+                      className="flex-1 h-10 px-3 rounded-xl bg-black border border-neutral-800 text-xs text-white"
+                    />
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={handleImportTmdbSeason}
+                      className="h-10 px-4 rounded-full bg-white text-black text-xs font-medium hover:bg-neutral-200 disabled:opacity-50 shrink-0"
+                    >
+                      Import Season
+                    </button>
+                  </div>
+                </div>
+              )}
+
               <form onSubmit={handleAddEpisode} className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <input
                   type="text"
@@ -769,67 +1158,64 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                   placeholder="Episode / lesson title"
                   value={epTitle}
                   onChange={(e) => setEpTitle(e.target.value)}
-                  className="sm:col-span-2 h-10 px-3 rounded-xl bg-black border border-neutral-800 text-sm text-white"
+                  className="sm:col-span-2 h-11 px-3.5 rounded-xl bg-black border border-neutral-800 text-sm text-white"
                 />
                 <div className="flex gap-2">
                   <input
                     type="number"
                     min={1}
-                    placeholder="S"
+                    placeholder="Season"
                     value={epSeason}
                     onChange={(e) => setEpSeason(e.target.value)}
-                    className="w-1/2 h-10 px-3 rounded-xl bg-black border border-neutral-800 text-sm text-white"
+                    className="w-1/2 h-11 px-3.5 rounded-xl bg-black border border-neutral-800 text-sm text-white"
                   />
                   <input
                     type="number"
                     min={1}
-                    placeholder="E"
+                    placeholder="Ep"
                     value={epNumber}
                     onChange={(e) => setEpNumber(e.target.value)}
-                    className="w-1/2 h-10 px-3 rounded-xl bg-black border border-neutral-800 text-sm text-white"
+                    className="w-1/2 h-11 px-3.5 rounded-xl bg-black border border-neutral-800 text-sm text-white"
                   />
                 </div>
-                <select
+                <CustomSelect
                   value={epSourceType}
-                  onChange={(e) => setEpSourceType(e.target.value as MediaSourceType)}
-                  className="h-10 px-3 rounded-xl bg-black border border-neutral-800 text-sm text-white"
-                >
-                  <option value="direct">Direct URL</option>
-                  <option value="embed">Embed URL</option>
-                  <option value="pdf">PDF URL</option>
-                </select>
+                  options={EPISODE_SOURCE_OPTIONS}
+                  onChange={(val) => setEpSourceType(val as MediaSourceType)}
+                  ariaLabel="Episode Source Type"
+                />
                 <input
                   type="url"
-                  placeholder="Direct media URL"
+                  placeholder="Direct stream URL"
                   value={epMediaUrl}
                   onChange={(e) => setEpMediaUrl(e.target.value)}
-                  className="h-10 px-3 rounded-xl bg-black border border-neutral-800 text-sm text-white"
+                  className="h-11 px-3.5 rounded-xl bg-black border border-neutral-800 text-sm text-white"
                 />
                 <input
                   type="url"
                   placeholder="Embed URL"
                   value={epEmbedUrl}
                   onChange={(e) => setEpEmbedUrl(e.target.value)}
-                  className="h-10 px-3 rounded-xl bg-black border border-neutral-800 text-sm text-white"
+                  className="h-11 px-3.5 rounded-xl bg-black border border-neutral-800 text-sm text-white"
                 />
                 <input
                   type="url"
-                  placeholder="Subtitle .vtt URL"
+                  placeholder="Subtitle .vtt / .srt URL"
                   value={epSubtitleUrl}
                   onChange={(e) => setEpSubtitleUrl(e.target.value)}
-                  className="h-10 px-3 rounded-xl bg-black border border-neutral-800 text-sm text-white"
+                  className="h-11 px-3.5 rounded-xl bg-black border border-neutral-800 text-sm text-white"
                 />
                 <input
                   type="text"
                   placeholder="Short episode description"
                   value={epDescription}
                   onChange={(e) => setEpDescription(e.target.value)}
-                  className="sm:col-span-2 h-10 px-3 rounded-xl bg-black border border-neutral-800 text-sm text-white"
+                  className="sm:col-span-2 h-11 px-3.5 rounded-xl bg-black border border-neutral-800 text-sm text-white"
                 />
                 <button
                   type="submit"
                   disabled={busy}
-                  className="h-10 px-4 rounded-full bg-white text-black text-xs font-medium hover:bg-neutral-200 flex items-center justify-center gap-1.5"
+                  className="h-11 px-4 rounded-full bg-white text-black text-xs font-medium hover:bg-neutral-200 flex items-center justify-center gap-1.5"
                 >
                   <Plus className="w-3.5 h-3.5" />
                   <span>Add Episode</span>
@@ -950,18 +1336,13 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
               placeholder="Genre or category name"
               className="flex-1 h-11 px-3.5 rounded-xl bg-black border border-neutral-800 text-sm text-white"
             />
-            <select
+            <CustomSelect
               value={catMediaType}
-              onChange={(e) => setCatMediaType(e.target.value as CategoryItem['mediaType'])}
-              className="h-11 px-3.5 rounded-xl bg-black border border-neutral-800 text-sm text-white"
-            >
-              <option value="all">All Media Types</option>
-              {ALL_CATEGORIES.map((c) => (
-                <option key={c} value={c}>
-                  {categoryPluralLabel(c)}
-                </option>
-              ))}
-            </select>
+              options={catMediaTypeOptions}
+              onChange={(val) => setCatMediaType(val as CategoryItem['mediaType'])}
+              ariaLabel="Category Media Type"
+              className="sm:w-52"
+            />
             <button
               type="submit"
               disabled={busy}
@@ -1071,6 +1452,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                     <button
                       type="button"
                       onClick={async () => {
+                        const secret = await fetchMediaSourceSecret(item.id);
                         await saveMediaItem(
                           {
                             id: item.id,
@@ -1081,13 +1463,15 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                             releaseYear: item.releaseYear,
                             thumbnailUrl: item.thumbnailUrl,
                             sourceType: item.sourceType,
-                            mediaUrl: item.mediaUrl,
-                            embedUrl: item.embedUrl,
-                            subtitleUrl: item.subtitleUrl,
+                            mediaUrl: secret?.mediaUrl || '',
+                            embedUrl: secret?.embedUrl || '',
+                            subtitleUrl: secret?.subtitleUrl || '',
                             durationSeconds: item.durationSeconds,
                             authorOrCreator: item.authorOrCreator,
                             featured: !item.featured,
-                            externalSourceId: item.externalSourceId,
+                            externalSourceId: secret?.externalSourceId || '',
+                            tmdbId: item.tmdbId ?? null,
+                            tmdbMediaType: item.tmdbMediaType ?? '',
                           },
                           user.uid
                         );
@@ -1113,6 +1497,10 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
       {/* EXTERNAL SOURCES */}
       {section === 'sources' && (
         <div className="space-y-6">
+          <div className="border border-neutral-800 rounded-2xl px-4 py-3 text-xs text-neutral-400 leading-relaxed">
+            Providers saved here remain <span className="text-white">admin-only</span> so regular users cannot see real source URLs. To make titles visible to all users, publish content via <span className="text-white">Import / Use Source</span> or sync a Jellyfin library below—streams are automatically sealed before publishing.
+          </div>
+
           <form
             onSubmit={async (e) => {
               e.preventDefault();
@@ -1130,7 +1518,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                 setSrcBaseUrl('');
                 setSrcNotes('');
                 await onRefreshData();
-                setStatusMsg('Authorized source added.');
+                setStatusMsg('Authorized source added (hidden from non-admin users).');
               } catch (err) {
                 setErrorMsg(err instanceof Error ? err.message : 'Failed to save source.');
               } finally {
@@ -1144,7 +1532,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
               <input
                 type="text"
                 required
-                placeholder="Provider name"
+                placeholder="Provider name (e.g. TMDB Embed, My Jellyfin)"
                 value={srcName}
                 onChange={(e) => setSrcName(e.target.value)}
                 className="h-11 px-3.5 rounded-xl bg-black border border-neutral-800 text-sm text-white"
@@ -1152,24 +1540,27 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
               <input
                 type="url"
                 required
-                placeholder="https://example.org"
+                placeholder={
+                  srcKind === 'tmdb_embed'
+                    ? 'https://provider.example/embed/{type}/{id}'
+                    : 'https://example.org'
+                }
                 value={srcBaseUrl}
                 onChange={(e) => setSrcBaseUrl(e.target.value)}
                 className="h-11 px-3.5 rounded-xl bg-black border border-neutral-800 text-sm text-white"
               />
-              <select
+              <CustomSelect
                 value={srcKind}
-                onChange={(e) => setSrcKind(e.target.value as ExternalSourceKind)}
-                className="h-11 px-3.5 rounded-xl bg-black border border-neutral-800 text-sm text-white"
-              >
-                <option value="provider">Provider</option>
-                <option value="embed">Video Embed</option>
-                <option value="direct_video">Direct Video</option>
-                <option value="audio">Audio Source</option>
-                <option value="pdf">PDF Repository</option>
-                <option value="jellyfin">Jellyfin</option>
-              </select>
+                options={SOURCE_KIND_OPTIONS}
+                onChange={(val) => setSrcKind(val as ExternalSourceKind)}
+                ariaLabel="Source Kind"
+              />
             </div>
+            {srcKind === 'tmdb_embed' && (
+              <p className="text-xs text-neutral-500">
+                Template placeholders supported: <span className="text-neutral-300">{'{type}'}</span> (movie/tv), <span className="text-neutral-300">{'{id}'}</span> (TMDB code), <span className="text-neutral-300">{'{season}'}</span>, <span className="text-neutral-300">{'{episode}'}</span>.
+              </p>
+            )}
             <input
               type="text"
               placeholder="Notes or licensing details"
@@ -1186,6 +1577,100 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
             </button>
           </form>
 
+          {publishingJellyfinSource && (
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                setBusy(true);
+                setErrorMsg(null);
+                try {
+                  const session = await authenticateJellyfin(
+                    publishingJellyfinSource.baseUrl,
+                    jfAdminUser,
+                    jfAdminPass
+                  );
+                  const items = await fetchJellyfinLibraryItems(session);
+                  let published = 0;
+                  for (const item of items.slice(0, 40)) {
+                    await saveMediaItem(
+                      {
+                        title: item.title,
+                        description: item.description,
+                        category: item.category,
+                        genres: item.genres,
+                        releaseYear: item.releaseYear,
+                        thumbnailUrl: item.thumbnailUrl,
+                        sourceType: 'direct',
+                        mediaUrl: item.jellyfinStreamUrl || '',
+                        embedUrl: '',
+                        subtitleUrl: '',
+                        durationSeconds: item.durationSeconds,
+                        authorOrCreator: item.authorOrCreator,
+                        featured: false,
+                        externalSourceId: publishingJellyfinSource.id,
+                      },
+                      user.uid
+                    );
+                    published += 1;
+                  }
+                  setPublishingJellyfinSource(null);
+                  setJfAdminPass('');
+                  await onRefreshData();
+                  setStatusMsg(
+                    `Published ${published} sealed items from "${publishingJellyfinSource.name}" to the shared catalog.`
+                  );
+                } catch (err) {
+                  setErrorMsg(
+                    err instanceof Error ? err.message : 'Failed to sync Jellyfin source.'
+                  );
+                } finally {
+                  setBusy(false);
+                }
+              }}
+              className="border border-neutral-700 rounded-2xl p-5 space-y-3"
+            >
+              <div className="flex items-center justify-between">
+                <h3 className="text-sm font-semibold text-white">
+                  Publish Jellyfin Library: {publishingJellyfinSource.name}
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => setPublishingJellyfinSource(null)}
+                  className="text-xs text-neutral-400 hover:text-white"
+                >
+                  Cancel
+                </button>
+              </div>
+              <p className="text-xs text-neutral-500">
+                Stream URLs are sealed server-side before publishing so users can play items without seeing your server URL or token.
+              </p>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <input
+                  type="text"
+                  required
+                  placeholder="Jellyfin username"
+                  value={jfAdminUser}
+                  onChange={(e) => setJfAdminUser(e.target.value)}
+                  className="h-11 px-3.5 rounded-xl bg-black border border-neutral-800 text-sm text-white"
+                />
+                <input
+                  type="password"
+                  placeholder="Jellyfin password"
+                  value={jfAdminPass}
+                  onChange={(e) => setJfAdminPass(e.target.value)}
+                  className="h-11 px-3.5 rounded-xl bg-black border border-neutral-800 text-sm text-white"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={busy}
+                className="h-10 px-5 rounded-full bg-white text-black text-xs font-medium hover:bg-neutral-200 disabled:opacity-50"
+              >
+                {busy ? 'Publishing...' : 'Sync & Publish to Catalog'}
+              </button>
+            </form>
+          )}
+
           <div className="border border-neutral-800 rounded-2xl divide-y divide-neutral-900">
             {externalSources.length === 0 ? (
               <div className="p-6 text-center text-sm text-neutral-500">
@@ -1193,14 +1678,42 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
               </div>
             ) : (
               externalSources.map((src) => (
-                <div key={src.id} className="px-4 py-3 flex items-center justify-between gap-3">
-                  <div className="min-w-0">
+                <div key={src.id} className="px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+                  <div className="min-w-0 flex-1">
                     <div className="text-sm text-white truncate">{src.name}</div>
                     <div className="text-xs text-neutral-500 truncate">
                       {src.sourceKind} · {src.baseUrl}
                     </div>
                   </div>
-                  <div className="flex items-center gap-2 shrink-0">
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    {src.sourceKind === 'jellyfin' ? (
+                      <button
+                        type="button"
+                        onClick={() => setPublishingJellyfinSource(src)}
+                        className="h-8 px-3 rounded-full border border-neutral-700 text-xs text-white hover:bg-neutral-900"
+                      >
+                        Publish Library
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setExternalSourceId(src.id);
+                          setSourceType(
+                            src.sourceKind === 'pdf'
+                              ? 'pdf'
+                              : src.sourceKind === 'embed' || src.sourceKind === 'tmdb_embed'
+                              ? 'embed'
+                              : 'direct'
+                          );
+                          setSection('content');
+                          window.scrollTo({ top: 0, behavior: 'smooth' });
+                        }}
+                        className="h-8 px-3 rounded-full border border-neutral-700 text-xs text-white hover:bg-neutral-900"
+                      >
+                        Use in Content
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={async () => {

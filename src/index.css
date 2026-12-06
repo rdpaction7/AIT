@@ -7,6 +7,8 @@
     color: #ffffff;
     font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
     -webkit-tap-highlight-color: transparent;
+    overflow-x: clip;
+    max-width: 100%;
   }
 
   .font-mono-tabular {
@@ -14,19 +16,32 @@
     font-variant-numeric: tabular-nums;
   }
 
-  /* Custom subtle dark scrollbars */
-  ::-webkit-scrollbar {
-    width: 6px;
-    height: 6px;
+  /* Hide scrollbars on horizontal pill/tab strips */
+  .no-scrollbar {
+    scrollbar-width: none;
+    -ms-overflow-style: none;
   }
-  ::-webkit-scrollbar-track {
-    background: #000000;
+  .no-scrollbar::-webkit-scrollbar {
+    display: none;
+    width: 0;
+    height: 0;
   }
-  ::-webkit-scrollbar-thumb {
-    background: #262626;
-    border-radius: 9999px;
-  }
-  ::-webkit-scrollbar-thumb:hover {
-    background: #404040;
+
+  /* Auto-hide scrollbars when not in use on pointer devices */
+  @media (pointer: fine) {
+    ::-webkit-scrollbar {
+      width: 5px;
+      height: 5px;
+    }
+    ::-webkit-scrollbar-track {
+      background: transparent;
+    }
+    ::-webkit-scrollbar-thumb {
+      background: transparent;
+      border-radius: 9999px;
+    }
+    *:hover::-webkit-scrollbar-thumb {
+      background: #2e2e2e;
+    }
   }
 }

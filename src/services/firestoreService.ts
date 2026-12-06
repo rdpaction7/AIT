@@ -6,6 +6,7 @@ import {
   getDocs,
   increment,
   limit,
+  onSnapshot,
   orderBy,
   query,
   serverTimestamp,
@@ -16,6 +17,7 @@ import { getDownloadURL, ref, uploadBytes } from 'firebase/storage';
 import type { User } from 'firebase/auth';
 import {
   ADMIN_EMAILS,
+  auth,
   db,
   handleFirestoreError,
   OperationType,
@@ -28,7 +30,9 @@ import type {
   ExternalSource,
   HomepageConfig,
   JellyfinConfig,
+  MediaCategory,
   MediaItem,
+  MediaSourceSecret,
   SearchHistoryEntry,
   UserLibraryEntry,
   UserPreferences,
@@ -59,6 +63,41 @@ export function isVerifiedAdminEmail(user: User | null): boolean {
   return Boolean(user && user.emailVerified && user.email && ADMIN_EMAILS.includes(user.email));
 }
 
+// --- Server-Side Source Sealing (Opaque streamRef tokens) ---
+
+export async function sealSourceOnServer(payload: {
+  mediaUrl: string;
+  embedUrl: string;
+  subtitleUrl: string;
+  sourceType: string;
+}): Promise<{ streamRef: string; hasSubtitle: boolean }> {
+  const currentUser = auth.currentUser;
+  if (!currentUser) {
+    throw new Error('Admin authentication required to seal media streams.');
+  }
+  const idToken = await currentUser.getIdToken();
+  const res = await fetch('/api/admin/seal-source', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
+    },
+    body: JSON.stringify(payload),
+  });
+  const data = (await res.json().catch(() => ({}))) as {
+    streamRef?: string;
+    hasSubtitle?: boolean;
+    error?: string;
+  };
+  if (!res.ok) {
+    throw new Error(data.error || 'Failed to seal media stream source.');
+  }
+  return {
+    streamRef: data.streamRef || '',
+    hasSubtitle: Boolean(data.hasSubtitle),
+  };
+}
+
 // --- Media Catalog ---
 
 export async function fetchAllMedia(maxItems = 200): Promise<MediaItem[]> {
@@ -72,12 +111,43 @@ export async function fetchAllMedia(maxItems = 200): Promise<MediaItem[]> {
   }
 }
 
+export function subscribeToCatalog(
+  onData: (items: MediaItem[]) => void,
+  onError: (error: Error) => void,
+  maxItems = 200
+): () => void {
+  const path = 'media';
+  const q = query(collection(db, path), orderBy('createdAt', 'desc'), limit(maxItems));
+  return onSnapshot(
+    q,
+    (snap) => {
+      onData(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<MediaItem, 'id'>) })));
+    },
+    (err) => {
+      onError(err instanceof Error ? err : new Error('Unable to load media catalog.'));
+    }
+  );
+}
+
 export async function fetchMediaById(mediaId: string): Promise<MediaItem | null> {
   const path = `media/${mediaId}`;
   try {
     const snap = await getDoc(doc(db, 'media', mediaId));
     if (!snap.exists()) return null;
     return { id: snap.id, ...(snap.data() as Omit<MediaItem, 'id'>) };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, path);
+  }
+}
+
+export async function fetchMediaSourceSecret(
+  sourceDocId: string
+): Promise<MediaSourceSecret | null> {
+  const path = `media_sources/${sourceDocId}`;
+  try {
+    const snap = await getDoc(doc(db, 'media_sources', sourceDocId));
+    if (!snap.exists()) return null;
+    return snap.data() as MediaSourceSecret;
   } catch (error) {
     handleFirestoreError(error, OperationType.GET, path);
   }
@@ -99,6 +169,8 @@ export interface MediaDraftInput {
   authorOrCreator: string;
   featured: boolean;
   externalSourceId?: string;
+  tmdbId?: number | null;
+  tmdbMediaType?: 'movie' | 'tv' | '';
 }
 
 export async function saveMediaItem(
@@ -124,7 +196,32 @@ export async function saveMediaItem(
       ? Math.round(input.durationSeconds)
       : null;
 
+  const cleanMediaUrl = sanitizeUrlOrEmpty(input.mediaUrl, 2048);
+  const cleanEmbedUrl = sanitizeUrlOrEmpty(input.embedUrl, 2048);
+  const cleanSubtitleUrl = sanitizeUrlOrEmpty(input.subtitleUrl, 2048);
+  const cleanTmdbId =
+    input.tmdbId && Number.isInteger(input.tmdbId) && input.tmdbId >= 1 && input.tmdbId <= 999999999
+      ? input.tmdbId
+      : null;
+  const cleanTmdbMediaType: 'movie' | 'tv' | '' =
+    input.tmdbMediaType === 'movie' || input.tmdbMediaType === 'tv' ? input.tmdbMediaType : '';
+
+  const sealed = await sealSourceOnServer({
+    mediaUrl: cleanMediaUrl,
+    embedUrl: cleanEmbedUrl,
+    subtitleUrl: cleanSubtitleUrl,
+    sourceType: input.sourceType,
+  });
+
   try {
+    await setDoc(doc(db, 'media_sources', mediaId), {
+      mediaUrl: cleanMediaUrl,
+      embedUrl: cleanEmbedUrl,
+      subtitleUrl: cleanSubtitleUrl,
+      externalSourceId: clampString(input.externalSourceId || '', 128),
+      updatedAt: serverTimestamp(),
+    });
+
     if (isNew) {
       await setDoc(doc(db, 'media', mediaId), {
         title: clampString(input.title, 200),
@@ -134,14 +231,14 @@ export async function saveMediaItem(
         releaseYear: cleanYear,
         thumbnailUrl: sanitizeUrlOrEmpty(input.thumbnailUrl, 2048),
         sourceType: input.sourceType,
-        mediaUrl: sanitizeUrlOrEmpty(input.mediaUrl, 2048),
-        embedUrl: sanitizeUrlOrEmpty(input.embedUrl, 2048),
-        subtitleUrl: sanitizeUrlOrEmpty(input.subtitleUrl, 2048),
+        streamRef: sealed.streamRef,
+        hasSubtitle: sealed.hasSubtitle,
         durationSeconds: cleanDuration,
         authorOrCreator: clampString(input.authorOrCreator, 200),
         featured: Boolean(input.featured),
         viewCount: 0,
-        externalSourceId: clampString(input.externalSourceId || '', 128),
+        tmdbId: cleanTmdbId,
+        tmdbMediaType: cleanTmdbMediaType,
         createdBy: adminUid,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
@@ -155,13 +252,13 @@ export async function saveMediaItem(
         releaseYear: cleanYear,
         thumbnailUrl: sanitizeUrlOrEmpty(input.thumbnailUrl, 2048),
         sourceType: input.sourceType,
-        mediaUrl: sanitizeUrlOrEmpty(input.mediaUrl, 2048),
-        embedUrl: sanitizeUrlOrEmpty(input.embedUrl, 2048),
-        subtitleUrl: sanitizeUrlOrEmpty(input.subtitleUrl, 2048),
+        streamRef: sealed.streamRef,
+        hasSubtitle: sealed.hasSubtitle,
         durationSeconds: cleanDuration,
         authorOrCreator: clampString(input.authorOrCreator, 200),
         featured: Boolean(input.featured),
-        externalSourceId: clampString(input.externalSourceId || '', 128),
+        tmdbId: cleanTmdbId,
+        tmdbMediaType: cleanTmdbMediaType,
         updatedAt: serverTimestamp(),
       });
     }
@@ -174,10 +271,12 @@ export async function saveMediaItem(
 export async function deleteMediaItem(mediaId: string): Promise<void> {
   const path = `media/${mediaId}`;
   try {
-    const epsSnap = await getDocs(query(collection(db, 'media', mediaId, 'episodes'), limit(100)));
+    const epsSnap = await getDocs(query(collection(db, 'media', mediaId, 'episodes'), limit(150)));
     for (const epDoc of epsSnap.docs) {
+      await deleteDoc(doc(db, 'media_sources', epDoc.id)).catch(() => {});
       await deleteDoc(epDoc.ref);
     }
+    await deleteDoc(doc(db, 'media_sources', mediaId)).catch(() => {});
     await deleteDoc(doc(db, 'media', mediaId));
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
@@ -238,7 +337,26 @@ export async function saveEpisodeItem(
       ? Math.round(input.durationSeconds)
       : null;
 
+  const cleanMediaUrl = sanitizeUrlOrEmpty(input.mediaUrl, 2048);
+  const cleanEmbedUrl = sanitizeUrlOrEmpty(input.embedUrl, 2048);
+  const cleanSubtitleUrl = sanitizeUrlOrEmpty(input.subtitleUrl, 2048);
+
+  const sealed = await sealSourceOnServer({
+    mediaUrl: cleanMediaUrl,
+    embedUrl: cleanEmbedUrl,
+    subtitleUrl: cleanSubtitleUrl,
+    sourceType: input.sourceType,
+  });
+
   try {
+    await setDoc(doc(db, 'media_sources', episodeId), {
+      mediaUrl: cleanMediaUrl,
+      embedUrl: cleanEmbedUrl,
+      subtitleUrl: cleanSubtitleUrl,
+      externalSourceId: '',
+      updatedAt: serverTimestamp(),
+    });
+
     if (isNew) {
       await setDoc(doc(db, 'media', mediaId, 'episodes', episodeId), {
         title: clampString(input.title, 200),
@@ -246,9 +364,8 @@ export async function saveEpisodeItem(
         seasonNumber: Math.max(1, Math.round(input.seasonNumber)),
         description: clampString(input.description, 1500),
         sourceType: input.sourceType,
-        mediaUrl: sanitizeUrlOrEmpty(input.mediaUrl, 2048),
-        embedUrl: sanitizeUrlOrEmpty(input.embedUrl, 2048),
-        subtitleUrl: sanitizeUrlOrEmpty(input.subtitleUrl, 2048),
+        streamRef: sealed.streamRef,
+        hasSubtitle: sealed.hasSubtitle,
         durationSeconds: cleanDuration,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
@@ -260,9 +377,8 @@ export async function saveEpisodeItem(
         seasonNumber: Math.max(1, Math.round(input.seasonNumber)),
         description: clampString(input.description, 1500),
         sourceType: input.sourceType,
-        mediaUrl: sanitizeUrlOrEmpty(input.mediaUrl, 2048),
-        embedUrl: sanitizeUrlOrEmpty(input.embedUrl, 2048),
-        subtitleUrl: sanitizeUrlOrEmpty(input.subtitleUrl, 2048),
+        streamRef: sealed.streamRef,
+        hasSubtitle: sealed.hasSubtitle,
         durationSeconds: cleanDuration,
         updatedAt: serverTimestamp(),
       });
@@ -276,10 +392,53 @@ export async function saveEpisodeItem(
 export async function deleteEpisodeItem(mediaId: string, episodeId: string): Promise<void> {
   const path = `media/${mediaId}/episodes/${episodeId}`;
   try {
+    await deleteDoc(doc(db, 'media_sources', episodeId)).catch(() => {});
     await deleteDoc(doc(db, 'media', mediaId, 'episodes', episodeId));
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
   }
+}
+
+export async function reSealAllAdminSources(catalog: MediaItem[]): Promise<number> {
+  let updatedCount = 0;
+  for (const item of catalog) {
+    if (item.isJellyfin || item.id.startsWith('jf_')) continue;
+    const secret = await fetchMediaSourceSecret(item.id);
+    if (secret && (secret.mediaUrl || secret.embedUrl)) {
+      const sealed = await sealSourceOnServer({
+        mediaUrl: secret.mediaUrl || '',
+        embedUrl: secret.embedUrl || '',
+        subtitleUrl: secret.subtitleUrl || '',
+        sourceType: item.sourceType,
+      });
+      await updateDoc(doc(db, 'media', item.id), {
+        streamRef: sealed.streamRef,
+        hasSubtitle: sealed.hasSubtitle,
+        updatedAt: serverTimestamp(),
+      });
+      updatedCount += 1;
+    }
+
+    const eps = await fetchEpisodes(item.id);
+    for (const ep of eps) {
+      const epSecret = await fetchMediaSourceSecret(ep.id);
+      if (epSecret && (epSecret.mediaUrl || epSecret.embedUrl)) {
+        const sealedEp = await sealSourceOnServer({
+          mediaUrl: epSecret.mediaUrl || '',
+          embedUrl: epSecret.embedUrl || '',
+          subtitleUrl: epSecret.subtitleUrl || '',
+          sourceType: ep.sourceType,
+        });
+        await updateDoc(doc(db, 'media', item.id, 'episodes', ep.id), {
+          streamRef: sealedEp.streamRef,
+          hasSubtitle: sealedEp.hasSubtitle,
+          updatedAt: serverTimestamp(),
+        });
+        updatedCount += 1;
+      }
+    }
+  }
+  return updatedCount;
 }
 
 // --- Categories & Genres ---
@@ -295,6 +454,22 @@ export async function fetchCategories(): Promise<CategoryItem[]> {
   }
 }
 
+export function subscribeToCategories(
+  onData: (cats: CategoryItem[]) => void,
+  onError?: (error: Error) => void
+): () => void {
+  const q = query(collection(db, 'categories'), limit(100));
+  return onSnapshot(
+    q,
+    (snap) => {
+      onData(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<CategoryItem, 'id'>) })));
+    },
+    (err) => {
+      if (onError) onError(err instanceof Error ? err : new Error('Failed to sync categories.'));
+    }
+  );
+}
+
 export async function saveCategory(
   name: string,
   mediaType: CategoryItem['mediaType'],
@@ -304,7 +479,7 @@ export async function saveCategory(
   const catId = id || generateSafeId('cat');
   const path = `categories/${catId}`;
   const cleanName = clampString(name, 80);
-  const cleanSlug = slugify(cleanName) || catId.toLowerCase();
+  const cleanSlug = slugify(cleanName) || catId.toLowerCase().replace(/[^a-z0-9-]/g, '-');
 
   try {
     if (isNew) {
@@ -326,6 +501,21 @@ export async function saveCategory(
     return catId;
   } catch (error) {
     handleFirestoreError(error, isNew ? OperationType.CREATE : OperationType.UPDATE, path);
+  }
+}
+
+export async function syncGenreCategories(
+  genres: string[],
+  mediaType: MediaCategory,
+  existingCategories: CategoryItem[]
+): Promise<void> {
+  const seenSlugs = new Set(existingCategories.map((c) => c.slug.toLowerCase()));
+  for (const rawGenre of genres.slice(0, 10)) {
+    const clean = clampString(rawGenre, 80);
+    const slug = slugify(clean);
+    if (!clean || !slug || seenSlugs.has(slug)) continue;
+    seenSlugs.add(slug);
+    await saveCategory(clean, mediaType).catch(() => {});
   }
 }
 
@@ -408,6 +598,28 @@ export async function fetchHomepageConfig(): Promise<HomepageConfig> {
   } catch (error) {
     handleFirestoreError(error, OperationType.GET, path);
   }
+}
+
+export function subscribeToHomepageConfig(
+  onData: (cfg: HomepageConfig) => void,
+  onError?: (error: Error) => void
+): () => void {
+  return onSnapshot(
+    doc(db, 'homepage_config', 'main'),
+    (snap) => {
+      if (!snap.exists()) {
+        onData({
+          featuredIds: [],
+          enabledSections: DEFAULT_HOMEPAGE_SECTIONS,
+        });
+      } else {
+        onData(snap.data() as HomepageConfig);
+      }
+    },
+    (err) => {
+      if (onError) onError(err instanceof Error ? err : new Error('Failed to sync homepage config.'));
+    }
+  );
 }
 
 export async function saveHomepageConfig(
@@ -535,7 +747,7 @@ export async function upsertUserLibraryEntry(
     >
   > & { markWatched?: boolean }
 ): Promise<void> {
-  const safeMediaId = media.id.replace(/[^a-zA-Z0-9_\-]/g, '_').slice(0, 128);
+  const safeMediaId = media.id.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
   const path = `users/${uid}/library/${safeMediaId}`;
   try {
     const docRef = doc(db, 'users', uid, 'library', safeMediaId);

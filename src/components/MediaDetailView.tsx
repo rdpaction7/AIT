@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { ArrowLeft, Bookmark, Heart, ListMusic, Play, BookOpen, ExternalLink } from 'lucide-react';
+import { ArrowLeft, Bookmark, BookOpen, Heart, ListMusic, Play } from 'lucide-react';
 import { fetchEpisodes } from '../services/firestoreService';
 import { categoryLabel, formatDuration } from '../lib/validators';
 import type { EpisodeItem, MediaItem, UserLibraryEntry } from '../types';
@@ -34,7 +34,12 @@ export const MediaDetailView: React.FC<MediaDetailViewProps> = ({
 
   useEffect(() => {
     let active = true;
-    if (item.category === 'tv_show' || item.category === 'anime' || item.category === 'course' || item.category === 'music') {
+    if (
+      item.category === 'tv_show' ||
+      item.category === 'anime' ||
+      item.category === 'course' ||
+      item.category === 'music'
+    ) {
       setLoadingEpisodes(true);
       fetchEpisodes(item.id)
         .then((list) => {
@@ -66,10 +71,12 @@ export const MediaDetailView: React.FC<MediaDetailViewProps> = ({
   }, [catalog, item]);
 
   const isPdf = item.category === 'pdf' || item.sourceType === 'pdf';
-  const hasResume = Boolean(libraryEntry && libraryEntry.progressPercent > 0 && !libraryEntry.completed);
+  const hasResume = Boolean(
+    libraryEntry && libraryEntry.progressPercent > 0 && !libraryEntry.completed
+  );
 
   return (
-    <div className="space-y-8">
+    <div className="space-y-8" onContextMenu={(e) => e.preventDefault()}>
       <div className="flex items-center gap-3">
         <button
           type="button"
@@ -140,17 +147,16 @@ export const MediaDetailView: React.FC<MediaDetailViewProps> = ({
             {item.description || 'No description provided.'}
           </p>
 
-          {/* Playback & Reading Options */}
           <div className="text-xs text-neutral-500">
-            Source mode:{' '}
+            Playback:{' '}
             <span className="text-neutral-300">
               {item.sourceType === 'embed'
-                ? 'External Embed'
+                ? 'Protected Embed Stream'
                 : item.sourceType === 'pdf'
-                ? 'Document Viewer'
+                ? 'Integrated Document Viewer'
                 : item.sourceType === 'jellyfin'
                 ? 'Jellyfin Stream'
-                : 'Direct Media URL'}
+                : 'Progressive Stream'}
             </span>
           </div>
 
@@ -226,18 +232,6 @@ export const MediaDetailView: React.FC<MediaDetailViewProps> = ({
                   fill={libraryEntry?.favorited ? '#000000' : 'none'}
                 />
               </button>
-            )}
-
-            {(item.mediaUrl || item.embedUrl) && (
-              <a
-                href={item.mediaUrl || item.embedUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="h-11 px-4 rounded-full border border-neutral-800 text-neutral-300 hover:text-white text-xs flex items-center gap-1.5"
-              >
-                <ExternalLink className="w-3.5 h-3.5" strokeWidth={1.75} />
-                <span>Source Link</span>
-              </a>
             )}
           </div>
         </div>

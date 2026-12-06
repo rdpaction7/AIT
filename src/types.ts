@@ -13,20 +13,29 @@ export interface MediaItem {
   releaseYear: number | null;
   thumbnailUrl: string;
   sourceType: MediaSourceType;
-  mediaUrl: string;
-  embedUrl: string;
-  subtitleUrl: string;
+  streamRef: string;
+  hasSubtitle: boolean;
   durationSeconds: number | null;
   authorOrCreator: string;
   featured: boolean;
   viewCount: number;
-  externalSourceId?: string;
+  tmdbId?: number | null;
+  tmdbMediaType?: 'movie' | 'tv' | '';
   createdBy: string;
   createdAt?: unknown;
   updatedAt?: unknown;
-  // Optional runtime-only Jellyfin fields
+  // Runtime-only fields for personal Jellyfin sessions (never stored publicly)
   isJellyfin?: boolean;
   jellyfinItemId?: string;
+  jellyfinStreamUrl?: string;
+}
+
+export interface MediaSourceSecret {
+  mediaUrl: string;
+  embedUrl: string;
+  subtitleUrl: string;
+  externalSourceId: string;
+  updatedAt?: unknown;
 }
 
 export interface EpisodeItem {
@@ -36,9 +45,8 @@ export interface EpisodeItem {
   seasonNumber: number;
   description: string;
   sourceType: MediaSourceType;
-  mediaUrl: string;
-  embedUrl: string;
-  subtitleUrl: string;
+  streamRef: string;
+  hasSubtitle: boolean;
   durationSeconds: number | null;
   createdAt?: unknown;
   updatedAt?: unknown;
@@ -53,7 +61,14 @@ export interface CategoryItem {
   updatedAt?: unknown;
 }
 
-export type ExternalSourceKind = 'embed' | 'direct_video' | 'audio' | 'pdf' | 'jellyfin' | 'provider';
+export type ExternalSourceKind =
+  | 'tmdb_embed'
+  | 'embed'
+  | 'direct_video'
+  | 'audio'
+  | 'pdf'
+  | 'jellyfin'
+  | 'provider';
 
 export interface ExternalSource {
   id: string;
@@ -137,11 +152,70 @@ export interface NvidiaAiConfig {
   model: string;
 }
 
+export interface TmdbApiConfig {
+  apiKey: string;
+  endpoint: string;
+  imageBaseUrl: string;
+}
+
+export interface TmdbSearchResult {
+  tmdbId: number;
+  mediaType: 'movie' | 'tv';
+  title: string;
+  releaseYear: number | null;
+  posterPath: string;
+  overview: string;
+  originalLanguage: string;
+}
+
+export interface TmdbSeasonSummary {
+  seasonNumber: number;
+  name: string;
+  episodeCount: number;
+}
+
+export interface TmdbMediaDetails {
+  tmdbId: number;
+  tmdbMediaType: 'movie' | 'tv';
+  title: string;
+  description: string;
+  releaseYear: number | null;
+  posterPath: string;
+  backdropPath: string;
+  durationSeconds: number | null;
+  authorOrCreator: string;
+  category: MediaCategory;
+  genres: string[];
+  seasons: TmdbSeasonSummary[];
+}
+
+export interface TmdbEpisodePreview {
+  episodeNumber: number;
+  seasonNumber: number;
+  title: string;
+  description: string;
+  durationSeconds: number | null;
+}
+
+export interface StreamProbeResult {
+  status: 'ready' | 'error';
+  format?: string;
+  rangeSupported?: boolean;
+  forcedAttachment?: boolean;
+  contentType?: string;
+  totalBytes?: number | null;
+  hasSubtitle?: boolean;
+  embedUrl?: string;
+  error?: string;
+}
+
 export type ActiveTab = 'home' | 'explore' | 'bookmarks' | 'library' | 'profile';
 
 export type AppView =
   | { name: 'tab'; tab: ActiveTab }
-  | { name: 'category'; category: MediaCategory | 'videos' }
+  | { name: 'category'; category: MediaCategory | 'videos'; initialGenre?: string }
   | { name: 'detail'; mediaId: string }
   | { name: 'player'; mediaId: string; episodeId?: string }
-  | { name: 'admin' };
+  | { name: 'admin' }
+  | { name: 'privacy' }
+  | { name: 'terms' };

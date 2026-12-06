@@ -2,10 +2,12 @@ import React, { useMemo, useState } from 'react';
 import { ArrowLeft } from 'lucide-react';
 import { categoryPluralLabel } from '../lib/validators';
 import type { CategoryItem, MediaCategory, MediaItem, UserLibraryEntry } from '../types';
+import { CustomSelect } from './CustomSelect';
 import { MediaCard } from './MediaCard';
 
 interface CategoryBrowseViewProps {
   category: MediaCategory | 'videos';
+  initialGenre?: string;
   catalog: MediaItem[];
   categories: CategoryItem[];
   libraryMap: Record<string, UserLibraryEntry>;
@@ -18,6 +20,7 @@ type SortOption = 'newest' | 'title' | 'year' | 'popular';
 
 export const CategoryBrowseView: React.FC<CategoryBrowseViewProps> = ({
   category,
+  initialGenre,
   catalog,
   categories,
   libraryMap,
@@ -26,9 +29,13 @@ export const CategoryBrowseView: React.FC<CategoryBrowseViewProps> = ({
   onToggleBookmark,
 }) => {
   const [searchTerm, setSearchTerm] = useState('');
-  const [selectedGenre, setSelectedGenre] = useState<string>('all');
+  const [selectedGenre, setSelectedGenre] = useState<string>(initialGenre || 'all');
   const [sortBy, setSortBy] = useState<SortOption>('newest');
   const [videoSubFilter, setVideoSubFilter] = useState<'all' | 'movie' | 'tv_show' | 'anime'>('all');
+
+  React.useEffect(() => {
+    setSelectedGenre(initialGenre || 'all');
+  }, [initialGenre, category]);
 
   const baseItems = useMemo(() => {
     return catalog.filter((item) => {
@@ -51,8 +58,32 @@ export const CategoryBrowseView: React.FC<CategoryBrowseViewProps> = ({
     return Array.from(set).sort((a, b) => a.localeCompare(b));
   }, [baseItems, categories, category]);
 
+  const genreOptions = useMemo(
+    () => [
+      { value: 'all', label: 'All genres' },
+      ...availableGenres.map((g) => ({ value: g, label: g })),
+    ],
+    [availableGenres]
+  );
+
+  const sortOptions = [
+    { value: 'newest', label: 'Recently Added' },
+    { value: 'popular', label: 'Most Viewed' },
+    { value: 'title', label: 'Title A–Z' },
+    { value: 'year', label: 'Release Year' },
+  ];
+
   const filteredItems = useMemo(() => {
     const q = searchTerm.trim().toLowerCase();
+    const aliases: Record<string, string[]> = {
+      funny: ['comedy', 'parody', 'sitcom'],
+      scary: ['horror', 'thriller'],
+      cartoon: ['animation'],
+      love: ['romance'],
+      space: ['sci-fi', 'science fiction'],
+    };
+    const aliasMatches = aliases[q] || [];
+
     const list = baseItems.filter((item) => {
       if (selectedGenre !== 'all' && !item.genres.some((g) => g.toLowerCase() === selectedGenre.toLowerCase())) {
         return false;
@@ -61,7 +92,11 @@ export const CategoryBrowseView: React.FC<CategoryBrowseViewProps> = ({
       return (
         item.title.toLowerCase().includes(q) ||
         item.description.toLowerCase().includes(q) ||
-        item.authorOrCreator.toLowerCase().includes(q)
+        item.authorOrCreator.toLowerCase().includes(q) ||
+        item.genres.some((g) => {
+          const gl = g.toLowerCase();
+          return gl.includes(q) || aliasMatches.some((a) => gl.includes(a));
+        })
       );
     });
 
@@ -74,7 +109,7 @@ export const CategoryBrowseView: React.FC<CategoryBrowseViewProps> = ({
   }, [baseItems, searchTerm, selectedGenre, sortBy]);
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-6 min-w-0 w-full">
       <div className="flex items-center justify-between gap-4">
         <div className="flex items-center gap-3">
           <button
@@ -96,7 +131,7 @@ export const CategoryBrowseView: React.FC<CategoryBrowseViewProps> = ({
         </div>
       </div>
 
-      {/* Filters & Sort */}
+      {/* Filters & Sort using minimalist CustomSelect */}
       <div className="flex flex-col sm:flex-row gap-3">
         <input
           type="text"
@@ -105,34 +140,26 @@ export const CategoryBrowseView: React.FC<CategoryBrowseViewProps> = ({
           placeholder={`Filter ${categoryPluralLabel(category).toLowerCase()}...`}
           className="flex-1 h-11 px-4 rounded-full bg-black border border-neutral-800 text-sm text-white placeholder:text-neutral-500 focus:outline-none focus:border-neutral-500"
         />
-        <select
+        <CustomSelect
           value={selectedGenre}
-          onChange={(e) => setSelectedGenre(e.target.value)}
-          aria-label="Filter by genre"
-          className="h-11 px-4 rounded-full bg-black border border-neutral-800 text-sm text-white focus:outline-none"
-        >
-          <option value="all">All genres</option>
-          {availableGenres.map((g) => (
-            <option key={g} value={g}>
-              {g}
-            </option>
-          ))}
-        </select>
-        <select
+          options={genreOptions}
+          onChange={setSelectedGenre}
+          variant="pill"
+          ariaLabel="Filter by genre"
+          className="sm:w-44"
+        />
+        <CustomSelect
           value={sortBy}
-          onChange={(e) => setSortBy(e.target.value as SortOption)}
-          aria-label="Sort items"
-          className="h-11 px-4 rounded-full bg-black border border-neutral-800 text-sm text-white focus:outline-none"
-        >
-          <option value="newest">Recently Added</option>
-          <option value="popular">Most Viewed</option>
-          <option value="title">Title A–Z</option>
-          <option value="year">Release Year</option>
-        </select>
+          options={sortOptions}
+          onChange={(v) => setSortBy(v as SortOption)}
+          variant="pill"
+          ariaLabel="Sort items"
+          className="sm:w-44"
+        />
       </div>
 
       {category === 'videos' && (
-        <div className="flex items-center gap-2 overflow-x-auto pb-1">
+        <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-1">
           {(['all', 'movie', 'tv_show', 'anime'] as const).map((sub) => (
             <button
               key={sub}

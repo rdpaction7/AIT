@@ -53,17 +53,19 @@ service cloud.firestore {
     }
 
     // --- Validation Blueprints ---
+    // Note: Public /media documents contain opaque streamRef tokens only; never raw provider URLs.
     function isValidMediaItem(data) {
       return data.keys().hasAll([
         'title', 'description', 'category', 'genres', 'thumbnailUrl',
-        'sourceType', 'mediaUrl', 'embedUrl', 'subtitleUrl', 'authorOrCreator',
+        'sourceType', 'streamRef', 'hasSubtitle', 'authorOrCreator',
         'featured', 'viewCount', 'createdBy', 'createdAt', 'updatedAt'
       ])
       && data.keys().hasOnly([
         'title', 'description', 'category', 'genres', 'releaseYear',
-        'thumbnailUrl', 'sourceType', 'mediaUrl', 'embedUrl', 'subtitleUrl',
+        'thumbnailUrl', 'sourceType', 'streamRef', 'hasSubtitle',
         'durationSeconds', 'authorOrCreator', 'featured', 'viewCount',
-        'externalSourceId', 'createdBy', 'createdAt', 'updatedAt'
+        'tmdbId', 'tmdbMediaType',
+        'createdBy', 'createdAt', 'updatedAt'
       ])
       && isValidString(data.title, 1, 200)
       && isValidString(data.description, 0, 3000)
@@ -72,27 +74,37 @@ service cloud.firestore {
       && (!('releaseYear' in data) || data.releaseYear == null || (data.releaseYear is number && data.releaseYear >= 1888 && data.releaseYear <= 2100))
       && isValidString(data.thumbnailUrl, 0, 2048)
       && data.sourceType in ['direct', 'embed', 'pdf', 'jellyfin']
-      && isValidString(data.mediaUrl, 0, 2048)
-      && isValidString(data.embedUrl, 0, 2048)
-      && isValidString(data.subtitleUrl, 0, 2048)
+      && isValidString(data.streamRef, 0, 4096)
+      && data.hasSubtitle is bool
       && (!('durationSeconds' in data) || data.durationSeconds == null || (data.durationSeconds is number && data.durationSeconds >= 0 && data.durationSeconds <= 864000))
+      && (!('tmdbId' in data) || data.tmdbId == null || (data.tmdbId is number && data.tmdbId >= 1 && data.tmdbId <= 999999999))
+      && (!('tmdbMediaType' in data) || data.tmdbMediaType == null || data.tmdbMediaType in ['', 'movie', 'tv'])
       && isValidString(data.authorOrCreator, 0, 200)
       && data.featured is bool
       && data.viewCount is number && data.viewCount >= 0
-      && (!('externalSourceId' in data) || isValidString(data.externalSourceId, 0, 128))
       && isValidString(data.createdBy, 1, 128)
       && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidMediaSourceSecret(data) {
+      return data.keys().hasAll(['mediaUrl', 'embedUrl', 'subtitleUrl', 'externalSourceId', 'updatedAt'])
+      && data.keys().hasOnly(['mediaUrl', 'embedUrl', 'subtitleUrl', 'externalSourceId', 'updatedAt'])
+      && isValidString(data.mediaUrl, 0, 2048)
+      && isValidString(data.embedUrl, 0, 2048)
+      && isValidString(data.subtitleUrl, 0, 2048)
+      && isValidString(data.externalSourceId, 0, 128)
       && data.updatedAt is timestamp;
     }
 
     function isValidEpisodeItem(data) {
       return data.keys().hasAll([
         'title', 'episodeNumber', 'seasonNumber', 'description',
-        'sourceType', 'mediaUrl', 'embedUrl', 'subtitleUrl', 'createdAt', 'updatedAt'
+        'sourceType', 'streamRef', 'hasSubtitle', 'createdAt', 'updatedAt'
       ])
       && data.keys().hasOnly([
         'title', 'episodeNumber', 'seasonNumber', 'description',
-        'sourceType', 'mediaUrl', 'embedUrl', 'subtitleUrl',
+        'sourceType', 'streamRef', 'hasSubtitle',
         'durationSeconds', 'createdAt', 'updatedAt'
       ])
       && isValidString(data.title, 1, 200)
@@ -100,9 +112,8 @@ service cloud.firestore {
       && data.seasonNumber is number && data.seasonNumber >= 1 && data.seasonNumber <= 500
       && isValidString(data.description, 0, 1500)
       && data.sourceType in ['direct', 'embed', 'pdf', 'jellyfin']
-      && isValidString(data.mediaUrl, 0, 2048)
-      && isValidString(data.embedUrl, 0, 2048)
-      && isValidString(data.subtitleUrl, 0, 2048)
+      && isValidString(data.streamRef, 0, 4096)
+      && data.hasSubtitle is bool
       && (!('durationSeconds' in data) || data.durationSeconds == null || (data.durationSeconds is number && data.durationSeconds >= 0 && data.durationSeconds <= 864000))
       && data.createdAt is timestamp
       && data.updatedAt is timestamp;
@@ -123,7 +134,7 @@ service cloud.firestore {
       && data.keys().hasOnly(['name', 'baseUrl', 'sourceKind', 'enabled', 'notes', 'createdAt', 'updatedAt'])
       && isValidString(data.name, 1, 120)
       && isValidString(data.baseUrl, 1, 500)
-      && data.sourceKind in ['embed', 'direct_video', 'audio', 'pdf', 'jellyfin', 'provider']
+      && data.sourceKind in ['embed', 'direct_video', 'audio', 'pdf', 'jellyfin', 'provider', 'tmdb_embed']
       && data.enabled is bool
       && isValidString(data.notes, 0, 500)
       && data.createdAt is timestamp
@@ -209,7 +220,7 @@ service cloud.firestore {
 
     // --- Collection Rules ---
 
-    // Public catalog (no PII)
+    // Public catalog metadata (no raw provider URLs)
     match /media/{mediaId} {
       allow get: if isValidId(mediaId);
       allow list: if true;
@@ -256,6 +267,17 @@ service cloud.firestore {
       }
     }
 
+    // Admin-only raw provider URLs (invisible to all non-admin users)
+    match /media_sources/{sourceDocId} {
+      allow get: if isAdmin() && isValidId(sourceDocId);
+      allow list: if isAdmin();
+      allow create, update: if isAdmin()
+        && isValidId(sourceDocId)
+        && isValidMediaSourceSecret(incoming())
+        && incoming().updatedAt == request.time;
+      allow delete: if isAdmin() && isValidId(sourceDocId);
+    }
+
     match /categories/{categoryId} {
       allow get: if isValidId(categoryId);
       allow list: if true;
@@ -272,9 +294,10 @@ service cloud.firestore {
       allow delete: if isAdmin() && isValidId(categoryId);
     }
 
+    // Admin-only authorized external provider URLs (hidden from non-admin users)
     match /external_sources/{sourceId} {
-      allow get: if isValidId(sourceId);
-      allow list: if true;
+      allow get: if isAdmin() && isValidId(sourceId);
+      allow list: if isAdmin();
       allow create: if isAdmin()
         && isValidId(sourceId)
         && isValidExternalSource(incoming())
