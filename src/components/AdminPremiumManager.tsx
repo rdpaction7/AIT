@@ -28,7 +28,9 @@ import {
   Sliders,
   Check,
 } from 'lucide-react';
+import { fetchEpisodes } from '../services/firestoreService';
 import type {
+  EpisodeItem,
   MediaItem,
   PremiumTier,
   PremiumGlobalSettings,
@@ -46,23 +48,34 @@ import {
   adminFetchUsers,
 } from '../services/premiumService';
 
+interface AdminStats {
+  totalTiers: number;
+  activeTiers: number;
+  totalAdsWatched: number;
+  activeEntitlementsCount: number;
+  totalUsersWithProfiles: number;
+}
+
 interface AdminPremiumManagerProps {
   catalog: MediaItem[];
 }
 
 type AdminSubTab = 'tiers' | 'content' | 'settings' | 'users';
 
-const COLOR_PRESETS = ['#EAB308', '#A855F7', '#3B82F6', '#10B981', '#EC4899', '#F97316', '#6366F1'];
+const COLOR_PRESETS = ['#FFFFFF', '#D4D4D4', '#A3A3A3', '#737373', '#525252'];
 const ICON_OPTIONS = ['Crown', 'Sparkles', 'Film', 'Star', 'Zap'];
 
 export const AdminPremiumManager: React.FC<AdminPremiumManagerProps> = ({ catalog }) => {
   const [activeTab, setActiveTab] = useState<AdminSubTab>('tiers');
   const [tiers, setTiers] = useState<PremiumTier[]>([]);
   const [settings, setSettings] = useState<PremiumGlobalSettings | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [stats, setStats] = useState<any>(null);
+  const [, setLoading] = useState(true);
+  const [stats, setStats] = useState<AdminStats | null>(null);
   const [usersList, setUsersList] = useState<UserEntitlement[]>([]);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
+  const [expandedMediaId, setExpandedMediaId] = useState<string | null>(null);
+  const [episodesByMedia, setEpisodesByMedia] = useState<Record<string, EpisodeItem[]>>({});
+  const [loadingEpisodesFor, setLoadingEpisodesFor] = useState<string | null>(null);
 
   // Tier Editing / Creation Modal
   const [editingTier, setEditingTier] = useState<Partial<PremiumTier> | null>(null);
@@ -152,7 +165,7 @@ export const AdminPremiumManager: React.FC<AdminPremiumManagerProps> = ({ catalo
       name: '',
       description: '',
       badge: 'PASS',
-      color: '#EAB308',
+      color: '#FFFFFF',
       icon: 'Crown',
       adsRequired: 3,
       validityDuration: 1,
@@ -290,12 +303,47 @@ export const AdminPremiumManager: React.FC<AdminPremiumManagerProps> = ({ catalo
     setExcludedIds((prev) => prev.filter((id) => !visibleIds.has(id)));
   };
 
+  const handleToggleExpandEpisodes = async (mediaId: string) => {
+    if (expandedMediaId === mediaId) {
+      setExpandedMediaId(null);
+      return;
+    }
+    setExpandedMediaId(mediaId);
+    if (!episodesByMedia[mediaId]) {
+      setLoadingEpisodesFor(mediaId);
+      try {
+        const list = await fetchEpisodes(mediaId);
+        setEpisodesByMedia((prev) => ({ ...prev, [mediaId]: list }));
+      } catch {
+        setEpisodesByMedia((prev) => ({ ...prev, [mediaId]: [] }));
+      } finally {
+        setLoadingEpisodesFor(null);
+      }
+    }
+  };
+
+  const handleToggleIncludeEpisode = (episodeId: string) => {
+    setIncludedEpIds((prev) =>
+      prev.includes(episodeId) ? prev.filter((id) => id !== episodeId) : [...prev, episodeId]
+    );
+  };
+
+  const handleToggleSeasonEpisodes = (seasonEpisodes: EpisodeItem[]) => {
+    const ids = seasonEpisodes.map((ep) => ep.id);
+    const allSelected = ids.every((id) => includedEpIds.includes(id));
+    if (allSelected) {
+      setIncludedEpIds((prev) => prev.filter((id) => !ids.includes(id)));
+    } else {
+      setIncludedEpIds((prev) => Array.from(new Set([...prev, ...ids])));
+    }
+  };
+
   const handleSaveContentAccess = async () => {
     if (!currentContentTier) return;
     try {
       await adminSaveTier({
         ...currentContentTier,
-        accessScope: includedIds.length > 0 ? 'custom' : 'all',
+        accessScope: includedIds.length > 0 || includedEpIds.length > 0 ? 'custom' : 'all',
         includedMediaIds: includedIds,
         excludedMediaIds: excludedIds,
         includedEpisodeIds: includedEpIds,
@@ -305,7 +353,7 @@ export const AdminPremiumManager: React.FC<AdminPremiumManagerProps> = ({ catalo
       });
       showFeedback('success', `Content access for "${currentContentTier.name}" saved!`);
       void loadAll();
-    } catch (err) {
+    } catch {
       showFeedback('error', 'Failed to save content access.');
     }
   };
@@ -475,13 +523,7 @@ export const AdminPremiumManager: React.FC<AdminPremiumManagerProps> = ({ catalo
 
                   <div className="space-y-1">
                     <div className="flex items-center gap-2">
-                      <span
-                        className="text-[10px] font-black px-2 py-0.5 rounded tracking-wider uppercase"
-                        style={{
-                          backgroundColor: `${tier.color || '#EAB308'}20`,
-                          color: tier.color || '#EAB308',
-                        }}
-                      >
+                      <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full border border-neutral-700 text-neutral-300 tracking-wider uppercase">
                         {tier.badge}
                       </span>
                       <h3 className="text-base font-bold text-white">{tier.name}</h3>
@@ -511,10 +553,10 @@ export const AdminPremiumManager: React.FC<AdminPremiumManagerProps> = ({ catalo
                         {tier.dailyShowLimit === 0 ? 'Unlimited shows' : `${tier.dailyShowLimit} shows/day`}
                       </span>
                       <span>•</span>
-                      <span className="text-amber-400">
+                      <span className="text-neutral-200">
                         {tier.accessScope === 'all'
                           ? 'All Catalog'
-                          : `${tier.includedMediaIds.length} titles assigned`}
+                          : `${tier.includedMediaIds.length} titles, ${tier.includedEpisodeIds?.length || 0} episodes assigned`}
                       </span>
                     </div>
                   </div>
@@ -598,7 +640,7 @@ export const AdminPremiumManager: React.FC<AdminPremiumManagerProps> = ({ catalo
                 className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all ${
                   selectedTierIdForContent === t.id
                     ? 'bg-white text-black shadow-md'
-                    : 'bg-neutral-900 text-neutral-300 hover:bg-neutral-850'
+                    : 'bg-neutral-900 text-neutral-300 hover:bg-neutral-800'
                 }`}
               >
                 {t.name} ({t.includedMediaIds.length} titles)
@@ -613,10 +655,11 @@ export const AdminPremiumManager: React.FC<AdminPremiumManagerProps> = ({ catalo
                 Access Mode
               </label>
               <select
-                value={includedIds.length > 0 ? 'custom' : 'all'}
+                value={includedIds.length > 0 || includedEpIds.length > 0 ? 'custom' : 'all'}
                 onChange={(e) => {
                   if (e.target.value === 'all') {
                     setIncludedIds([]);
+                    setIncludedEpIds([]);
                   }
                 }}
                 className="w-full h-9 px-3 text-xs bg-neutral-900 border border-neutral-800 rounded-xl text-white focus:outline-none"
@@ -734,70 +777,144 @@ export const AdminPremiumManager: React.FC<AdminPremiumManagerProps> = ({ catalo
               filteredCatalog.map((item) => {
                 const isIncluded = includedIds.includes(item.id);
                 const isExcluded = excludedIds.includes(item.id);
+                const hasEpisodes =
+                  item.category === 'tv_show' ||
+                  item.category === 'anime' ||
+                  item.category === 'course' ||
+                  item.category === 'music';
+                const isExpanded = expandedMediaId === item.id;
+                const itemEpisodes = episodesByMedia[item.id] || [];
+                const seasonsMap = new Map<number, EpisodeItem[]>();
+                for (const ep of itemEpisodes) {
+                  const arr = seasonsMap.get(ep.seasonNumber) || [];
+                  arr.push(ep);
+                  seasonsMap.set(ep.seasonNumber, arr);
+                }
 
                 return (
-                  <div
-                    key={item.id}
-                    className="p-3.5 sm:p-4 flex items-center justify-between gap-4 hover:bg-neutral-900/40 transition-colors"
-                  >
-                    <div className="flex items-center gap-3 min-w-0">
-                      {item.thumbnailUrl ? (
-                        <img
-                          src={item.thumbnailUrl}
-                          alt={item.title}
-                          className="w-12 h-16 sm:w-14 sm:h-20 object-cover rounded-xl border border-neutral-800 shrink-0"
-                        />
-                      ) : (
-                        <div className="w-12 h-16 sm:w-14 sm:h-20 bg-neutral-900 rounded-xl border border-neutral-800 flex items-center justify-center shrink-0">
-                          <Film className="w-5 h-5 text-neutral-600" />
-                        </div>
-                      )}
+                  <div key={item.id} className="hover:bg-neutral-900/40 transition-colors">
+                    <div className="p-3.5 sm:p-4 flex flex-wrap items-center justify-between gap-4">
+                      <div className="flex items-center gap-3 min-w-0 flex-1">
+                        {item.thumbnailUrl ? (
+                          <img
+                            src={item.thumbnailUrl}
+                            alt={item.title}
+                            className="w-12 h-16 sm:w-14 sm:h-20 object-cover rounded-xl border border-neutral-800 shrink-0"
+                          />
+                        ) : (
+                          <div className="w-12 h-16 sm:w-14 sm:h-20 bg-neutral-900 rounded-xl border border-neutral-800 flex items-center justify-center shrink-0">
+                            <Film className="w-5 h-5 text-neutral-600" />
+                          </div>
+                        )}
 
-                      <div className="min-w-0 space-y-1">
-                        <div className="flex items-center gap-2">
-                          <h4 className="text-sm font-bold text-white truncate">{item.title}</h4>
-                          <span className="text-[10px] font-semibold px-2 py-0.5 rounded bg-neutral-900 text-neutral-400 uppercase tracking-wider shrink-0">
-                            {item.category}
-                          </span>
+                        <div className="min-w-0 space-y-1">
+                          <div className="flex items-center gap-2">
+                            <h4 className="text-sm font-bold text-white truncate">{item.title}</h4>
+                            <span className="text-[10px] font-semibold px-2 py-0.5 rounded bg-neutral-900 text-neutral-400 uppercase tracking-wider shrink-0">
+                              {item.category}
+                            </span>
+                          </div>
+                          <p className="text-xs text-neutral-400 line-clamp-1">
+                            {item.description || 'No description'}
+                          </p>
+                          <div className="flex items-center gap-2 text-[11px] text-neutral-500">
+                            <span>{item.authorOrCreator || 'AIT'}</span>
+                            {item.releaseYear && <span>• {item.releaseYear}</span>}
+                          </div>
                         </div>
-                        <p className="text-xs text-neutral-400 line-clamp-1">
-                          {item.description || 'No description'}
-                        </p>
-                        <div className="flex items-center gap-2 text-[11px] text-neutral-500">
-                          <span>{item.authorOrCreator || 'AIT'}</span>
-                          {item.releaseYear && <span>• {item.releaseYear}</span>}
-                        </div>
+                      </div>
+
+                      {/* Access Controls */}
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        {hasEpisodes && (
+                          <button
+                            type="button"
+                            onClick={() => void handleToggleExpandEpisodes(item.id)}
+                            className="px-3 py-1.5 rounded-xl text-xs font-medium bg-neutral-900 text-neutral-300 hover:text-white border border-neutral-800 transition-colors"
+                          >
+                            {isExpanded ? 'Hide Episodes' : 'Seasons / Episodes'}
+                          </button>
+                        )}
+
+                        <button
+                          type="button"
+                          onClick={() => handleToggleInclude(item.id)}
+                          className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition-all inline-flex items-center gap-1.5 ${
+                            isIncluded
+                              ? 'bg-emerald-500 text-black shadow-md'
+                              : 'bg-neutral-900 text-neutral-300 hover:bg-neutral-800 border border-neutral-800'
+                          }`}
+                        >
+                          {isIncluded && <Check className="w-3.5 h-3.5" />}
+                          <span>{isIncluded ? 'Included' : 'Include'}</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => handleToggleExclude(item.id)}
+                          className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition-all inline-flex items-center gap-1.5 ${
+                            isExcluded
+                              ? 'bg-red-500 text-white shadow-md'
+                              : 'bg-neutral-900 text-neutral-400 hover:text-red-400 hover:bg-neutral-800 border border-neutral-800'
+                          }`}
+                        >
+                          <Ban className="w-3.5 h-3.5" />
+                          <span>{isExcluded ? 'Excluded' : 'Exclude'}</span>
+                        </button>
                       </div>
                     </div>
 
-                    {/* Access Controls */}
-                    <div className="flex items-center gap-2 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => handleToggleInclude(item.id)}
-                        className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition-all inline-flex items-center gap-1.5 ${
-                          isIncluded
-                            ? 'bg-emerald-500 text-black shadow-md'
-                            : 'bg-neutral-900 text-neutral-300 hover:bg-neutral-850 border border-neutral-800'
-                        }`}
-                      >
-                        {isIncluded && <Check className="w-3.5 h-3.5" />}
-                        <span>{isIncluded ? 'Included' : 'Include'}</span>
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => handleToggleExclude(item.id)}
-                        className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition-all inline-flex items-center gap-1.5 ${
-                          isExcluded
-                            ? 'bg-red-500 text-white shadow-md'
-                            : 'bg-neutral-900 text-neutral-400 hover:text-red-400 hover:bg-neutral-850 border border-neutral-800'
-                        }`}
-                      >
-                        <Ban className="w-3.5 h-3.5" />
-                        <span>{isExcluded ? 'Excluded' : 'Exclude'}</span>
-                      </button>
-                    </div>
+                    {/* Expandable Season / Episode Selector */}
+                    {isExpanded && (
+                      <div className="px-4 pb-4 pt-1 border-t border-neutral-900/80 bg-black/60 space-y-3">
+                        {loadingEpisodesFor === item.id ? (
+                          <p className="text-xs text-neutral-500 py-2">Loading episodes...</p>
+                        ) : itemEpisodes.length === 0 ? (
+                          <p className="text-xs text-neutral-500 py-2">No individual episodes added for this title yet.</p>
+                        ) : (
+                          Array.from(seasonsMap.entries())
+                            .sort((a, b) => a[0] - b[0])
+                            .map(([seasonNum, eps]) => {
+                              const seasonSelected = eps.every((e) => includedEpIds.includes(e.id));
+                              return (
+                                <div key={seasonNum} className="space-y-1.5">
+                                  <div className="flex items-center justify-between">
+                                    <span className="text-xs font-semibold text-neutral-300">
+                                      Season {seasonNum} ({eps.length})
+                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleToggleSeasonEpisodes(eps)}
+                                      className="text-[11px] text-neutral-400 hover:text-white underline"
+                                    >
+                                      {seasonSelected ? 'Unselect Season' : 'Select Season'}
+                                    </button>
+                                  </div>
+                                  <div className="flex flex-wrap gap-1.5">
+                                    {eps.map((ep) => {
+                                      const epSelected = includedEpIds.includes(ep.id);
+                                      return (
+                                        <button
+                                          key={ep.id}
+                                          type="button"
+                                          onClick={() => handleToggleIncludeEpisode(ep.id)}
+                                          className={`px-2.5 py-1 rounded-lg text-[11px] border transition-colors ${
+                                            epSelected
+                                              ? 'bg-white text-black border-white font-medium'
+                                              : 'bg-neutral-950 text-neutral-400 border-neutral-800 hover:text-white'
+                                          }`}
+                                        >
+                                          E{ep.episodeNumber}: {ep.title}
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
+                                </div>
+                              );
+                            })
+                        )}
+                      </div>
+                    )}
                   </div>
                 );
               })
@@ -979,7 +1096,7 @@ export const AdminPremiumManager: React.FC<AdminPremiumManagerProps> = ({ catalo
               <span className="text-[11px] text-neutral-500 uppercase tracking-wider font-semibold">
                 Active Tiers
               </span>
-              <p className="text-2xl font-black text-amber-400">
+              <p className="text-2xl font-black text-white">
                 {stats?.activeTiers ?? tiers.filter((t) => t.enabled).length}
               </p>
             </div>
@@ -1065,13 +1182,7 @@ export const AdminPremiumManager: React.FC<AdminPremiumManagerProps> = ({ catalo
                       <div className="space-y-1">
                         <div className="flex items-center gap-2">
                           <span className="font-mono text-neutral-300 font-semibold">{u.userId}</span>
-                          <span
-                            className="text-[10px] font-black px-2 py-0.5 rounded uppercase"
-                            style={{
-                              backgroundColor: `${u.tierColor || '#EAB308'}20`,
-                              color: u.tierColor || '#EAB308',
-                            }}
-                          >
+                          <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full border border-neutral-700 text-neutral-300 uppercase">
                             {u.tierBadge || u.tierName}
                           </span>
                           <span
@@ -1099,7 +1210,7 @@ export const AdminPremiumManager: React.FC<AdminPremiumManagerProps> = ({ catalo
                       <button
                         type="button"
                         onClick={() => handleManualRevoke(u.userId)}
-                        className="px-3 py-1.5 text-xs text-red-400 hover:text-red-300 bg-neutral-900 hover:bg-neutral-850 border border-neutral-800 rounded-lg transition-colors self-start sm:self-auto"
+                        className="px-3 py-1.5 text-xs text-red-400 hover:text-red-300 bg-neutral-900 hover:bg-neutral-800 border border-neutral-800 rounded-lg transition-colors self-start sm:self-auto"
                       >
                         Revoke
                       </button>
@@ -1301,7 +1412,7 @@ export const AdminPremiumManager: React.FC<AdminPremiumManagerProps> = ({ catalo
               </div>
             </div>
 
-            <div className="pt-4 border-t border-neutral-850 flex items-center justify-end gap-3">
+            <div className="pt-4 border-t border-neutral-800 flex items-center justify-end gap-3">
               <button
                 type="button"
                 onClick={() => setEditingTier(null)}

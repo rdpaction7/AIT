@@ -43,6 +43,11 @@ import {
   upsertUserLibraryEntry,
 } from './services/firestoreService';
 import { aiRecommendMedia, aiSearchCatalog } from './services/nvidiaAiService';
+import {
+  checkMediaAccess,
+  fetchPremiumTiers,
+  fetchUserEntitlement,
+} from './services/premiumService';
 import { categoryPluralLabel, matchesTopPill } from './lib/validators';
 import type {
   ActiveTab,
@@ -55,9 +60,11 @@ import type {
   MediaCategory,
   MediaItem,
   NvidiaAiConfig,
+  PremiumTier,
   SearchHistoryEntry,
   TmdbApiConfig,
   TopFilterPill,
+  UserEntitlement,
   UserLibraryEntry,
   UserProfile,
 } from './types';
@@ -75,6 +82,7 @@ import {
   ProfileView,
 } from './components/ProfileAndLibraryViews';
 import { UserPremiumView } from './components/UserPremiumView';
+import { RewardedAdModal } from './components/RewardedAdModal';
 import { LegalView } from './components/LegalViews';
 
 // ============================================================================
@@ -122,6 +130,7 @@ export default function App() {
       const p = window.location.pathname.toLowerCase().replace(/\/+$/, '');
       if (p === '/privacy') return { name: 'privacy' };
       if (p === '/terms') return { name: 'terms' };
+      if (p === '/premium') return { name: 'tab', tab: 'premium' };
     }
     return { name: 'tab', tab: 'home' };
   });
@@ -137,6 +146,11 @@ export default function App() {
     featuredIds: [],
     enabledSections: DEFAULT_HOMEPAGE_SECTIONS,
   });
+
+  // Premium & Entitlement state
+  const [premiumTiers, setPremiumTiers] = useState<PremiumTier[]>([]);
+  const [userEntitlement, setUserEntitlement] = useState<UserEntitlement | null>(null);
+  const [unlockTierModal, setUnlockTierModal] = useState<PremiumTier | null>(null);
 
   // User library & history
   const [libraryEntries, setLibraryEntries] = useState<UserLibraryEntry[]>([]);
@@ -169,6 +183,32 @@ export default function App() {
   const [audioStartSeconds, setAudioStartSeconds] = useState(0);
 
   const isAdmin = isVerifiedAdminEmail(user);
+
+  const refreshPremiumState = useCallback(async () => {
+    try {
+      const [tiers, entData] = await Promise.all([
+        fetchPremiumTiers(false),
+        auth.currentUser ? fetchUserEntitlement() : Promise.resolve(null),
+      ]);
+      setPremiumTiers(tiers);
+      setUserEntitlement(entData?.entitlement ?? null);
+    } catch {
+      // ignore transient fetch errors
+    }
+  }, []);
+
+  const getMediaLock = useCallback(
+    (item: MediaItem): { locked: boolean; badge?: string; requiredTier?: PremiumTier } => {
+      if (isAdmin) return { locked: false };
+      const res = checkMediaAccess(item, userEntitlement, premiumTiers);
+      return {
+        locked: res.locked,
+        badge: res.requiredTier?.badge,
+        requiredTier: res.requiredTier,
+      };
+    },
+    [isAdmin, userEntitlement, premiumTiers]
+  );
 
   // Combined catalog (Firestore catalog + synced Jellyfin items)
   const combinedCatalog = useMemo(() => {
@@ -287,10 +327,16 @@ export default function App() {
         setSearchHistory([]);
         setJellyfinConfig(null);
         setExternalSources([]);
+        setUserEntitlement(null);
       }
+      void refreshPremiumState();
     });
     return unsub;
-  }, [loadUserData]);
+  }, [loadUserData, refreshPremiumState]);
+
+  useEffect(() => {
+    void refreshPremiumState();
+  }, [refreshPremiumState]);
 
   useEffect(() => {
     const handlePopState = () => {
@@ -300,9 +346,13 @@ export default function App() {
         setView({ name: 'privacy' });
       } else if (p === '/terms') {
         setView({ name: 'terms' });
+      } else if (p === '/premium') {
+        setView({ name: 'tab', tab: 'premium' });
       } else {
         setView((prev) =>
-          prev.name === 'privacy' || prev.name === 'terms'
+          prev.name === 'privacy' ||
+          prev.name === 'terms' ||
+          (prev.name === 'tab' && prev.tab === 'premium')
             ? { name: 'tab', tab: 'home' }
             : prev
         );
@@ -312,59 +362,48 @@ export default function App() {
     return () => window.removeEventListener('popstate', handlePopState);
   }, []);
 
+  const syncUrlForView = (targetView: AppView) => {
+    if (typeof window === 'undefined') return;
+    if (targetView.name === 'privacy') {
+      if (window.location.pathname !== '/privacy') {
+        window.history.pushState({ view: 'privacy' }, '', '/privacy');
+      }
+    } else if (targetView.name === 'terms') {
+      if (window.location.pathname !== '/terms') {
+        window.history.pushState({ view: 'terms' }, '', '/terms');
+      }
+    } else if (targetView.name === 'tab' && targetView.tab === 'premium') {
+      if (window.location.pathname !== '/premium') {
+        window.history.pushState({ view: 'premium' }, '', '/premium');
+      }
+    } else if (
+      window.location.pathname === '/privacy' ||
+      window.location.pathname === '/terms' ||
+      window.location.pathname === '/premium'
+    ) {
+      window.history.pushState(null, '', '/');
+    }
+  };
+
   const navigateTo = useCallback((nextView: AppView) => {
     setView((prev) => {
       setViewHistory((hist) => [...hist.slice(-15), prev]);
       return nextView;
     });
-    if (typeof window !== 'undefined') {
-      if (nextView.name === 'privacy') {
-        if (window.location.pathname !== '/privacy') {
-          window.history.pushState({ view: 'privacy' }, '', '/privacy');
-        }
-      } else if (nextView.name === 'terms') {
-        if (window.location.pathname !== '/terms') {
-          window.history.pushState({ view: 'terms' }, '', '/terms');
-        }
-      } else if (
-        window.location.pathname === '/privacy' ||
-        window.location.pathname === '/terms'
-      ) {
-        window.history.pushState(null, '', '/');
-      }
-    }
+    syncUrlForView(nextView);
     window.scrollTo({ top: 0 });
   }, []);
 
   const navigateBack = useCallback(() => {
     setViewHistory((hist) => {
       if (hist.length === 0) {
-        if (
-          typeof window !== 'undefined' &&
-          (window.location.pathname === '/privacy' || window.location.pathname === '/terms')
-        ) {
-          window.history.pushState(null, '', '/');
-        }
-        setView({ name: 'tab', tab: 'home' });
+        const homeView: AppView = { name: 'tab', tab: 'home' };
+        syncUrlForView(homeView);
+        setView(homeView);
         return [];
       }
       const prev = hist[hist.length - 1];
-      if (typeof window !== 'undefined') {
-        if (prev.name === 'privacy') {
-          if (window.location.pathname !== '/privacy') {
-            window.history.pushState({ view: 'privacy' }, '', '/privacy');
-          }
-        } else if (prev.name === 'terms') {
-          if (window.location.pathname !== '/terms') {
-            window.history.pushState({ view: 'terms' }, '', '/terms');
-          }
-        } else if (
-          window.location.pathname === '/privacy' ||
-          window.location.pathname === '/terms'
-        ) {
-          window.history.pushState(null, '', '/');
-        }
-      }
+      syncUrlForView(prev);
       setView(prev);
       return hist.slice(0, -1);
     });
@@ -372,13 +411,9 @@ export default function App() {
 
   const switchTab = useCallback((tab: ActiveTab) => {
     setViewHistory([]);
-    if (
-      typeof window !== 'undefined' &&
-      (window.location.pathname === '/privacy' || window.location.pathname === '/terms')
-    ) {
-      window.history.pushState(null, '', '/');
-    }
-    setView({ name: 'tab', tab });
+    const nextView: AppView = { name: 'tab', tab };
+    syncUrlForView(nextView);
+    setView(nextView);
     window.scrollTo({ top: 0 });
   }, []);
 
@@ -727,6 +762,7 @@ export default function App() {
           onBack={navigateBack}
           onSelectMedia={(id) => navigateTo({ name: 'detail', mediaId: id })}
           onToggleBookmark={handleToggleBookmark}
+          getMediaLock={getMediaLock}
         />
       );
     }
@@ -747,6 +783,7 @@ export default function App() {
           </div>
         );
       }
+      const lockInfo = getMediaLock(found);
       return (
         <MediaDetailView
           item={found}
@@ -758,6 +795,15 @@ export default function App() {
           onToggleBookmark={handleToggleBookmark}
           onToggleFavorite={handleToggleFavorite}
           onAddToQueue={handleAddToQueue}
+          isLocked={lockInfo.locked}
+          requiredTier={lockInfo.requiredTier}
+          onUnlockTier={(tier) => {
+            if (!user) {
+              void handleSignIn();
+            } else {
+              setUnlockTierModal(tier);
+            }
+          }}
         />
       );
     }
@@ -792,6 +838,7 @@ export default function App() {
           onSelectEpisode={(epId) =>
             setView({ name: 'player', mediaId: found.id, episodeId: epId })
           }
+          onOpenPremium={() => switchTab('premium')}
         />
       );
     }
@@ -921,15 +968,20 @@ export default function App() {
                 {aiRecommendedIds
                   .map((id) => combinedCatalog.find((m) => m.id === id))
                   .filter((m): m is MediaItem => Boolean(m))
-                  .map((item) => (
-                    <MediaCard
-                      key={item.id}
-                      item={item}
-                      libraryEntry={libraryMap[item.id]}
-                      onSelect={(id) => navigateTo({ name: 'detail', mediaId: id })}
-                      onToggleBookmark={handleToggleBookmark}
-                    />
-                  ))}
+                  .map((item) => {
+                    const lock = getMediaLock(item);
+                    return (
+                      <MediaCard
+                        key={item.id}
+                        item={item}
+                        libraryEntry={libraryMap[item.id]}
+                        onSelect={(id) => navigateTo({ name: 'detail', mediaId: id })}
+                        onToggleBookmark={handleToggleBookmark}
+                        isLocked={lock.locked}
+                        requiredTierBadge={lock.badge}
+                      />
+                    );
+                  })}
               </div>
             </section>
           )}
@@ -947,6 +999,7 @@ export default function App() {
           onToggleBookmark={handleToggleBookmark}
           onSignIn={handleSignIn}
           authLoading={authLoading}
+          getMediaLock={getMediaLock}
         />
       );
     }
@@ -971,6 +1024,7 @@ export default function App() {
           onToggleBookmark={handleToggleBookmark}
           onSignIn={handleSignIn}
           authLoading={authLoading}
+          getMediaLock={getMediaLock}
         />
       );
     }
@@ -981,6 +1035,7 @@ export default function App() {
           user={user}
           onSignIn={handleSignIn}
           onBack={() => switchTab('home')}
+          onEntitlementChanged={() => void refreshPremiumState()}
         />
       );
     }
@@ -999,6 +1054,7 @@ export default function App() {
           authLoading={authLoading}
           onOpenPrivacy={() => navigateTo({ name: 'privacy' })}
           onOpenTerms={() => navigateTo({ name: 'terms' })}
+          onOpenPremium={() => switchTab('premium')}
         />
       );
     }
@@ -1166,12 +1222,16 @@ export default function App() {
           </div>
         ) : combinedCatalog.length === 0 ? (
           <div className="border border-neutral-800 rounded-2xl p-8 text-center space-y-4">
-            <h2 className="text-base font-medium text-white">Your AIT catalog is empty</h2>
+            <h2 className="text-base font-medium text-white">
+              {isAdmin ? 'Your AIT catalog is empty' : 'Catalog is empty'}
+            </h2>
             <p className="text-sm text-neutral-400 max-w-md mx-auto">
-              Add movies, TV shows, anime, music, courses, or PDFs via the Admin Panel, or connect your Jellyfin server in Library.
+              {isAdmin
+                ? 'Add movies, TV shows, anime, music, courses, or PDFs via the Admin Panel.'
+                : 'No titles are available yet. Content will appear here once published.'}
             </p>
-            <div className="flex flex-wrap items-center justify-center gap-3">
-              {isAdmin ? (
+            {isAdmin && (
+              <div className="flex flex-wrap items-center justify-center gap-3">
                 <button
                   type="button"
                   onClick={() => navigateTo({ name: 'admin' })}
@@ -1179,16 +1239,8 @@ export default function App() {
                 >
                   Open Admin Panel
                 </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => switchTab('library')}
-                  className="h-10 px-5 rounded-full border border-neutral-800 text-xs text-white hover:bg-neutral-900"
-                >
-                  Connect Jellyfin Server
-                </button>
-              )}
-            </div>
+              </div>
+            )}
           </div>
         ) : isSearchingOrFiltered ? (
           <section className="space-y-3">
@@ -1208,15 +1260,20 @@ export default function App() {
               </div>
             ) : (
               <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4">
-                {filteredCatalog.map((item) => (
-                  <MediaCard
-                    key={item.id}
-                    item={item}
-                    libraryEntry={libraryMap[item.id]}
-                    onSelect={(id) => navigateTo({ name: 'detail', mediaId: id })}
-                    onToggleBookmark={handleToggleBookmark}
-                  />
-                ))}
+                {filteredCatalog.map((item) => {
+                  const lock = getMediaLock(item);
+                  return (
+                    <MediaCard
+                      key={item.id}
+                      item={item}
+                      libraryEntry={libraryMap[item.id]}
+                      onSelect={(id) => navigateTo({ name: 'detail', mediaId: id })}
+                      onToggleBookmark={handleToggleBookmark}
+                      isLocked={lock.locked}
+                      requiredTierBadge={lock.badge}
+                    />
+                  );
+                })}
               </div>
             )}
           </section>
@@ -1238,15 +1295,20 @@ export default function App() {
                   )}
                 </div>
                 <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4">
-                  {sec.items.map((item) => (
-                    <MediaCard
-                      key={`${sec.key}-${item.id}`}
-                      item={item}
-                      libraryEntry={libraryMap[item.id]}
-                      onSelect={(id) => navigateTo({ name: 'detail', mediaId: id })}
-                      onToggleBookmark={handleToggleBookmark}
-                    />
-                  ))}
+                  {sec.items.map((item) => {
+                    const lock = getMediaLock(item);
+                    return (
+                      <MediaCard
+                        key={`${sec.key}-${item.id}`}
+                        item={item}
+                        libraryEntry={libraryMap[item.id]}
+                        onSelect={(id) => navigateTo({ name: 'detail', mediaId: id })}
+                        onToggleBookmark={handleToggleBookmark}
+                        isLocked={lock.locked}
+                        requiredTierBadge={lock.badge}
+                      />
+                    );
+                  })}
                 </div>
               </section>
             ))}
@@ -1261,7 +1323,7 @@ export default function App() {
     { tab: 'explore', label: 'Explore', icon: <Compass className="w-5 h-5" strokeWidth={1.75} /> },
     { tab: 'bookmarks', label: 'Bookmarks', icon: <Bookmark className="w-5 h-5" strokeWidth={1.75} /> },
     { tab: 'library', label: 'Library', icon: <Library className="w-5 h-5" strokeWidth={1.75} /> },
-    { tab: 'premium', label: 'Premium', icon: <Sparkles className="w-5 h-5 text-amber-400" strokeWidth={1.75} /> },
+    { tab: 'premium', label: 'Premium', icon: <Sparkles className="w-5 h-5" strokeWidth={1.75} /> },
     { tab: 'profile', label: 'Profile', icon: <UserIcon className="w-5 h-5" strokeWidth={1.75} /> },
   ];
 
@@ -1482,10 +1544,10 @@ export default function App() {
           }}
         />
 
-        {/* Thin Mobile Bottom Navigation: Home | Explore | Bookmarks | Library | Profile */}
+        {/* Responsive Mobile Bottom Navigation: Home | Explore | Bookmarks | Library | Premium | Profile */}
         <nav
           aria-label="Bottom Navigation"
-          className="md:hidden fixed bottom-0 left-0 right-0 z-40 h-16 bg-black border-t border-neutral-900 grid grid-cols-5 items-center"
+          className="md:hidden fixed bottom-0 left-0 right-0 z-40 h-16 bg-black border-t border-neutral-900 grid grid-cols-6 items-center px-1"
         >
           {navItems.map((item) => {
             const active = activeTab === item.tab;
@@ -1494,16 +1556,29 @@ export default function App() {
                 key={item.tab}
                 type="button"
                 onClick={() => switchTab(item.tab)}
-                className={`h-full flex flex-col items-center justify-center gap-1 transition-colors ${
+                className={`h-full min-w-0 px-0.5 flex flex-col items-center justify-center gap-1 transition-colors ${
                   active ? 'text-white' : 'text-neutral-500 hover:text-neutral-300'
                 }`}
               >
-                {item.icon}
-                <span className="text-[10px] font-medium tracking-tight">{item.label}</span>
+                <span className="[&>svg]:w-[18px] [&>svg]:h-[18px]">{item.icon}</span>
+                <span className="text-[9.5px] sm:text-[10px] font-medium tracking-tight truncate max-w-full">
+                  {item.label}
+                </span>
               </button>
             );
           })}
         </nav>
+
+        {unlockTierModal && (
+          <RewardedAdModal
+            isOpen={Boolean(unlockTierModal)}
+            tier={unlockTierModal}
+            onClose={() => setUnlockTierModal(null)}
+            onAdCompleted={() => {
+              void refreshPremiumState();
+            }}
+          />
+        )}
       </div>
     </ErrorBoundary>
   );

@@ -1,5 +1,5 @@
-import React, { useMemo, useState } from 'react';
-import { LogOut, Server, Shield, Trash2 } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { Check, LogOut, Plus, Server, Shield, Trash2, Users } from 'lucide-react';
 import type { User } from 'firebase/auth';
 import { authenticateJellyfin, fetchJellyfinLibraryItems } from '../services/jellyfinService';
 import {
@@ -8,12 +8,18 @@ import {
   saveJellyfinConfig,
   updateUserProfileSelf,
 } from '../services/firestoreService';
+import {
+  addUserProfile,
+  deleteUserProfile,
+  fetchUserProfiles,
+} from '../services/premiumService';
 import { categoryLabel } from '../lib/validators';
 import type {
   JellyfinConfig,
   JellyfinSession,
   MediaCategory,
   MediaItem,
+  SubProfile,
   UserLibraryEntry,
   UserPreferences,
   UserProfile,
@@ -56,6 +62,7 @@ interface BookmarksViewProps {
   onToggleBookmark: (item: MediaItem) => void;
   onSignIn: () => void;
   authLoading?: boolean;
+  getMediaLock?: (item: MediaItem) => { locked: boolean; badge?: string };
 }
 
 export const BookmarksView: React.FC<BookmarksViewProps> = ({
@@ -66,6 +73,7 @@ export const BookmarksView: React.FC<BookmarksViewProps> = ({
   onToggleBookmark,
   onSignIn,
   authLoading = false,
+  getMediaLock,
 }) => {
   const [tab, setTab] = useState<'bookmarks' | 'favorites'>('bookmarks');
 
@@ -139,15 +147,20 @@ export const BookmarksView: React.FC<BookmarksViewProps> = ({
         </div>
       ) : (
         <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4">
-          {items.map(({ item, entry }) => (
-            <MediaCard
-              key={item.id}
-              item={item}
-              libraryEntry={entry}
-              onSelect={onSelectMedia}
-              onToggleBookmark={onToggleBookmark}
-            />
-          ))}
+          {items.map(({ item, entry }) => {
+            const lock = getMediaLock?.(item);
+            return (
+              <MediaCard
+                key={item.id}
+                item={item}
+                libraryEntry={entry}
+                onSelect={onSelectMedia}
+                onToggleBookmark={onToggleBookmark}
+                isLocked={lock?.locked}
+                requiredTierBadge={lock?.badge}
+              />
+            );
+          })}
         </div>
       )}
     </div>
@@ -169,6 +182,7 @@ interface LibraryViewProps {
   onToggleBookmark: (item: MediaItem) => void;
   onSignIn: () => void;
   authLoading?: boolean;
+  getMediaLock?: (item: MediaItem) => { locked: boolean; badge?: string };
 }
 
 export const LibraryView: React.FC<LibraryViewProps> = ({
@@ -184,6 +198,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   onToggleBookmark,
   onSignIn,
   authLoading = false,
+  getMediaLock,
 }) => {
   const [subTab, setSubTab] = useState<'continue' | 'history' | 'jellyfin'>('continue');
   const [serverUrl, setServerUrl] = useState(jellyfinConfig?.serverUrl || '');
@@ -310,15 +325,20 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
             </div>
           ) : (
             <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4">
-              {continueWatching.map(({ item, entry }) => (
-                <MediaCard
-                  key={item.id}
-                  item={item}
-                  libraryEntry={entry}
-                  onSelect={onSelectMedia}
-                  onToggleBookmark={onToggleBookmark}
-                />
-              ))}
+              {continueWatching.map(({ item, entry }) => {
+                const lock = getMediaLock?.(item);
+                return (
+                  <MediaCard
+                    key={item.id}
+                    item={item}
+                    libraryEntry={entry}
+                    onSelect={onSelectMedia}
+                    onToggleBookmark={onToggleBookmark}
+                    isLocked={lock?.locked}
+                    requiredTierBadge={lock?.badge}
+                  />
+                );
+              })}
             </div>
           )}
         </>
@@ -485,6 +505,7 @@ interface ProfileViewProps {
   authLoading?: boolean;
   onOpenPrivacy?: () => void;
   onOpenTerms?: () => void;
+  onOpenPremium?: () => void;
 }
 
 export const ProfileView: React.FC<ProfileViewProps> = ({
@@ -497,6 +518,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   authLoading = false,
   onOpenPrivacy,
   onOpenTerms,
+  onOpenPremium,
 }) => {
   const [displayName, setDisplayName] = useState(profile?.displayName || user?.displayName || '');
   const [prefs, setPrefs] = useState<UserPreferences>(
@@ -508,6 +530,75 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   );
   const [saving, setSaving] = useState(false);
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
+
+  // Multi-Profile State bounded by tier limit
+  const [subProfiles, setSubProfiles] = useState<SubProfile[]>([]);
+  const [maxProfiles, setMaxProfiles] = useState<number>(1);
+  const [activeProfileId, setActiveProfileId] = useState<string>(() => {
+    if (typeof window !== 'undefined') {
+      return window.localStorage.getItem('ait_active_profile') || 'primary';
+    }
+    return 'primary';
+  });
+  const [newProfileName, setNewProfileName] = useState('');
+  const [newProfileKids, setNewProfileKids] = useState(false);
+  const [profileBusy, setProfileBusy] = useState(false);
+  const [profileError, setProfileError] = useState<string | null>(null);
+
+  const loadSubProfiles = useCallback(async () => {
+    if (!user) return;
+    const res = await fetchUserProfiles();
+    setSubProfiles(res.profiles);
+    setMaxProfiles(res.maxProfiles);
+    if (res.profiles.length > 0 && !res.profiles.some((p) => p.id === activeProfileId)) {
+      setActiveProfileId(res.profiles[0].id);
+      if (typeof window !== 'undefined') {
+        window.localStorage.setItem('ait_active_profile', res.profiles[0].id);
+      }
+    }
+  }, [user, activeProfileId]);
+
+  useEffect(() => {
+    void loadSubProfiles();
+  }, [loadSubProfiles]);
+
+  const handleSelectSubProfile = (profileId: string) => {
+    setActiveProfileId(profileId);
+    if (typeof window !== 'undefined') {
+      window.localStorage.setItem('ait_active_profile', profileId);
+    }
+  };
+
+  const handleCreateSubProfile = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newProfileName.trim() || profileBusy) return;
+    setProfileBusy(true);
+    setProfileError(null);
+    try {
+      const created = await addUserProfile(newProfileName.trim(), undefined, newProfileKids);
+      setNewProfileName('');
+      setNewProfileKids(false);
+      await loadSubProfiles();
+      handleSelectSubProfile(created.id);
+    } catch (err) {
+      setProfileError(err instanceof Error ? err.message : 'Unable to add profile.');
+    } finally {
+      setProfileBusy(false);
+    }
+  };
+
+  const handleDeleteSubProfile = async (profileId: string) => {
+    setProfileBusy(true);
+    setProfileError(null);
+    try {
+      await deleteUserProfile(profileId);
+      await loadSubProfiles();
+    } catch (err) {
+      setProfileError(err instanceof Error ? err.message : 'Unable to delete profile.');
+    } finally {
+      setProfileBusy(false);
+    }
+  };
 
   const isAdmin = isVerifiedAdminEmail(user);
 
@@ -607,6 +698,131 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             <Shield className="w-3.5 h-3.5" />
             <span>Admin Panel</span>
           </button>
+        )}
+      </div>
+
+      {/* Multi-Profiles Manager (Tier-Enforced) */}
+      <div className="border border-neutral-800 rounded-2xl p-5 space-y-4 bg-black">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Users className="w-4 h-4 text-neutral-400" strokeWidth={1.75} />
+            <h2 className="text-base font-semibold text-white">Profiles</h2>
+          </div>
+          <span className="text-xs font-mono-tabular text-neutral-400">
+            {subProfiles.length} / {maxProfiles} used
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+          {subProfiles.map((sp) => {
+            const isSelected = sp.id === activeProfileId;
+            return (
+              <div
+                key={sp.id}
+                className={`p-3 rounded-xl border flex items-center justify-between gap-3 transition-colors ${
+                  isSelected
+                    ? 'border-white bg-neutral-950'
+                    : 'border-neutral-800 bg-black hover:border-neutral-700'
+                }`}
+              >
+                <button
+                  type="button"
+                  onClick={() => handleSelectSubProfile(sp.id)}
+                  className="flex items-center gap-3 min-w-0 flex-1 text-left"
+                >
+                  <div className="w-8 h-8 rounded-full border border-neutral-800 bg-neutral-950 flex items-center justify-center text-xs font-medium text-white shrink-0">
+                    {sp.name.charAt(0).toUpperCase()}
+                  </div>
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-sm font-medium text-white truncate">{sp.name}</span>
+                      {sp.isKids && (
+                        <span className="text-[10px] px-1.5 py-0.5 rounded-full border border-neutral-700 text-neutral-300">
+                          Kids
+                        </span>
+                      )}
+                    </div>
+                    <span className="text-[11px] text-neutral-500">
+                      {sp.isPrimary ? 'Primary' : 'Member'}
+                    </span>
+                  </div>
+                </button>
+
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {isSelected && <Check className="w-4 h-4 text-white" />}
+                  {!sp.isPrimary && (
+                    <button
+                      type="button"
+                      disabled={profileBusy}
+                      onClick={() => void handleDeleteSubProfile(sp.id)}
+                      aria-label={`Delete profile ${sp.name}`}
+                      className="p-1.5 text-neutral-500 hover:text-white rounded-lg transition-colors"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+
+        {profileError && (
+          <div className="border border-neutral-800 rounded-xl px-3.5 py-2.5 text-xs text-neutral-200 bg-neutral-950 flex flex-wrap items-center justify-between gap-2">
+            <span>{profileError}</span>
+            {onOpenPremium && (
+              <button
+                type="button"
+                onClick={onOpenPremium}
+                className="underline underline-offset-4 text-white"
+              >
+                Upgrade Tier
+              </button>
+            )}
+          </div>
+        )}
+
+        {subProfiles.length < maxProfiles ? (
+          <form onSubmit={handleCreateSubProfile} className="flex flex-wrap items-center gap-2 pt-1">
+            <input
+              type="text"
+              value={newProfileName}
+              onChange={(e) => setNewProfileName(e.target.value)}
+              placeholder="New profile name"
+              maxLength={32}
+              className="flex-1 min-w-[160px] h-10 px-3.5 rounded-xl bg-black border border-neutral-800 text-sm text-white placeholder:text-neutral-600 focus:outline-none focus:border-neutral-500"
+            />
+            <label className="flex items-center gap-1.5 text-xs text-neutral-400 px-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={newProfileKids}
+                onChange={(e) => setNewProfileKids(e.target.checked)}
+                className="accent-white w-3.5 h-3.5"
+              />
+              <span>Kids</span>
+            </label>
+            <button
+              type="submit"
+              disabled={profileBusy || !newProfileName.trim()}
+              className="h-10 px-4 rounded-full bg-white text-black text-xs font-medium hover:bg-neutral-200 disabled:opacity-40 inline-flex items-center gap-1.5"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>Add Profile</span>
+            </button>
+          </form>
+        ) : (
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-1 text-xs text-neutral-500">
+            <span>Profile limit reached for your current pass.</span>
+            {onOpenPremium && (
+              <button
+                type="button"
+                onClick={onOpenPremium}
+                className="h-9 px-4 rounded-full border border-neutral-800 text-white hover:bg-neutral-900 transition-colors"
+              >
+                Unlock More Profiles
+              </button>
+            )}
+          </div>
         )}
       </div>
 

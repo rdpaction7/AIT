@@ -14,6 +14,7 @@ interface CategoryBrowseViewProps {
   onBack: () => void;
   onSelectMedia: (mediaId: string) => void;
   onToggleBookmark?: (item: MediaItem) => void;
+  getMediaLock?: (item: MediaItem) => { locked: boolean; badge?: string };
 }
 
 type SortOption = 'newest' | 'title' | 'year' | 'popular';
@@ -27,6 +28,7 @@ export const CategoryBrowseView: React.FC<CategoryBrowseViewProps> = ({
   onBack,
   onSelectMedia,
   onToggleBookmark,
+  getMediaLock,
 }) => {
   const [searchTerm, setSearchTerm] = useState('');
   const [selectedGenre, setSelectedGenre] = useState<string>(initialGenre || 'all');
@@ -185,15 +187,20 @@ export const CategoryBrowseView: React.FC<CategoryBrowseViewProps> = ({
         </div>
       ) : (
         <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4">
-          {filteredItems.map((item) => (
-            <MediaCard
-              key={item.id}
-              item={item}
-              libraryEntry={libraryMap[item.id]}
-              onSelect={onSelectMedia}
-              onToggleBookmark={onToggleBookmark}
-            />
-          ))}
+          {filteredItems.map((item) => {
+            const lock = getMediaLock?.(item);
+            return (
+              <MediaCard
+                key={item.id}
+                item={item}
+                libraryEntry={libraryMap[item.id]}
+                onSelect={onSelectMedia}
+                onToggleBookmark={onToggleBookmark}
+                isLocked={lock?.locked}
+                requiredTierBadge={lock?.badge}
+              />
+            );
+          })}
         </div>
       )}
     </div>

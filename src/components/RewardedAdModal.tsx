@@ -29,24 +29,18 @@ const AD_CREATIVES = [
     sponsor: 'Nordic VPN Pro',
     tagline: 'Ultra-fast streaming servers with military-grade encryption.',
     cta: 'Learn More',
-    bgColor: 'from-blue-900/60 via-neutral-900 to-black',
-    accentColor: '#3B82F6',
     videoUrl: 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerBlazes.mp4',
   },
   {
     sponsor: 'AudioCraft Hi-Fi',
     tagline: 'Lossless spatial audio streaming crafted for true cinephiles.',
     cta: 'Explore AudioCraft',
-    bgColor: 'from-amber-900/60 via-neutral-900 to-black',
-    accentColor: '#F59E0B',
     videoUrl: 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerJoyBlazes.mp4',
   },
   {
     sponsor: 'Quantum Cloud Storage',
     tagline: 'Zero-knowledge media backups at blazing multi-gigabit speeds.',
     cta: 'Get 50GB Free',
-    bgColor: 'from-purple-900/60 via-neutral-900 to-black',
-    accentColor: '#A855F7',
     videoUrl: 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerEscapes.mp4',
   },
 ];
@@ -70,7 +64,6 @@ export const RewardedAdModal: React.FC<RewardedAdModalProps> = ({
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const creative = AD_CREATIVES[creativeIndex];
 
-  // Initiate session on open
   useEffect(() => {
     if (!isOpen) return;
     let isCancelled = false;
@@ -101,7 +94,6 @@ export const RewardedAdModal: React.FC<RewardedAdModalProps> = ({
     };
   }, [isOpen, tier.id]);
 
-  // Countdown timer
   useEffect(() => {
     if (!session || loading || isVerifying || verificationResult || error) return;
 
@@ -125,7 +117,10 @@ export const RewardedAdModal: React.FC<RewardedAdModalProps> = ({
 
     const elapsed = (Date.now() - startTimeRef.current) / 1000;
     try {
-      const result = await verifyAdSession(session.sessionToken, Math.max(elapsed, session.durationSeconds));
+      const result = await verifyAdSession(
+        session.sessionToken,
+        Math.max(elapsed, session.durationSeconds)
+      );
       setVerificationResult(result);
       setIsVerifying(false);
       onAdCompleted(result);
@@ -139,26 +134,26 @@ export const RewardedAdModal: React.FC<RewardedAdModalProps> = ({
   if (!isOpen) return null;
 
   const totalDuration = session?.durationSeconds || 15;
-  const progressPercent = Math.min(100, Math.max(0, ((totalDuration - secondsRemaining) / totalDuration) * 100));
+  const progressPercent = Math.min(
+    100,
+    Math.max(0, ((totalDuration - secondsRemaining) / totalDuration) * 100)
+  );
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-md animate-in fade-in duration-200">
-      <div className="relative w-full max-w-xl bg-neutral-950 border border-neutral-800 rounded-3xl overflow-hidden shadow-2xl flex flex-col">
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/90">
+      <div className="relative w-full max-w-xl bg-black border border-neutral-800 rounded-2xl overflow-hidden flex flex-col">
         {/* Top Header */}
-        <div className="px-6 py-4 border-b border-neutral-800/80 flex items-center justify-between bg-neutral-900/40">
+        <div className="px-5 py-3.5 border-b border-neutral-900 flex items-center justify-between bg-black">
           <div className="flex items-center gap-2">
-            <span
-              className="text-[11px] font-bold px-2 py-0.5 rounded tracking-wider uppercase"
-              style={{ backgroundColor: `${tier.color}25`, color: tier.color }}
-            >
+            <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full border border-neutral-700 text-neutral-300 uppercase tracking-wider">
               {tier.badge}
             </span>
-            <span className="text-xs text-neutral-400">
+            <span className="text-xs text-neutral-400 truncate">
               Unlocking {tier.name}
             </span>
           </div>
 
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-2">
             {!loading && !verificationResult && (
               <button
                 type="button"
@@ -181,30 +176,30 @@ export const RewardedAdModal: React.FC<RewardedAdModalProps> = ({
         </div>
 
         {/* Content Body */}
-        <div className="relative min-h-[340px] flex flex-col items-center justify-center p-6 sm:p-8 text-center">
+        <div className="relative min-h-[320px] flex flex-col items-center justify-center p-6 text-center bg-black">
           {loading && (
-            <div className="space-y-4">
-              <Loader2 className="w-10 h-10 text-neutral-400 animate-spin mx-auto" />
+            <div className="space-y-3">
+              <Loader2 className="w-8 h-8 text-neutral-400 animate-spin mx-auto" />
               <div className="space-y-1">
-                <p className="text-sm font-medium text-white">Connecting to Verified Ad Network...</p>
-                <p className="text-xs text-neutral-500">Preparing cryptographically sealed rewarded session</p>
+                <p className="text-sm font-medium text-white">Connecting to Ad Network...</p>
+                <p className="text-xs text-neutral-500">Preparing verified rewarded session</p>
               </div>
             </div>
           )}
 
           {error && (
             <div className="space-y-4 max-w-sm">
-              <div className="w-12 h-12 rounded-2xl bg-red-500/10 border border-red-500/20 flex items-center justify-center mx-auto text-red-400">
-                <AlertCircle className="w-6 h-6" />
+              <div className="w-11 h-11 rounded-full bg-neutral-950 border border-neutral-800 flex items-center justify-center mx-auto text-white">
+                <AlertCircle className="w-5 h-5" />
               </div>
               <div className="space-y-1">
-                <h3 className="text-base font-semibold text-white">Ad Network Unavailable</h3>
+                <h3 className="text-sm font-semibold text-white">Ad Network Unavailable</h3>
                 <p className="text-xs text-neutral-400 leading-relaxed">{error}</p>
               </div>
               <button
                 type="button"
                 onClick={onClose}
-                className="px-5 py-2 text-xs font-medium text-white bg-neutral-800 hover:bg-neutral-700 rounded-xl transition-colors"
+                className="h-9 px-5 text-xs font-medium text-black bg-white hover:bg-neutral-200 rounded-full transition-colors"
               >
                 Close
               </button>
@@ -212,12 +207,9 @@ export const RewardedAdModal: React.FC<RewardedAdModalProps> = ({
           )}
 
           {!loading && !error && !verificationResult && (
-            <div className="w-full flex flex-col items-center justify-between space-y-6">
-              {/* Creative Card / Video Player */}
-              <div
-                className={`w-full rounded-2xl p-6 sm:p-8 bg-gradient-to-br ${creative.bgColor} border border-neutral-800 relative overflow-hidden`}
-              >
-                {/* Background Video (Muted, Loop) */}
+            <div className="w-full flex flex-col items-center justify-between space-y-5">
+              {/* Minimal Monochrome Video Card */}
+              <div className="w-full rounded-2xl p-6 sm:p-8 bg-neutral-950 border border-neutral-800 relative overflow-hidden">
                 <video
                   ref={videoRef}
                   src={creative.videoUrl}
@@ -225,24 +217,24 @@ export const RewardedAdModal: React.FC<RewardedAdModalProps> = ({
                   playsInline
                   muted={isMuted}
                   loop
-                  className="absolute inset-0 w-full h-full object-cover opacity-25 pointer-events-none"
+                  className="absolute inset-0 w-full h-full object-cover opacity-30 pointer-events-none"
                 />
 
                 <div className="relative z-10 flex flex-col items-center text-center space-y-3">
-                  <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-white/10 backdrop-blur-sm text-[10px] text-neutral-250 font-medium">
-                    <Sparkles className="w-3 h-3 text-amber-400" />
-                    <span>Sponsored Content • {session?.provider}</span>
+                  <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-black/80 border border-neutral-800 text-[10px] text-neutral-300 font-medium">
+                    <Sparkles className="w-3 h-3 text-white" />
+                    <span>Sponsored · {session?.provider}</span>
                   </div>
 
-                  <h2 className="text-xl sm:text-2xl font-bold text-white tracking-tight">
+                  <h2 className="text-lg sm:text-xl font-semibold text-white tracking-tight">
                     {creative.sponsor}
                   </h2>
                   <p className="text-xs sm:text-sm text-neutral-300 max-w-md">
                     {creative.tagline}
                   </p>
 
-                  <div className="pt-2">
-                    <span className="inline-flex items-center gap-1 text-xs font-semibold px-4 py-2 rounded-xl bg-white text-black hover:bg-neutral-200 transition-colors pointer-events-none">
+                  <div className="pt-1">
+                    <span className="inline-flex items-center gap-1 text-xs font-medium px-4 py-2 rounded-full bg-white text-black pointer-events-none">
                       {creative.cta}
                       <ExternalLink className="w-3 h-3" />
                     </span>
@@ -250,61 +242,58 @@ export const RewardedAdModal: React.FC<RewardedAdModalProps> = ({
                 </div>
               </div>
 
-              {/* Countdown and Anti-Tamper Status */}
-              <div className="w-full space-y-3">
-                <div className="flex items-center justify-between text-xs font-medium text-neutral-400 px-1">
+              {/* Countdown */}
+              <div className="w-full space-y-2">
+                <div className="flex items-center justify-between text-xs text-neutral-400 font-mono-tabular">
                   <span>Reward in {secondsRemaining}s</span>
                   <span>{Math.round(progressPercent)}%</span>
                 </div>
 
-                <div className="w-full h-2 bg-neutral-900 rounded-full overflow-hidden border border-neutral-800">
+                <div className="w-full h-1.5 bg-neutral-900 rounded-full overflow-hidden border border-neutral-800">
                   <div
-                    className="h-full transition-all duration-1000 ease-linear rounded-full"
-                    style={{
-                      width: `${progressPercent}%`,
-                      backgroundColor: tier.color || '#3B82F6',
-                    }}
+                    className="h-full bg-white transition-all duration-1000 ease-linear rounded-full"
+                    style={{ width: `${progressPercent}%` }}
                   />
                 </div>
 
                 <p className="text-[11px] text-neutral-500">
-                  Keep this window open until the timer completes to earn verified reward credit.
+                  Keep this dialog open until the timer completes to receive verified credit.
                 </p>
               </div>
             </div>
           )}
 
           {isVerifying && (
-            <div className="space-y-4">
-              <Loader2 className="w-10 h-10 text-emerald-400 animate-spin mx-auto" />
+            <div className="space-y-3">
+              <Loader2 className="w-8 h-8 text-white animate-spin mx-auto" />
               <div className="space-y-1">
-                <p className="text-sm font-medium text-white">Cryptographically Verifying Proof...</p>
-                <p className="text-xs text-neutral-500">Validating HMAC session and elapsed viewing time</p>
+                <p className="text-sm font-medium text-white">Verifying Completion...</p>
+                <p className="text-xs text-neutral-500">Validating session proof</p>
               </div>
             </div>
           )}
 
           {verificationResult && (
-            <div className="space-y-5 animate-in zoom-in-95 duration-200">
-              <div className="w-16 h-16 rounded-full bg-emerald-500/10 border border-emerald-500/30 flex items-center justify-center mx-auto text-emerald-400">
-                <CheckCircle2 className="w-9 h-9" />
+            <div className="space-y-4">
+              <div className="w-12 h-12 rounded-full bg-neutral-950 border border-neutral-800 flex items-center justify-center mx-auto text-white">
+                <CheckCircle2 className="w-6 h-6" />
               </div>
 
-              <div className="space-y-1.5">
-                <h3 className="text-xl font-bold text-white">
-                  {verificationResult.tierUnlocked ? 'Tier Unlocked!' : 'Ad Verified!'}
+              <div className="space-y-1">
+                <h3 className="text-base font-semibold text-white">
+                  {verificationResult.tierUnlocked ? 'Pass Activated' : 'Ad Verified'}
                 </h3>
-                <p className="text-xs sm:text-sm text-neutral-300">
+                <p className="text-xs text-neutral-400">
                   {verificationResult.tierUnlocked
-                    ? `Congratulations! ${tier.name} is now active for ${tier.validityDuration} ${tier.validityUnit}.`
-                    : `Ad progress updated: ${verificationResult.adsCompleted} of ${verificationResult.adsRequired} ads completed.`}
+                    ? `${tier.name} is now active for ${tier.validityDuration} ${tier.validityUnit}.`
+                    : `Progress: ${verificationResult.adsCompleted} of ${verificationResult.adsRequired} ads completed.`}
                 </p>
               </div>
 
               <button
                 type="button"
                 onClick={onClose}
-                className="px-6 py-2.5 text-xs font-semibold text-black bg-white hover:bg-neutral-200 rounded-xl transition-all shadow-lg"
+                className="h-10 px-6 text-xs font-medium text-black bg-white hover:bg-neutral-200 rounded-full transition-colors"
               >
                 {verificationResult.tierUnlocked ? 'Start Watching' : 'Continue'}
               </button>

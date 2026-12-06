@@ -666,16 +666,18 @@ async function startServer() {
     const episodeId = typeof req.query.episodeId === 'string' ? req.query.episodeId : undefined;
 
     let userUid = '';
+    let isUserAdmin = false;
     const token = extractBearerToken(req);
     if (token) {
       try {
         const u = await verifyFirebaseUserToken(token);
         userUid = u.uid;
+        isUserAdmin = u.isAdmin;
       } catch {}
     }
 
-    // Enforce content tier access
-    if (mediaId) {
+    // Enforce content tier access & daily quota
+    if (mediaId && !isUserAdmin) {
       const access = premiumManager.checkContentAccess(mediaId, category, episodeId, userUid);
       if (!access.allowed) {
         res.status(403).json({
@@ -685,6 +687,18 @@ async function startServer() {
           requiredTier: access.requiredTier,
         });
         return;
+      }
+
+      if (userUid) {
+        const quota = premiumManager.checkDailyQuota(userUid, mediaId);
+        if (!quota.allowed) {
+          res.status(403).json({
+            status: 'error',
+            error: 'DAILY_LIMIT_EXCEEDED',
+            message: quota.error || 'Daily watch limit reached.',
+          });
+          return;
+        }
       }
     }
 
@@ -698,6 +712,17 @@ async function startServer() {
     }
 
     if (sealed.sourceType === 'embed' && !sealed.mediaUrl && sealed.embedUrl) {
+      if (mediaId && userUid && !isUserAdmin) {
+        const quota = premiumManager.recordMediaPlayback(userUid, mediaId, category);
+        if (!quota.allowed) {
+          res.status(403).json({
+            status: 'error',
+            error: 'DAILY_LIMIT_EXCEEDED',
+            message: quota.error || 'Daily watch limit reached.',
+          });
+          return;
+        }
+      }
       res.json({
         status: 'ready',
         format: 'embed',

@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { ArrowLeft, Bookmark, BookOpen, Crown, Heart, ListMusic, Lock, Play } from 'lucide-react';
+import { ArrowLeft, Bookmark, BookOpen, Heart, ListMusic, Lock, Play } from 'lucide-react';
 import { fetchEpisodes } from '../services/firestoreService';
 import { categoryLabel, formatDuration } from '../lib/validators';
 import type { EpisodeItem, MediaItem, PremiumTier, UserLibraryEntry } from '../types';
@@ -167,35 +167,22 @@ export const MediaDetailView: React.FC<MediaDetailViewProps> = ({
           </div>
 
           {isLocked && requiredTier && (
-            <div className="p-4 rounded-2xl bg-neutral-950 border border-neutral-800 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div className="p-4 rounded-2xl bg-black border border-neutral-800 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
               <div className="flex items-center gap-3">
-                <div
-                  className="w-10 h-10 rounded-xl flex items-center justify-center shrink-0 border"
-                  style={{
-                    backgroundColor: `${requiredTier.color || '#EAB308'}15`,
-                    borderColor: `${requiredTier.color || '#EAB308'}40`,
-                    color: requiredTier.color || '#EAB308',
-                  }}
-                >
-                  <Crown className="w-5 h-5" />
+                <div className="w-10 h-10 rounded-full bg-neutral-950 border border-neutral-800 flex items-center justify-center shrink-0 text-white">
+                  <Lock className="w-4 h-4" />
                 </div>
                 <div className="space-y-0.5">
                   <div className="flex items-center gap-2">
-                    <span className="text-sm font-bold text-white">
+                    <span className="text-sm font-medium text-white">
                       Requires {requiredTier.name}
                     </span>
-                    <span
-                      className="text-[10px] font-black px-1.5 py-0.2 rounded uppercase"
-                      style={{
-                        backgroundColor: `${requiredTier.color || '#EAB308'}20`,
-                        color: requiredTier.color || '#EAB308',
-                      }}
-                    >
+                    <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full border border-neutral-700 text-neutral-300 uppercase">
                       {requiredTier.badge}
                     </span>
                   </div>
                   <p className="text-xs text-neutral-400">
-                    Watch {requiredTier.adsRequired} verified ads to unlock full HD playback for {requiredTier.validityDuration} {requiredTier.validityUnit}.
+                    Watch {requiredTier.adsRequired} verified ads to unlock access for {requiredTier.validityDuration} {requiredTier.validityUnit}.
                   </p>
                 </div>
               </div>
@@ -204,10 +191,10 @@ export const MediaDetailView: React.FC<MediaDetailViewProps> = ({
                 <button
                   type="button"
                   onClick={() => onUnlockTier(requiredTier)}
-                  className="px-5 py-2.5 rounded-xl text-xs font-bold text-black bg-white hover:bg-neutral-200 transition-colors shadow-md shrink-0 inline-flex items-center gap-2"
+                  className="h-10 px-5 rounded-full text-xs font-medium text-black bg-white hover:bg-neutral-200 transition-colors shrink-0 inline-flex items-center gap-2"
                 >
                   <Play className="w-3.5 h-3.5 fill-current" />
-                  <span>Watch Ads to Unlock ({requiredTier.adsRequired})</span>
+                  <span>Unlock ({requiredTier.adsRequired} Ads)</span>
                 </button>
               )}
             </div>

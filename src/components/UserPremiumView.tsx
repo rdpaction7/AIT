@@ -1,15 +1,13 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import {
   Sparkles,
   ShieldCheck,
   Clock,
   Users,
   Tv,
-  Crown,
   Play,
-  CheckCircle2,
   AlertTriangle,
-  Flame,
+  ArrowLeft,
   ArrowRight,
   RefreshCw,
   Film,
@@ -21,7 +19,6 @@ import {
   fetchUserEntitlement,
   fetchPremiumSettings,
   type UserEntitlementData,
-  type AdVerifyResponse,
 } from '../services/premiumService';
 import { RewardedAdModal } from './RewardedAdModal';
 
@@ -29,21 +26,27 @@ interface UserPremiumViewProps {
   user: User | null;
   onSignIn: () => void;
   onBack: () => void;
+  onEntitlementChanged?: () => void;
 }
 
 export const UserPremiumView: React.FC<UserPremiumViewProps> = ({
   user,
   onSignIn,
   onBack,
+  onEntitlementChanged,
 }) => {
   const [tiers, setTiers] = useState<PremiumTier[]>([]);
   const [entitlementData, setEntitlementData] = useState<UserEntitlementData | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [selectedTierForAd, setSelectedTierForAd] = useState<PremiumTier | null>(null);
-  const [settings, setSettings] = useState<{ adProviderEnabled: boolean; adProviderName: string; resetHourUtc: number } | null>(null);
+  const [settings, setSettings] = useState<{
+    adProviderEnabled: boolean;
+    adProviderName: string;
+    resetHourUtc: number;
+  } | null>(null);
 
-  const loadData = async () => {
+  const loadData = useCallback(async () => {
     try {
       const [fetchedTiers, fetchedEntitlement, fetchedSettings] = await Promise.all([
         fetchPremiumTiers(false),
@@ -65,23 +68,22 @@ export const UserPremiumView: React.FC<UserPremiumViewProps> = ({
       setLoading(false);
       setRefreshing(false);
     }
-  };
+  }, [user]);
 
   useEffect(() => {
     void loadData();
-  }, [user]);
+  }, [loadData]);
 
   const handleRefresh = () => {
     setRefreshing(true);
     void loadData();
   };
 
-  const handleAdCompleted = (result: AdVerifyResponse) => {
-    // Refresh user entitlement and tiers
+  const handleAdCompleted = () => {
     void loadData();
+    onEntitlementChanged?.();
   };
 
-  // Format countdown string
   const formatTimeRemaining = (expiresAt: number): string => {
     const diff = expiresAt - Date.now();
     if (diff <= 0) return 'Expired';
@@ -96,149 +98,135 @@ export const UserPremiumView: React.FC<UserPremiumViewProps> = ({
   };
 
   const activeEntitlement = entitlementData?.entitlement;
-  const isTierActive = activeEntitlement?.status === 'active' && activeEntitlement.expiresAt > Date.now();
-  const currentTier = isTierActive ? tiers.find((t) => t.id === activeEntitlement?.tierId) : null;
+  const isTierActive =
+    activeEntitlement?.status === 'active' &&
+    (activeEntitlement.expiresAt === 0 || activeEntitlement.expiresAt > Date.now());
 
   return (
-    <div className="space-y-10 max-w-6xl mx-auto pb-16">
-      {/* Top Banner & Status */}
-      <div className="relative rounded-3xl p-8 sm:p-10 border border-neutral-800 bg-gradient-to-b from-neutral-900/90 via-neutral-950 to-neutral-950 overflow-hidden shadow-2xl">
-        <div className="absolute top-0 right-0 -mr-16 -mt-16 w-80 h-80 rounded-full bg-amber-500/10 blur-3xl pointer-events-none" />
-        <div className="absolute bottom-0 left-0 -ml-16 -mb-16 w-80 h-80 rounded-full bg-blue-500/10 blur-3xl pointer-events-none" />
-
-        <div className="relative z-10 flex flex-col md:flex-row md:items-center justify-between gap-6">
-          <div className="space-y-3 max-w-2xl">
-            <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-neutral-800/80 border border-neutral-700/60 text-xs text-neutral-300">
-              <Sparkles className="w-3.5 h-3.5 text-amber-400" />
-              <span>Free Ad-Supported Premium Access</span>
-            </div>
-
-            <h1 className="text-3xl sm:text-4xl font-black text-white tracking-tight">
-              AIT Premium Passes
-            </h1>
-
-            <p className="text-sm sm:text-base text-neutral-400 leading-relaxed">
-              No credit cards, zero subscription fees. Watch short verified sponsor advertisements to unlock temporary premium access, family profiles, and increased daily streaming quotas.
+    <div className="space-y-8 pb-12">
+      {/* Header Row */}
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div className="flex items-center gap-3">
+          <button
+            type="button"
+            onClick={onBack}
+            className="min-w-[40px] min-h-[40px] rounded-full border border-neutral-800 flex items-center justify-center text-white hover:bg-neutral-900 transition-colors"
+            aria-label="Go back"
+          >
+            <ArrowLeft className="w-4 h-4" strokeWidth={1.75} />
+          </button>
+          <div>
+            <h1 className="text-2xl font-semibold tracking-tight text-white">AIT Premium</h1>
+            <p className="text-xs text-neutral-500">
+              Watch verified ads to unlock temporary passes, extra profiles, and higher daily quotas.
             </p>
-          </div>
-
-          <div className="flex items-center gap-3">
-            <button
-              type="button"
-              onClick={handleRefresh}
-              disabled={refreshing}
-              className="px-4 py-2 text-xs font-medium text-neutral-300 bg-neutral-900 hover:bg-neutral-800 border border-neutral-800 rounded-xl transition-colors inline-flex items-center gap-2"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
-              <span>Refresh Status</span>
-            </button>
           </div>
         </div>
 
-        {/* Current Active Plan Status Card */}
-        <div className="mt-8 pt-8 border-t border-neutral-800/80 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-          <div className="p-4 rounded-2xl bg-neutral-900/40 border border-neutral-800/60 space-y-1">
-            <span className="text-[11px] font-medium text-neutral-500 uppercase tracking-wider">
-              Active Tier
-            </span>
-            <div className="flex items-center gap-2 pt-0.5">
-              {isTierActive ? (
-                <>
-                  <Crown className="w-4 h-4 text-amber-400" />
-                  <span className="text-sm font-bold text-white">
-                    {activeEntitlement?.tierName}
-                  </span>
-                  <span
-                    className="text-[10px] font-bold px-1.5 py-0.5 rounded uppercase"
-                    style={{
-                      backgroundColor: `${activeEntitlement?.tierColor || '#EAB308'}20`,
-                      color: activeEntitlement?.tierColor || '#EAB308',
-                    }}
-                  >
-                    {activeEntitlement?.tierBadge}
-                  </span>
-                </>
-              ) : (
-                <>
-                  <ShieldCheck className="w-4 h-4 text-neutral-400" />
-                  <span className="text-sm font-bold text-neutral-300">Free Tier</span>
-                </>
-              )}
-            </div>
-          </div>
+        <button
+          type="button"
+          onClick={handleRefresh}
+          disabled={refreshing}
+          className="h-9 px-3.5 rounded-full border border-neutral-800 text-xs text-neutral-300 hover:text-white hover:bg-neutral-900 transition-colors inline-flex items-center gap-1.5"
+        >
+          <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
+          <span>Refresh</span>
+        </button>
+      </div>
 
-          <div className="p-4 rounded-2xl bg-neutral-900/40 border border-neutral-800/60 space-y-1">
-            <span className="text-[11px] font-medium text-neutral-500 uppercase tracking-wider">
-              Pass Validity
-            </span>
-            <div className="flex items-center gap-2 pt-0.5">
-              <Clock className="w-4 h-4 text-neutral-400" />
-              <span className="text-sm font-semibold text-white">
-                {isTierActive && activeEntitlement?.expiresAt
-                  ? formatTimeRemaining(activeEntitlement.expiresAt)
-                  : 'Always Active (Free)'}
-              </span>
-            </div>
+      {/* Current Active Plan Summary (Minimal Pure-Black Grid) */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+        <div className="p-4 rounded-2xl bg-black border border-neutral-800 space-y-1">
+          <span className="text-[11px] text-neutral-500 uppercase tracking-wider">Active Tier</span>
+          <div className="flex items-center gap-2 pt-0.5">
+            {isTierActive ? (
+              <>
+                <Sparkles className="w-4 h-4 text-white shrink-0" strokeWidth={1.75} />
+                <span className="text-sm font-medium text-white truncate">
+                  {activeEntitlement?.tierName}
+                </span>
+                <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full border border-neutral-700 text-white uppercase shrink-0">
+                  {activeEntitlement?.tierBadge}
+                </span>
+              </>
+            ) : (
+              <>
+                <ShieldCheck className="w-4 h-4 text-neutral-500 shrink-0" strokeWidth={1.75} />
+                <span className="text-sm font-medium text-neutral-300">Free Tier</span>
+              </>
+            )}
           </div>
+        </div>
 
-          <div className="p-4 rounded-2xl bg-neutral-900/40 border border-neutral-800/60 space-y-1">
-            <span className="text-[11px] font-medium text-neutral-500 uppercase tracking-wider">
-              Daily Watch Quota
+        <div className="p-4 rounded-2xl bg-black border border-neutral-800 space-y-1">
+          <span className="text-[11px] text-neutral-500 uppercase tracking-wider">Validity</span>
+          <div className="flex items-center gap-2 pt-0.5">
+            <Clock className="w-4 h-4 text-neutral-500 shrink-0" strokeWidth={1.75} />
+            <span className="text-sm font-medium text-white">
+              {isTierActive && activeEntitlement?.expiresAt
+                ? formatTimeRemaining(activeEntitlement.expiresAt)
+                : 'Standard access'}
             </span>
-            <div className="flex items-center gap-2 pt-0.5">
-              <Tv className="w-4 h-4 text-neutral-400" />
-              <span className="text-sm font-semibold text-white">
-                {entitlementData?.dailyUsage.limit === 0
-                  ? 'Unlimited'
-                  : `${entitlementData?.dailyUsage.remainingShows ?? 3} shows remaining`}
-              </span>
-            </div>
           </div>
+        </div>
 
-          <div className="p-4 rounded-2xl bg-neutral-900/40 border border-neutral-800/60 space-y-1">
-            <span className="text-[11px] font-medium text-neutral-500 uppercase tracking-wider">
-              Profile Allowance
+        <div className="p-4 rounded-2xl bg-black border border-neutral-800 space-y-1">
+          <span className="text-[11px] text-neutral-500 uppercase tracking-wider">Daily Quota</span>
+          <div className="flex items-center gap-2 pt-0.5">
+            <Tv className="w-4 h-4 text-neutral-500 shrink-0" strokeWidth={1.75} />
+            <span className="text-sm font-medium text-white font-mono-tabular">
+              {entitlementData?.dailyUsage.limit === 0
+                ? 'Unlimited'
+                : `${entitlementData?.dailyUsage.remainingShows ?? 3} shows left`}
             </span>
-            <div className="flex items-center gap-2 pt-0.5">
-              <Users className="w-4 h-4 text-neutral-400" />
-              <span className="text-sm font-semibold text-white">
-                {entitlementData?.profilesCount ?? 1} of {entitlementData?.maxProfiles ?? 1} profiles used
-              </span>
-            </div>
+          </div>
+        </div>
+
+        <div className="p-4 rounded-2xl bg-black border border-neutral-800 space-y-1">
+          <span className="text-[11px] text-neutral-500 uppercase tracking-wider">Profiles</span>
+          <div className="flex items-center gap-2 pt-0.5">
+            <Users className="w-4 h-4 text-neutral-500 shrink-0" strokeWidth={1.75} />
+            <span className="text-sm font-medium text-white font-mono-tabular">
+              {entitlementData?.profilesCount ?? 1} / {entitlementData?.maxProfiles ?? 1} used
+            </span>
           </div>
         </div>
       </div>
 
-      {/* Provider Status Alert if disabled */}
+      {/* Provider Unavailable Alert */}
       {settings && !settings.adProviderEnabled && (
-        <div className="p-4 rounded-2xl bg-amber-500/10 border border-amber-500/20 text-amber-200 text-xs flex items-center gap-3">
-          <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0" />
+        <div className="p-4 rounded-2xl bg-neutral-950 border border-neutral-800 text-neutral-300 text-xs flex items-center gap-3">
+          <AlertTriangle className="w-4 h-4 text-white shrink-0" />
           <span>
-            The Rewarded Ad Provider is currently set to offline by platform administrators. Tier unlocks are temporarily paused.
+            Rewarded ad provider is currently unavailable. Tier unlocks are temporarily paused.
           </span>
         </div>
       )}
 
-      {/* Available Tiers Grid */}
+      {/* Available Passes */}
       <div className="space-y-4">
         <div className="flex items-center justify-between">
-          <h2 className="text-xl font-bold text-white tracking-tight">Available Passes</h2>
-          <span className="text-xs text-neutral-400">
-            {tiers.length} tier{tiers.length === 1 ? '' : 's'} configured
+          <h2 className="text-base font-semibold text-white">Available Passes</h2>
+          <span className="text-xs text-neutral-500">
+            {tiers.length} {tiers.length === 1 ? 'tier' : 'tiers'}
           </span>
         </div>
 
         {loading ? (
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
             {[1, 2, 3].map((i) => (
               <div
                 key={i}
-                className="h-96 rounded-3xl bg-neutral-900/50 border border-neutral-800 animate-pulse"
+                className="h-80 rounded-2xl bg-neutral-950 border border-neutral-900 animate-pulse"
               />
             ))}
           </div>
+        ) : tiers.length === 0 ? (
+          <div className="p-8 rounded-2xl bg-black border border-neutral-800 text-center text-xs text-neutral-500">
+            No premium passes configured yet.
+          </div>
         ) : (
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
             {tiers.map((tier) => {
               const isCurrent = isTierActive && activeEntitlement?.tierId === tier.id;
               const isPending =
@@ -246,127 +234,104 @@ export const UserPremiumView: React.FC<UserPremiumViewProps> = ({
                 activeEntitlement?.pendingTierId === tier.id &&
                 (activeEntitlement.adsCompleted || 0) > 0;
               const adsWatched = isPending ? activeEntitlement.adsCompleted || 0 : 0;
-              const adsLeft = Math.max(0, tier.adsRequired - adsWatched);
 
               return (
                 <div
                   key={tier.id}
-                  className={`relative rounded-3xl p-6 sm:p-8 flex flex-col justify-between transition-all duration-300 border ${
-                    isCurrent
-                      ? 'border-amber-500/50 bg-neutral-950 shadow-lg shadow-amber-500/5'
-                      : 'border-neutral-800 bg-neutral-950/70 hover:border-neutral-700'
+                  className={`rounded-2xl p-5 flex flex-col justify-between bg-black border transition-colors ${
+                    isCurrent ? 'border-white' : 'border-neutral-800 hover:border-neutral-700'
                   }`}
                 >
-                  {isCurrent && (
-                    <div className="absolute -top-3 left-6 px-3 py-0.5 rounded-full bg-amber-500 text-black text-[10px] font-extrabold uppercase tracking-wider">
-                      Current Active Pass
-                    </div>
-                  )}
-
-                  <div className="space-y-6">
-                    {/* Header: Badge & Name */}
-                    <div className="flex items-start justify-between gap-4">
-                      <div className="space-y-1.5">
-                        <span
-                          className="inline-block text-[11px] font-black px-2.5 py-0.5 rounded-lg tracking-wider uppercase"
-                          style={{
-                            backgroundColor: `${tier.color || '#EAB308'}20`,
-                            color: tier.color || '#EAB308',
-                          }}
-                        >
-                          {tier.badge}
-                        </span>
-                        <h3 className="text-xl font-bold text-white tracking-tight">
-                          {tier.name}
-                        </h3>
+                  <div className="space-y-4">
+                    {/* Header */}
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="space-y-1">
+                        <div className="flex items-center gap-2">
+                          <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full border border-neutral-700 text-neutral-300 uppercase tracking-wider">
+                            {tier.badge}
+                          </span>
+                          {isCurrent && (
+                            <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-white text-black uppercase tracking-wider">
+                              Active
+                            </span>
+                          )}
+                        </div>
+                        <h3 className="text-base font-semibold text-white pt-1">{tier.name}</h3>
                       </div>
 
-                      <div className="text-right">
-                        <span className="text-2xl font-black text-white">
+                      <div className="text-right shrink-0">
+                        <span className="text-xl font-semibold text-white font-mono-tabular">
                           {tier.adsRequired}
                         </span>
-                        <span className="block text-[10px] text-neutral-400 uppercase font-semibold">
-                          {tier.adsRequired === 1 ? 'Ad' : 'Ads'} Required
+                        <span className="block text-[10px] text-neutral-500 uppercase">
+                          {tier.adsRequired === 1 ? 'Ad' : 'Ads'}
                         </span>
                       </div>
                     </div>
 
-                    <p className="text-xs text-neutral-400 leading-relaxed min-h-[40px]">
+                    <p className="text-xs text-neutral-400 leading-relaxed min-h-[36px]">
                       {tier.description}
                     </p>
 
-                    {/* Features List */}
-                    <div className="space-y-2.5 pt-4 border-t border-neutral-850">
-                      <div className="flex items-center gap-2.5 text-xs text-neutral-300">
-                        <Clock className="w-4 h-4 text-neutral-500" />
+                    {/* Specs */}
+                    <div className="space-y-2 pt-3 border-t border-neutral-900">
+                      <div className="flex items-center gap-2 text-xs text-neutral-300">
+                        <Clock className="w-3.5 h-3.5 text-neutral-500 shrink-0" />
                         <span>
-                          Valid for <strong>{tier.validityDuration} {tier.validityUnit}</strong>
+                          Valid for {tier.validityDuration} {tier.validityUnit}
                         </span>
                       </div>
 
-                      <div className="flex items-center gap-2.5 text-xs text-neutral-300">
-                        <Users className="w-4 h-4 text-neutral-500" />
+                      <div className="flex items-center gap-2 text-xs text-neutral-300">
+                        <Users className="w-3.5 h-3.5 text-neutral-500 shrink-0" />
+                        <span>Up to {tier.maxProfiles} profiles</span>
+                      </div>
+
+                      <div className="flex items-center gap-2 text-xs text-neutral-300">
+                        <Tv className="w-3.5 h-3.5 text-neutral-500 shrink-0" />
                         <span>
-                          Up to <strong>{tier.maxProfiles}</strong> sub-profiles
+                          {tier.dailyShowLimit === 0
+                            ? 'Unlimited daily shows'
+                            : `${tier.dailyShowLimit} shows/day`}
                         </span>
                       </div>
 
-                      <div className="flex items-center gap-2.5 text-xs text-neutral-300">
-                        <Tv className="w-4 h-4 text-neutral-500" />
+                      <div className="flex items-center gap-2 text-xs text-neutral-300">
+                        <Film className="w-3.5 h-3.5 text-neutral-500 shrink-0" />
                         <span>
-                          {tier.dailyShowLimit === 0 ? (
-                            <strong className="text-emerald-400">Unlimited daily shows</strong>
-                          ) : (
-                            <span>
-                              <strong>{tier.dailyShowLimit}</strong> shows/day quota
-                            </span>
-                          )}
-                        </span>
-                      </div>
-
-                      <div className="flex items-center gap-2.5 text-xs text-neutral-300">
-                        <Film className="w-4 h-4 text-neutral-500" />
-                        <span>
-                          {tier.accessScope === 'all' ? (
-                            'Full Catalog Access'
-                          ) : (
-                            <span>
-                              Exclusive Curated Selection ({tier.includedMediaIds.length} titles)
-                            </span>
-                          )}
+                          {tier.accessScope === 'all'
+                            ? 'Full catalog access'
+                            : `Curated access (${tier.includedMediaIds.length} titles)`}
                         </span>
                       </div>
                     </div>
 
-                    {/* Progress Bar if Partially Watched */}
+                    {/* Progress bar */}
                     {isPending && (
-                      <div className="p-3 rounded-2xl bg-neutral-900 border border-neutral-800 space-y-2">
-                        <div className="flex items-center justify-between text-[11px] text-neutral-400 font-medium">
-                          <span>Unlocking Progress</span>
-                          <span className="text-white font-bold">
-                            {adsWatched} / {tier.adsRequired} ads
+                      <div className="p-3 rounded-xl bg-neutral-950 border border-neutral-800 space-y-1.5">
+                        <div className="flex items-center justify-between text-[11px] text-neutral-400">
+                          <span>Progress</span>
+                          <span className="text-white font-mono-tabular">
+                            {adsWatched} / {tier.adsRequired}
                           </span>
                         </div>
-                        <div className="w-full h-1.5 bg-neutral-800 rounded-full overflow-hidden">
+                        <div className="w-full h-1 bg-neutral-800 rounded-full overflow-hidden">
                           <div
-                            className="h-full rounded-full transition-all duration-300"
-                            style={{
-                              width: `${(adsWatched / tier.adsRequired) * 100}%`,
-                              backgroundColor: tier.color || '#EAB308',
-                            }}
+                            className="h-full bg-white rounded-full transition-all duration-300"
+                            style={{ width: `${(adsWatched / tier.adsRequired) * 100}%` }}
                           />
                         </div>
                       </div>
                     )}
                   </div>
 
-                  {/* Action Button */}
-                  <div className="pt-6 mt-6 border-t border-neutral-850">
+                  {/* Action */}
+                  <div className="pt-5 mt-5 border-t border-neutral-900">
                     {!user ? (
                       <button
                         type="button"
                         onClick={onSignIn}
-                        className="w-full py-3 text-xs font-bold text-black bg-white hover:bg-neutral-200 rounded-2xl transition-all shadow-md"
+                        className="w-full h-10 rounded-full bg-white text-black text-xs font-medium hover:bg-neutral-200 transition-colors"
                       >
                         Sign in to Unlock
                       </button>
@@ -374,25 +339,28 @@ export const UserPremiumView: React.FC<UserPremiumViewProps> = ({
                       <button
                         type="button"
                         onClick={() => setSelectedTierForAd(tier)}
-                        className="w-full py-3 text-xs font-semibold text-neutral-300 bg-neutral-900 hover:bg-neutral-850 border border-neutral-800 rounded-2xl transition-all inline-flex items-center justify-center gap-2"
+                        disabled={settings ? !settings.adProviderEnabled : false}
+                        className="w-full h-10 rounded-full border border-neutral-800 text-xs font-medium text-white hover:bg-neutral-900 disabled:opacity-40 transition-colors inline-flex items-center justify-center gap-1.5"
                       >
                         <RefreshCw className="w-3.5 h-3.5" />
-                        <span>Extend Pass (+{tier.validityDuration} {tier.validityUnit})</span>
+                        <span>
+                          Extend (+{tier.validityDuration} {tier.validityUnit})
+                        </span>
                       </button>
                     ) : (
                       <button
                         type="button"
                         onClick={() => setSelectedTierForAd(tier)}
                         disabled={settings ? !settings.adProviderEnabled : false}
-                        className="w-full py-3 text-xs font-bold text-black bg-white hover:bg-neutral-200 disabled:bg-neutral-800 disabled:text-neutral-500 rounded-2xl transition-all shadow-md inline-flex items-center justify-center gap-2 group"
+                        className="w-full h-10 rounded-full bg-white text-black text-xs font-medium hover:bg-neutral-200 disabled:bg-neutral-900 disabled:text-neutral-500 transition-colors inline-flex items-center justify-center gap-1.5"
                       >
                         <Play className="w-3.5 h-3.5 fill-current" />
                         <span>
                           {isPending
                             ? `Watch Next Ad (${adsWatched + 1}/${tier.adsRequired})`
-                            : `Watch ${tier.adsRequired} Ad${tier.adsRequired === 1 ? '' : 's'} to Unlock`}
+                            : `Watch ${tier.adsRequired} Ad${tier.adsRequired === 1 ? '' : 's'}`}
                         </span>
-                        <ArrowRight className="w-3.5 h-3.5 transition-transform group-hover:translate-x-0.5" />
+                        <ArrowRight className="w-3.5 h-3.5" />
                       </button>
                     )}
                   </div>
@@ -403,44 +371,34 @@ export const UserPremiumView: React.FC<UserPremiumViewProps> = ({
         )}
       </div>
 
-      {/* How It Works Explainer */}
-      <div className="p-8 rounded-3xl bg-neutral-950 border border-neutral-800 space-y-6">
-        <h3 className="text-lg font-bold text-white tracking-tight">How AIT Passes Work</h3>
-
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-          <div className="space-y-2">
-            <div className="w-8 h-8 rounded-xl bg-neutral-900 border border-neutral-800 flex items-center justify-center text-xs font-bold text-white">
-              1
-            </div>
-            <h4 className="text-sm font-semibold text-white">Select a Pass</h4>
-            <p className="text-xs text-neutral-400 leading-relaxed">
-              Choose the tier that matches your viewing plans—from short cinema passes to multi-day family VIP access.
+      {/* How It Works */}
+      <div className="p-6 rounded-2xl bg-black border border-neutral-800 space-y-4">
+        <h3 className="text-sm font-semibold text-white">How AIT Passes Work</h3>
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-5 text-xs">
+          <div className="space-y-1">
+            <div className="text-neutral-500 font-mono-tabular">01</div>
+            <div className="font-medium text-white">Select a Pass</div>
+            <p className="text-neutral-400 leading-relaxed">
+              Pick a pass matching your desired duration, daily watch limit, and profile count.
             </p>
           </div>
-
-          <div className="space-y-2">
-            <div className="w-8 h-8 rounded-xl bg-neutral-900 border border-neutral-800 flex items-center justify-center text-xs font-bold text-white">
-              2
-            </div>
-            <h4 className="text-sm font-semibold text-white">Watch Verified Ads</h4>
-            <p className="text-xs text-neutral-400 leading-relaxed">
-              Each 15-second sponsor video is verified with server-side HMAC signatures. No skips or fake clicks allowed.
+          <div className="space-y-1">
+            <div className="text-neutral-500 font-mono-tabular">02</div>
+            <div className="font-medium text-white">Complete Verified Ads</div>
+            <p className="text-neutral-400 leading-relaxed">
+              Each ad session is verified server-side via HMAC signatures upon completion.
             </p>
           </div>
-
-          <div className="space-y-2">
-            <div className="w-8 h-8 rounded-xl bg-neutral-900 border border-neutral-800 flex items-center justify-center text-xs font-bold text-white">
-              3
-            </div>
-            <h4 className="text-sm font-semibold text-white">Automatic Activation</h4>
-            <p className="text-xs text-neutral-400 leading-relaxed">
-              Once the required count is fulfilled, your account is immediately granted the tier and quotas for the full duration.
+          <div className="space-y-1">
+            <div className="text-neutral-500 font-mono-tabular">03</div>
+            <div className="font-medium text-white">Instant Activation</div>
+            <p className="text-neutral-400 leading-relaxed">
+              Entitlements activate automatically once all required ads are verified.
             </p>
           </div>
         </div>
       </div>
 
-      {/* Rewarded Ad Playback Modal */}
       {selectedTierForAd && (
         <RewardedAdModal
           isOpen={Boolean(selectedTierForAd)}

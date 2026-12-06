@@ -6,8 +6,8 @@ import {
   ChevronLeft,
   ChevronRight,
   Clock,
-  Crown,
   Loader2,
+  Lock,
   Maximize2,
   Pause,
   Play,
@@ -66,12 +66,19 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
   onSaveProgress,
   onStartAudioTrack,
   onSelectEpisode,
+  onOpenPremium,
 }) => {
   const [episodes, setEpisodes] = useState<EpisodeItem[]>([]);
   const [activeEpisodeId, setActiveEpisodeId] = useState<string>(initialEpisodeId || '');
   const [probe, setProbe] = useState<StreamProbeResult | null>(null);
   const [probing, setProbing] = useState(false);
   const [mediaError, setMediaError] = useState<string | null>(null);
+  const [restrictionError, setRestrictionError] = useState<{
+    code: 'PREMIUM_REQUIRED' | 'DAILY_LIMIT_EXCEEDED';
+    message: string;
+    tierName?: string;
+  } | null>(null);
+  const [authToken, setAuthToken] = useState<string>('');
   const [buffering, setBuffering] = useState(false);
 
   // Video state
@@ -141,17 +148,25 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
   const streamPlayUrl = useMemo(() => {
     if (isJellyfin) return item.jellyfinStreamUrl || '';
     if (!effectiveStreamRef) return '';
-    return `/api/stream/play?ref=${encodeURIComponent(effectiveStreamRef)}`;
-  }, [isJellyfin, item.jellyfinStreamUrl, effectiveStreamRef]);
+    const params = new URLSearchParams({
+      ref: effectiveStreamRef,
+      mediaId: item.id,
+      category: item.category,
+    });
+    if (activeEpisode?.id) params.set('episodeId', activeEpisode.id);
+    if (authToken) params.set('token', authToken);
+    return `/api/stream/play?${params.toString()}`;
+  }, [isJellyfin, item.jellyfinStreamUrl, item.id, item.category, effectiveStreamRef, activeEpisode?.id, authToken]);
 
   const subtitleProxyUrl = useMemo(() => {
     if (!effectiveHasSubtitle || !effectiveStreamRef) return '';
     return `/api/stream/sub?ref=${encodeURIComponent(effectiveStreamRef)}`;
   }, [effectiveHasSubtitle, effectiveStreamRef]);
 
-  // Probe stream format and HTTP Range support before playback
+  // Probe stream format, premium entitlement, and HTTP Range support before playback
   useEffect(() => {
     setMediaError(null);
+    setRestrictionError(null);
     setProbe(null);
     setBuffering(false);
 
@@ -175,15 +190,55 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
 
     let cancelled = false;
     setProbing(true);
-    fetch(`/api/stream/probe?ref=${encodeURIComponent(effectiveStreamRef)}`)
-      .then(async (res) => {
-        const data = (await res.json()) as StreamProbeResult;
-        if (cancelled) return;
-        setProbe(data);
-        if (!res.ok || data.status === 'error') {
-          setMediaError(data.error || 'External media source is unavailable.');
+
+    const runProbe = async () => {
+      let token = '';
+      if (auth.currentUser) {
+        try {
+          token = await auth.currentUser.getIdToken();
+        } catch {
+          token = '';
         }
-      })
+      }
+      if (cancelled) return;
+      setAuthToken(token);
+
+      const params = new URLSearchParams({
+        ref: effectiveStreamRef,
+        mediaId: item.id,
+        category: item.category,
+      });
+      if (activeEpisode?.id) params.set('episodeId', activeEpisode.id);
+
+      const headers: Record<string, string> = {};
+      if (token) headers.Authorization = `Bearer ${token}`;
+
+      const res = await fetch(`/api/stream/probe?${params.toString()}`, { headers });
+      const data = (await res.json()) as StreamProbeResult & {
+        message?: string;
+        requiredTier?: { name?: string };
+      };
+      if (cancelled) return;
+
+      if (res.status === 403 && (data.error === 'PREMIUM_REQUIRED' || data.error === 'DAILY_LIMIT_EXCEEDED')) {
+        const msg = data.message || 'Access restricted by current tier or daily limit.';
+        setRestrictionError({
+          code: data.error,
+          message: msg,
+          tierName: data.requiredTier?.name,
+        });
+        setMediaError(msg);
+        setProbe({ status: 'error', error: msg });
+        return;
+      }
+
+      setProbe(data);
+      if (!res.ok || data.status === 'error') {
+        setMediaError(data.error || data.message || 'External media source is unavailable.');
+      }
+    };
+
+    runProbe()
       .catch(() => {
         if (!cancelled) {
           setProbe({ status: 'error', error: 'Unable to reach streaming proxy.' });
@@ -197,7 +252,7 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [effectiveStreamRef, isJellyfin, isMusic]);
+  }, [effectiveStreamRef, isJellyfin, isMusic, item.id, item.category, activeEpisode?.id]);
 
   // Hand off music tracks to persistent background audio player
   useEffect(() => {
@@ -469,11 +524,26 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
               className="w-full h-[70vh] bg-neutral-950"
             />
           ) : (
-            <div className="h-[50vh] flex flex-col items-center justify-center p-6 text-center">
-              <AlertCircle className="w-7 h-7 text-neutral-500 mb-3" strokeWidth={1.5} />
-              <p className="text-sm text-neutral-300">
+            <div className="h-[50vh] flex flex-col items-center justify-center p-6 text-center space-y-3">
+              {restrictionError ? (
+                <div className="w-11 h-11 rounded-full bg-neutral-950 border border-neutral-800 flex items-center justify-center text-white">
+                  <Lock className="w-5 h-5" />
+                </div>
+              ) : (
+                <AlertCircle className="w-7 h-7 text-neutral-500" strokeWidth={1.5} />
+              )}
+              <p className="text-sm text-neutral-300 max-w-md">
                 {mediaError || 'No valid PDF source configured.'}
               </p>
+              {restrictionError && onOpenPremium && (
+                <button
+                  type="button"
+                  onClick={onOpenPremium}
+                  className="h-10 px-5 rounded-full bg-white text-black text-xs font-medium hover:bg-neutral-200 transition-colors"
+                >
+                  Open AIT Premium
+                </button>
+              )}
             </div>
           )}
         </div>
@@ -483,9 +553,24 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
             Audio streaming is active in the bottom player bar and supports queue management and background playback.
           </p>
           {mediaError && (
-            <div className="flex items-center gap-2 text-sm text-neutral-300">
-              <AlertCircle className="w-4 h-4 text-neutral-500" />
-              <span>{mediaError}</span>
+            <div className="flex flex-wrap items-center justify-between gap-3 p-4 rounded-xl border border-neutral-800 bg-neutral-950">
+              <div className="flex items-center gap-2 text-sm text-neutral-300">
+                {restrictionError ? (
+                  <Lock className="w-4 h-4 text-white shrink-0" />
+                ) : (
+                  <AlertCircle className="w-4 h-4 text-neutral-500 shrink-0" />
+                )}
+                <span>{mediaError}</span>
+              </div>
+              {restrictionError && onOpenPremium && (
+                <button
+                  type="button"
+                  onClick={onOpenPremium}
+                  className="h-9 px-4 rounded-full bg-white text-black text-xs font-medium hover:bg-neutral-200 transition-colors"
+                >
+                  Open AIT Premium
+                </button>
+              )}
             </div>
           )}
         </div>
@@ -599,11 +684,28 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
                 )}
               </>
             ) : (
-              <div className="w-full h-full flex flex-col items-center justify-center p-6 text-center bg-black">
-                <AlertCircle className="w-7 h-7 text-neutral-500 mb-3" strokeWidth={1.5} />
+              <div className="w-full h-full flex flex-col items-center justify-center p-6 text-center bg-black space-y-3">
+                {restrictionError ? (
+                  <div className="w-11 h-11 rounded-full bg-neutral-950 border border-neutral-800 flex items-center justify-center text-white">
+                    <Lock className="w-5 h-5" />
+                  </div>
+                ) : (
+                  <AlertCircle className="w-7 h-7 text-neutral-500" strokeWidth={1.5} />
+                )}
                 <p className="text-sm text-neutral-300 max-w-md">
                   {mediaError || 'No streamable source available.'}
                 </p>
+                {restrictionError && onOpenPremium && (
+                  <button
+                    type="button"
+                    onClick={onOpenPremium}
+                    className="h-10 px-5 rounded-full bg-white text-black text-xs font-medium hover:bg-neutral-200 transition-colors"
+                  >
+                    {restrictionError.tierName
+                      ? `Unlock ${restrictionError.tierName}`
+                      : 'Open AIT Premium'}
+                  </button>
+                )}
               </div>
             )}
           </div>

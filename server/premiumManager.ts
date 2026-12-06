@@ -351,6 +351,18 @@ class PremiumManager {
     return { usage, limit, remaining };
   }
 
+  public checkDailyQuota(userId: string, mediaId: string): { allowed: boolean; error?: string } {
+    const { usage, limit } = this.getUserDailyUsage(userId);
+    const alreadyViewedToday = usage.viewedMediaIds.includes(mediaId);
+    if (limit > 0 && usage.showsCount >= limit && !alreadyViewedToday) {
+      return {
+        allowed: false,
+        error: `Daily viewing limit reached (${limit} shows/day). Upgrade tier or wait for reset at ${this.data.settings.resetHourUtc}:00 UTC.`,
+      };
+    }
+    return { allowed: true };
+  }
+
   public recordMediaPlayback(
     userId: string,
     mediaId: string,

@@ -10,7 +10,6 @@ interface MediaCardProps {
   onToggleBookmark?: (item: MediaItem) => void;
   isLocked?: boolean;
   requiredTierBadge?: string;
-  requiredTierColor?: string;
 }
 
 function CategoryGlyph({ category }: { category: MediaCategory }) {
@@ -36,7 +35,6 @@ export const MediaCard: React.FC<MediaCardProps> = ({
   onToggleBookmark,
   isLocked,
   requiredTierBadge = 'PASS',
-  requiredTierColor = '#EAB308',
 }) => {
   const [imgFailed, setImgFailed] = useState(false);
   const hasImage = Boolean(item.thumbnailUrl) && !imgFailed;
@@ -71,13 +69,7 @@ export const MediaCard: React.FC<MediaCardProps> = ({
         </button>
 
         {isLocked && (
-          <div
-            className="absolute top-2 left-2 z-10 flex items-center gap-1 px-2 py-0.5 rounded-lg bg-black/85 backdrop-blur-md border text-[10px] font-black uppercase tracking-wider"
-            style={{
-              borderColor: `${requiredTierColor}40`,
-              color: requiredTierColor,
-            }}
-          >
+          <div className="absolute top-2 left-2 z-10 flex items-center gap-1 px-2 py-0.5 rounded-full bg-black/90 border border-neutral-700 text-white text-[10px] font-semibold uppercase tracking-wider">
             <Lock className="w-3 h-3" />
             <span>{requiredTierBadge}</span>
           </div>
