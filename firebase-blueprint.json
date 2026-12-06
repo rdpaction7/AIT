@@ -170,6 +170,130 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["serverUrl", "username", "jellyfinUserId", "serverName", "connected", "updatedAt"]
+    },
+    "PremiumTier": {
+      "title": "PremiumTier",
+      "description": "Admin-configured ad-based premium tier with access scope, limits, and quotas.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "description": { "type": "string", "maxLength": 1000 },
+        "badge": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "color": { "type": "string", "maxLength": 20 },
+        "icon": { "type": "string", "maxLength": 30 },
+        "adsRequired": { "type": "number" },
+        "validityDuration": { "type": "number" },
+        "validityUnit": { "type": "string", "enum": ["hours", "days"] },
+        "validityHours": { "type": "number" },
+        "maxProfiles": { "type": "number" },
+        "dailyShowLimit": { "type": "number" },
+        "order": { "type": "number" },
+        "enabled": { "type": "boolean" },
+        "accessScope": { "type": "string", "enum": ["all", "custom"] },
+        "includedMediaIds": { "type": "array" },
+        "excludedMediaIds": { "type": "array" },
+        "includedEpisodeIds": { "type": "array" },
+        "maxMovies": { "type": "number" },
+        "maxSeries": { "type": "number" },
+        "maxEpisodes": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "name", "description", "badge", "color", "icon", "adsRequired",
+        "validityDuration", "validityUnit", "validityHours", "maxProfiles",
+        "dailyShowLimit", "order", "enabled", "accessScope", "includedMediaIds",
+        "excludedMediaIds", "includedEpisodeIds", "createdAt", "updatedAt"
+      ]
+    },
+    "PremiumGlobalSettings": {
+      "title": "PremiumGlobalSettings",
+      "description": "Global premium reset schedule, ad provider configuration, and free tier limits.",
+      "type": "object",
+      "properties": {
+        "resetHourUtc": { "type": "number" },
+        "adProviderEnabled": { "type": "boolean" },
+        "adProviderName": { "type": "string", "maxLength": 80 },
+        "adDurationSeconds": { "type": "number" },
+        "freeTierDailyShowLimit": { "type": "number" },
+        "freeTierMaxProfiles": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "resetHourUtc", "adProviderEnabled", "adProviderName",
+        "adDurationSeconds", "freeTierDailyShowLimit", "freeTierMaxProfiles", "updatedAt"
+      ]
+    },
+    "UserEntitlement": {
+      "title": "UserEntitlement",
+      "description": "User's current unlocked premium entitlement, active tier, expiration, and ad progress.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128 },
+        "tierId": { "type": "string", "maxLength": 128 },
+        "tierName": { "type": "string", "maxLength": 80 },
+        "tierBadge": { "type": "string", "maxLength": 40 },
+        "tierColor": { "type": "string", "maxLength": 20 },
+        "status": { "type": "string", "enum": ["active", "expired", "revoked"] },
+        "grantedBy": { "type": "string", "enum": ["ads", "admin", "system"] },
+        "activatedAt": { "type": "string", "format": "date-time" },
+        "expiresAt": { "type": "number" },
+        "adsCompleted": { "type": "number" },
+        "pendingTierId": { "type": "string", "maxLength": 128 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "userId", "tierId", "tierName", "tierBadge", "status",
+        "grantedBy", "expiresAt", "adsCompleted", "updatedAt"
+      ]
+    },
+    "UserDailyUsage": {
+      "title": "UserDailyUsage",
+      "description": "Record of completed viewing sessions per day for daily show quota enforcement.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128 },
+        "dateKey": { "type": "string", "maxLength": 20 },
+        "showsCount": { "type": "number" },
+        "movieCount": { "type": "number" },
+        "episodeCount": { "type": "number" },
+        "viewedMediaIds": { "type": "array" },
+        "lastResetAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "userId", "dateKey", "showsCount", "movieCount",
+        "episodeCount", "viewedMediaIds", "updatedAt"
+      ]
+    },
+    "SubProfile": {
+      "title": "SubProfile",
+      "description": "Multi-profile entry under a user account, bounded by active tier profile limit.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "avatar": { "type": "string", "maxLength": 2048 },
+        "isKids": { "type": "boolean" },
+        "isPrimary": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "avatar", "isKids", "isPrimary", "createdAt", "updatedAt"]
+    },
+    "AdSession": {
+      "title": "AdSession",
+      "description": "Rewarded ad verification session with anti-tamper nonce and proof record.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128 },
+        "tierId": { "type": "string", "maxLength": 128 },
+        "nonce": { "type": "string", "maxLength": 128 },
+        "provider": { "type": "string", "maxLength": 80 },
+        "status": { "type": "string", "enum": ["initiated", "completed", "verified", "failed"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "verifiedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "tierId", "nonce", "provider", "status", "createdAt"]
     }
   },
   "firestore": {
@@ -197,6 +321,14 @@
       "schema": { "$ref": "#/entities/HomepageConfig" },
       "description": "Homepage layout and featured configuration."
     },
+    "/premium_tiers/{tierId}": {
+      "schema": { "$ref": "#/entities/PremiumTier" },
+      "description": "Admin-configured premium tiers with ad counts, validity, profile limits, and content access rules."
+    },
+    "/premium_settings/{settingId}": {
+      "schema": { "$ref": "#/entities/PremiumGlobalSettings" },
+      "description": "Global premium reset schedule, ad provider configuration, and free tier limits."
+    },
     "/users/{userId}": {
       "schema": { "$ref": "#/entities/UserProfile" },
       "description": "User account profile and preferences."
@@ -212,6 +344,22 @@
     "/users/{userId}/integrations/{integrationId}": {
       "schema": { "$ref": "#/entities/JellyfinIntegration" },
       "description": "User external server connection metadata (e.g., Jellyfin)."
+    },
+    "/users/{userId}/entitlements/{entitlementId}": {
+      "schema": { "$ref": "#/entities/UserEntitlement" },
+      "description": "User premium entitlement state, active tier, expiration, and verified ad progress."
+    },
+    "/users/{userId}/daily_usage/{dateKey}": {
+      "schema": { "$ref": "#/entities/UserDailyUsage" },
+      "description": "User daily show watch counts reset at configured schedule."
+    },
+    "/users/{userId}/profiles/{profileId}": {
+      "schema": { "$ref": "#/entities/SubProfile" },
+      "description": "Multi-profile accounts bounded by active tier profile limit."
+    },
+    "/users/{userId}/ad_sessions/{sessionId}": {
+      "schema": { "$ref": "#/entities/AdSession" },
+      "description": "Server-verified rewarded advertisement session records."
     }
   }
 }

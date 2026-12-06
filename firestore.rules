@@ -218,6 +218,127 @@ service cloud.firestore {
       && data.updatedAt is timestamp;
     }
 
+    function isValidPremiumTier(data) {
+      return data.keys().hasAll([
+        'name', 'description', 'badge', 'color', 'icon', 'adsRequired',
+        'validityDuration', 'validityUnit', 'validityHours', 'maxProfiles',
+        'dailyShowLimit', 'order', 'enabled', 'accessScope', 'includedMediaIds',
+        'excludedMediaIds', 'includedEpisodeIds', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'name', 'description', 'badge', 'color', 'icon', 'adsRequired',
+        'validityDuration', 'validityUnit', 'validityHours', 'maxProfiles',
+        'dailyShowLimit', 'order', 'enabled', 'accessScope', 'includedMediaIds',
+        'excludedMediaIds', 'includedEpisodeIds', 'maxMovies', 'maxSeries',
+        'maxEpisodes', 'createdAt', 'updatedAt'
+      ])
+      && isValidString(data.name, 1, 80)
+      && isValidString(data.description, 0, 1000)
+      && isValidString(data.badge, 1, 40)
+      && isValidString(data.color, 0, 20)
+      && isValidString(data.icon, 0, 30)
+      && data.adsRequired is number && data.adsRequired >= 0 && data.adsRequired <= 500
+      && data.validityDuration is number && data.validityDuration >= 1 && data.validityDuration <= 1000
+      && data.validityUnit in ['hours', 'days']
+      && data.validityHours is number && data.validityHours >= 1 && data.validityHours <= 24000
+      && data.maxProfiles is number && data.maxProfiles >= 1 && data.maxProfiles <= 20
+      && data.dailyShowLimit is number && data.dailyShowLimit >= 0 && data.dailyShowLimit <= 1000
+      && data.order is number && data.order >= 0 && data.order <= 1000
+      && data.enabled is bool
+      && data.accessScope in ['all', 'custom']
+      && isValidStringList(data.includedMediaIds, 500, 128)
+      && isValidStringList(data.excludedMediaIds, 500, 128)
+      && isValidStringList(data.includedEpisodeIds, 1000, 128)
+      && (!('maxMovies' in data) || data.maxMovies == null || (data.maxMovies is number && data.maxMovies >= 0 && data.maxMovies <= 10000))
+      && (!('maxSeries' in data) || data.maxSeries == null || (data.maxSeries is number && data.maxSeries >= 0 && data.maxSeries <= 10000))
+      && (!('maxEpisodes' in data) || data.maxEpisodes == null || (data.maxEpisodes is number && data.maxEpisodes >= 0 && data.maxEpisodes <= 10000))
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidPremiumSettings(data) {
+      return data.keys().hasAll([
+        'resetHourUtc', 'adProviderEnabled', 'adProviderName',
+        'adDurationSeconds', 'freeTierDailyShowLimit', 'freeTierMaxProfiles', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'resetHourUtc', 'adProviderEnabled', 'adProviderName',
+        'adDurationSeconds', 'freeTierDailyShowLimit', 'freeTierMaxProfiles', 'updatedAt'
+      ])
+      && data.resetHourUtc is number && data.resetHourUtc >= 0 && data.resetHourUtc <= 23
+      && data.adProviderEnabled is bool
+      && isValidString(data.adProviderName, 0, 80)
+      && data.adDurationSeconds is number && data.adDurationSeconds >= 5 && data.adDurationSeconds <= 120
+      && data.freeTierDailyShowLimit is number && data.freeTierDailyShowLimit >= 0 && data.freeTierDailyShowLimit <= 50
+      && data.freeTierMaxProfiles is number && data.freeTierMaxProfiles >= 1 && data.freeTierMaxProfiles <= 5
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidUserEntitlement(data) {
+      return data.keys().hasAll([
+        'userId', 'tierId', 'tierName', 'tierBadge', 'status',
+        'grantedBy', 'expiresAt', 'adsCompleted', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'userId', 'tierId', 'tierName', 'tierBadge', 'tierColor', 'status',
+        'grantedBy', 'activatedAt', 'expiresAt', 'adsCompleted', 'pendingTierId', 'updatedAt'
+      ])
+      && isValidString(data.userId, 1, 128)
+      && isValidString(data.tierId, 1, 128)
+      && isValidString(data.tierName, 1, 80)
+      && isValidString(data.tierBadge, 0, 40)
+      && (!('tierColor' in data) || data.tierColor == null || isValidString(data.tierColor, 0, 20))
+      && data.status in ['active', 'expired', 'revoked']
+      && data.grantedBy in ['ads', 'admin', 'system']
+      && (!('activatedAt' in data) || data.activatedAt == null || data.activatedAt is timestamp)
+      && data.expiresAt is number && data.expiresAt >= 0
+      && data.adsCompleted is number && data.adsCompleted >= 0 && data.adsCompleted <= 1000
+      && (!('pendingTierId' in data) || data.pendingTierId == null || isValidString(data.pendingTierId, 0, 128))
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidDailyUsage(data) {
+      return data.keys().hasAll([
+        'userId', 'dateKey', 'showsCount', 'movieCount',
+        'episodeCount', 'viewedMediaIds', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'userId', 'dateKey', 'showsCount', 'movieCount',
+        'episodeCount', 'viewedMediaIds', 'lastResetAt', 'updatedAt'
+      ])
+      && isValidString(data.userId, 1, 128)
+      && isValidString(data.dateKey, 1, 20)
+      && data.showsCount is number && data.showsCount >= 0 && data.showsCount <= 10000
+      && data.movieCount is number && data.movieCount >= 0 && data.movieCount <= 10000
+      && data.episodeCount is number && data.episodeCount >= 0 && data.episodeCount <= 10000
+      && isValidStringList(data.viewedMediaIds, 500, 128)
+      && (!('lastResetAt' in data) || data.lastResetAt == null || data.lastResetAt is timestamp)
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidSubProfile(data) {
+      return data.keys().hasAll(['name', 'avatar', 'isKids', 'isPrimary', 'createdAt', 'updatedAt'])
+      && data.keys().hasOnly(['name', 'avatar', 'isKids', 'isPrimary', 'createdAt', 'updatedAt'])
+      && isValidString(data.name, 1, 60)
+      && isValidString(data.avatar, 0, 2048)
+      && data.isKids is bool
+      && data.isPrimary is bool
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidAdSession(data) {
+      return data.keys().hasAll(['userId', 'tierId', 'nonce', 'provider', 'status', 'createdAt'])
+      && data.keys().hasOnly(['userId', 'tierId', 'nonce', 'provider', 'status', 'createdAt', 'verifiedAt'])
+      && isValidString(data.userId, 1, 128)
+      && isValidString(data.tierId, 1, 128)
+      && isValidString(data.nonce, 1, 128)
+      && isValidString(data.provider, 0, 80)
+      && data.status in ['initiated', 'completed', 'verified', 'failed']
+      && data.createdAt is timestamp
+      && (!('verifiedAt' in data) || data.verifiedAt == null || data.verifiedAt is timestamp);
+    }
+
     // --- Collection Rules ---
 
     // Public catalog metadata (no raw provider URLs)
@@ -325,6 +446,38 @@ service cloud.firestore {
       allow delete: if isAdmin() && isValidId(configId);
     }
 
+    // Admin-configured Premium Tiers (public read for user selection)
+    match /premium_tiers/{tierId} {
+      allow get: if isValidId(tierId);
+      allow list: if true;
+      allow create: if isAdmin()
+        && isValidId(tierId)
+        && isValidPremiumTier(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isAdmin()
+        && isValidId(tierId)
+        && isValidPremiumTier(incoming())
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if isAdmin() && isValidId(tierId);
+    }
+
+    // Global Premium & Ad Settings (public read)
+    match /premium_settings/{settingId} {
+      allow get: if isValidId(settingId);
+      allow list: if true;
+      allow create: if isAdmin()
+        && isValidId(settingId)
+        && isValidPremiumSettings(incoming())
+        && incoming().updatedAt == request.time;
+      allow update: if isAdmin()
+        && isValidId(settingId)
+        && isValidPremiumSettings(incoming())
+        && incoming().updatedAt == request.time;
+      allow delete: if isAdmin() && isValidId(settingId);
+    }
+
     // PII-isolated User Profiles
     match /users/{userId} {
       allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
@@ -409,6 +562,63 @@ service cloud.firestore {
           && isValidJellyfinIntegration(incoming())
           && incoming().updatedAt == request.time;
         allow delete: if isVerified() && isValidId(userId) && isValidId(integrationId) && isOwner(userId);
+      }
+
+      // Multi-profile subcollection bounded by tier limits
+      match /profiles/{profileId} {
+        allow get: if isValidId(userId) && isValidId(profileId) && (isOwner(userId) || isAdmin());
+        allow list: if isValidId(userId) && (isOwner(userId) || isAdmin());
+        allow create: if isVerified()
+          && isValidId(userId) && isValidId(profileId)
+          && isOwner(userId)
+          && isValidSubProfile(incoming())
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isVerified()
+          && isValidId(userId) && isValidId(profileId)
+          && isOwner(userId)
+          && isValidSubProfile(incoming())
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time;
+        allow delete: if isVerified()
+          && isValidId(userId) && isValidId(profileId)
+          && isOwner(userId)
+          && existing().isPrimary == false;
+      }
+
+      // User premium entitlement state (Server/Admin managed only to prevent client tampering)
+      match /entitlements/{entitlementId} {
+        allow get: if isValidId(userId) && isValidId(entitlementId) && (isOwner(userId) || isAdmin());
+        allow list: if isValidId(userId) && (isOwner(userId) || isAdmin());
+        allow create, update: if isAdmin()
+          && isValidId(userId) && isValidId(entitlementId)
+          && isValidUserEntitlement(incoming())
+          && incoming().userId == userId
+          && incoming().updatedAt == request.time;
+        allow delete: if isAdmin() && isValidId(userId) && isValidId(entitlementId);
+      }
+
+      // Daily Show Usage records (Server/Admin managed only)
+      match /daily_usage/{dateKey} {
+        allow get: if isValidId(userId) && isValidId(dateKey) && (isOwner(userId) || isAdmin());
+        allow list: if isValidId(userId) && (isOwner(userId) || isAdmin());
+        allow create, update: if isAdmin()
+          && isValidId(userId) && isValidId(dateKey)
+          && isValidDailyUsage(incoming())
+          && incoming().userId == userId
+          && incoming().updatedAt == request.time;
+        allow delete: if isAdmin() && isValidId(userId) && isValidId(dateKey);
+      }
+
+      // Rewarded Ad Sessions (Server/Admin managed only)
+      match /ad_sessions/{sessionId} {
+        allow get: if isValidId(userId) && isValidId(sessionId) && (isOwner(userId) || isAdmin());
+        allow list: if isValidId(userId) && (isOwner(userId) || isAdmin());
+        allow create, update: if isAdmin()
+          && isValidId(userId) && isValidId(sessionId)
+          && isValidAdSession(incoming())
+          && incoming().userId == userId;
+        allow delete: if isAdmin() && isValidId(userId) && isValidId(sessionId);
       }
     }
   }

@@ -66,6 +66,7 @@ import type {
   UserProfile,
 } from '../types';
 import { CustomSelect } from './CustomSelect';
+import { AdminPremiumManager } from './AdminPremiumManager';
 
 interface AdminPanelViewProps {
   user: User | null;
@@ -77,9 +78,10 @@ interface AdminPanelViewProps {
   tmdbConfig: TmdbApiConfig;
   onBack: () => void;
   onRefreshData: () => Promise<void>;
+  initialSection?: string;
 }
 
-type AdminSection = 'overview' | 'content' | 'categories' | 'homepage' | 'sources' | 'users';
+type AdminSection = 'overview' | 'content' | 'premium' | 'categories' | 'homepage' | 'sources' | 'users';
 
 const ALL_CATEGORIES: MediaCategory[] = ['movie', 'tv_show', 'anime', 'music', 'course', 'pdf'];
 
@@ -135,8 +137,11 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
   tmdbConfig,
   onBack,
   onRefreshData,
+  initialSection,
 }) => {
-  const [section, setSection] = useState<AdminSection>('overview');
+  const [section, setSection] = useState<AdminSection>(
+    () => (initialSection as AdminSection) || 'overview'
+  );
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -688,6 +693,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
           [
             ['overview', 'Overview'],
             ['content', 'Content'],
+            ['premium', 'AIT Premium'],
             ['categories', 'Categories'],
             ['homepage', 'Homepage'],
             ['sources', 'Sources'],
@@ -1778,6 +1784,11 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
             ))
           )}
         </div>
+      )}
+
+      {/* AIT PREMIUM MANAGER */}
+      {section === 'premium' && (
+        <AdminPremiumManager catalog={catalog} />
       )}
     </div>
   );

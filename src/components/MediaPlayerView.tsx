@@ -5,6 +5,8 @@ import {
   ArrowLeft,
   ChevronLeft,
   ChevronRight,
+  Clock,
+  Crown,
   Loader2,
   Maximize2,
   Pause,
@@ -18,6 +20,7 @@ import {
 } from 'lucide-react';
 import { fetchEpisodes } from '../services/firestoreService';
 import { formatDuration } from '../lib/validators';
+import { auth } from '../lib/firebase';
 import type {
   EpisodeItem,
   MediaItem,
@@ -42,6 +45,7 @@ interface MediaPlayerViewProps {
   ) => void;
   onStartAudioTrack: (item: MediaItem, startAtSeconds?: number) => void;
   onSelectEpisode: (episodeId: string) => void;
+  onOpenPremium?: () => void;
 }
 
 const SPEED_OPTIONS = [

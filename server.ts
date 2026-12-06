@@ -6,6 +6,7 @@ import { Readable } from 'stream';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
 import { createServer as createViteServer } from 'vite';
+import { premiumManager } from './server/premiumManager.ts';
 
 dotenv.config();
 
@@ -137,6 +138,40 @@ async function verifyAdminFirebaseToken(idToken: string): Promise<{ uid: string;
     throw new Error('Admin authorization required.');
   }
   return { uid: user.localId, email: user.email };
+}
+
+async function verifyFirebaseUserToken(idToken: string): Promise<{ uid: string; email: string; isAdmin: boolean }> {
+  if (!FIREBASE_API_KEY) {
+    throw new Error('Firebase configuration missing on server.');
+  }
+  const resp = await fetch(
+    `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(FIREBASE_API_KEY)}`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ idToken }),
+    }
+  );
+  if (!resp.ok) {
+    throw new Error('Invalid authentication token.');
+  }
+  const data = (await resp.json()) as {
+    users?: Array<{ localId?: string; email?: string; emailVerified?: boolean }>;
+  };
+  const user = data.users?.[0];
+  if (!user || !user.localId) {
+    throw new Error('User not found.');
+  }
+  const email = user.email || '';
+  const isAdmin = Boolean(user.emailVerified && ADMIN_EMAILS.has(email));
+  return { uid: user.localId, email, isAdmin };
+}
+
+function extractBearerToken(req: express.Request): string {
+  const header = req.headers.authorization || '';
+  if (header.startsWith('Bearer ')) return header.slice(7).trim();
+  if (typeof req.query.token === 'string') return req.query.token.trim();
+  return '';
 }
 
 /**
@@ -294,9 +329,365 @@ async function startServer() {
     }
   });
 
+  // ==========================================
+  // --- AIT Premium & Rewarded Ad Endpoints ---
+  // ==========================================
+
+  // Public: List Available Tiers
+  app.get('/api/premium/tiers', async (req, res) => {
+    try {
+      const token = extractBearerToken(req);
+      let isAdmin = false;
+      if (token) {
+        try {
+          const user = await verifyFirebaseUserToken(token);
+          isAdmin = user.isAdmin;
+        } catch {}
+      }
+      const includeDisabled = req.query.all === 'true' && isAdmin;
+      const tiers = premiumManager.getTiers(includeDisabled);
+      res.json({ tiers });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to retrieve tiers.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  // Public: Get Global Settings
+  app.get('/api/premium/settings', (_req, res) => {
+    res.json(premiumManager.getSettings());
+  });
+
+  // User: Current Entitlement & Quotas
+  app.get('/api/premium/entitlement', async (req, res) => {
+    try {
+      const token = extractBearerToken(req);
+      if (!token) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const user = await verifyFirebaseUserToken(token);
+      const entitlement = premiumManager.getUserEntitlement(user.uid);
+      const { usage, limit, remaining } = premiumManager.getUserDailyUsage(user.uid);
+      const maxProfiles = premiumManager.getMaxProfilesForUser(user.uid);
+      const profiles = premiumManager.getUserProfiles(user.uid);
+
+      res.json({
+        entitlement,
+        dailyUsage: {
+          ...usage,
+          limit,
+          remainingShows: remaining,
+        },
+        maxProfiles,
+        profilesCount: profiles.length,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to retrieve entitlement.';
+      res.status(401).json({ error: msg });
+    }
+  });
+
+  // User: Initiate Rewarded Ad Session
+  app.post('/api/premium/ad/initiate', async (req, res) => {
+    try {
+      const token = extractBearerToken(req);
+      if (!token) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const user = await verifyFirebaseUserToken(token);
+      const { tierId } = req.body ?? {};
+      if (typeof tierId !== 'string' || !tierId.trim()) {
+        res.status(400).json({ error: 'tierId is required.' });
+        return;
+      }
+
+      const session = premiumManager.createAdSession(user.uid, tierId.trim());
+      res.json(session);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to initiate ad session.';
+      const statusCode = msg.includes('offline') ? 503 : 400;
+      res.status(statusCode).json({ error: msg });
+    }
+  });
+
+  // User: Verify Completed Rewarded Ad Session
+  app.post('/api/premium/ad/verify', async (req, res) => {
+    try {
+      const token = extractBearerToken(req);
+      if (!token) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const user = await verifyFirebaseUserToken(token);
+      const { sessionToken, elapsedSeconds = 0 } = req.body ?? {};
+      if (typeof sessionToken !== 'string' || !sessionToken.trim()) {
+        res.status(400).json({ error: 'sessionToken is required.' });
+        return;
+      }
+
+      const result = premiumManager.verifyAdSession(
+        user.uid,
+        sessionToken.trim(),
+        Number(elapsedSeconds) || 0
+      );
+
+      if (!result.success) {
+        res.status(400).json(result);
+        return;
+      }
+
+      res.json(result);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Ad verification failed.';
+      res.status(400).json({ error: msg });
+    }
+  });
+
+  // User: Multi-Profiles Management
+  app.get('/api/premium/profiles', async (req, res) => {
+    try {
+      const token = extractBearerToken(req);
+      if (!token) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const user = await verifyFirebaseUserToken(token);
+      const profiles = premiumManager.getUserProfiles(user.uid);
+      const maxProfiles = premiumManager.getMaxProfilesForUser(user.uid);
+      res.json({ profiles, maxProfiles });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to get profiles.';
+      res.status(401).json({ error: msg });
+    }
+  });
+
+  app.post('/api/premium/profiles', async (req, res) => {
+    try {
+      const token = extractBearerToken(req);
+      if (!token) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const user = await verifyFirebaseUserToken(token);
+      const { name, avatar, isKids } = req.body ?? {};
+      if (typeof name !== 'string' || !name.trim()) {
+        res.status(400).json({ error: 'Profile name is required.' });
+        return;
+      }
+
+      const result = premiumManager.addUserProfile(user.uid, {
+        name: name.trim(),
+        avatar: typeof avatar === 'string' ? avatar.trim() : undefined,
+        isKids: Boolean(isKids),
+      });
+
+      if (!result.success) {
+        res.status(403).json({ error: result.error });
+        return;
+      }
+
+      res.status(201).json(result.profile);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to add profile.';
+      res.status(400).json({ error: msg });
+    }
+  });
+
+  app.delete('/api/premium/profiles/:profileId', async (req, res) => {
+    try {
+      const token = extractBearerToken(req);
+      if (!token) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const user = await verifyFirebaseUserToken(token);
+      const result = premiumManager.deleteUserProfile(user.uid, req.params.profileId);
+      if (!result.success) {
+        res.status(400).json({ error: result.error });
+        return;
+      }
+      res.json({ success: true });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to delete profile.';
+      res.status(400).json({ error: msg });
+    }
+  });
+
+  // Admin: Tiers Management & Content Access
+  app.post('/api/premium/admin/tiers', async (req, res) => {
+    try {
+      const token = extractBearerToken(req);
+      if (!token) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      await verifyAdminFirebaseToken(token);
+      const saved = premiumManager.saveTier(req.body);
+      res.status(201).json(saved);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to create tier.';
+      res.status(msg.includes('Admin') ? 403 : 400).json({ error: msg });
+    }
+  });
+
+  app.put('/api/premium/admin/tiers/:tierId', async (req, res) => {
+    try {
+      const token = extractBearerToken(req);
+      if (!token) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      await verifyAdminFirebaseToken(token);
+      const saved = premiumManager.saveTier({ ...req.body, id: req.params.tierId });
+      res.json(saved);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to update tier.';
+      res.status(msg.includes('Admin') ? 403 : 400).json({ error: msg });
+    }
+  });
+
+  app.delete('/api/premium/admin/tiers/:tierId', async (req, res) => {
+    try {
+      const token = extractBearerToken(req);
+      if (!token) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      await verifyAdminFirebaseToken(token);
+      const deleted = premiumManager.deleteTier(req.params.tierId);
+      if (!deleted) {
+        res.status(404).json({ error: 'Tier not found.' });
+        return;
+      }
+      res.json({ success: true });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to delete tier.';
+      res.status(msg.includes('Admin') ? 403 : 400).json({ error: msg });
+    }
+  });
+
+  // Admin: Settings Update
+  app.put('/api/premium/admin/settings', async (req, res) => {
+    try {
+      const token = extractBearerToken(req);
+      if (!token) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      await verifyAdminFirebaseToken(token);
+      const updated = premiumManager.updateSettings(req.body);
+      res.json(updated);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to update settings.';
+      res.status(msg.includes('Admin') ? 403 : 400).json({ error: msg });
+    }
+  });
+
+  // Admin: Manual Grant / Revoke / Stats
+  app.post('/api/premium/admin/grant', async (req, res) => {
+    try {
+      const token = extractBearerToken(req);
+      if (!token) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      await verifyAdminFirebaseToken(token);
+      const { userId, tierId, durationHours } = req.body ?? {};
+      if (!userId || !tierId) {
+        res.status(400).json({ error: 'userId and tierId are required.' });
+        return;
+      }
+      const granted = premiumManager.grantUserEntitlement(userId, tierId, 'admin', durationHours);
+      res.json(granted);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to grant entitlement.';
+      res.status(msg.includes('Admin') ? 403 : 400).json({ error: msg });
+    }
+  });
+
+  app.post('/api/premium/admin/revoke', async (req, res) => {
+    try {
+      const token = extractBearerToken(req);
+      if (!token) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      await verifyAdminFirebaseToken(token);
+      const { userId } = req.body ?? {};
+      if (!userId) {
+        res.status(400).json({ error: 'userId is required.' });
+        return;
+      }
+      const revoked = premiumManager.revokeUserEntitlement(userId);
+      res.json({ success: revoked });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to revoke entitlement.';
+      res.status(msg.includes('Admin') ? 403 : 400).json({ error: msg });
+    }
+  });
+
+  app.get('/api/premium/admin/stats', async (req, res) => {
+    try {
+      const token = extractBearerToken(req);
+      if (!token) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      await verifyAdminFirebaseToken(token);
+      res.json(premiumManager.getAdminStats());
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to get stats.';
+      res.status(msg.includes('Admin') ? 403 : 400).json({ error: msg });
+    }
+  });
+
+  app.get('/api/premium/admin/users', async (req, res) => {
+    try {
+      const token = extractBearerToken(req);
+      if (!token) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      await verifyAdminFirebaseToken(token);
+      res.json({ entitlements: premiumManager.getAllEntitlements() });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to get users.';
+      res.status(msg.includes('Admin') ? 403 : 400).json({ error: msg });
+    }
+  });
+
   // --- Universal Streaming Engine: Probe Format & HTTP Range Support ---
   app.get('/api/stream/probe', async (req, res) => {
     const refToken = typeof req.query.ref === 'string' ? req.query.ref : '';
+    const mediaId = typeof req.query.mediaId === 'string' ? req.query.mediaId : '';
+    const category = typeof req.query.category === 'string' ? req.query.category : '';
+    const episodeId = typeof req.query.episodeId === 'string' ? req.query.episodeId : undefined;
+
+    let userUid = '';
+    const token = extractBearerToken(req);
+    if (token) {
+      try {
+        const u = await verifyFirebaseUserToken(token);
+        userUid = u.uid;
+      } catch {}
+    }
+
+    // Enforce content tier access
+    if (mediaId) {
+      const access = premiumManager.checkContentAccess(mediaId, category, episodeId, userUid);
+      if (!access.allowed) {
+        res.status(403).json({
+          status: 'error',
+          error: 'PREMIUM_REQUIRED',
+          message: access.reason || 'This title requires an active AIT Premium tier pass.',
+          requiredTier: access.requiredTier,
+        });
+        return;
+      }
+    }
+
     const sealed = unsealToken<SealedSourcePayload>(refToken);
     if (!sealed) {
       res.status(400).json({
@@ -404,6 +795,44 @@ async function startServer() {
   // --- Universal Streaming Engine: Progressive Range & HLS Proxy ---
   app.get('/api/stream/play', async (req, res) => {
     const refToken = typeof req.query.ref === 'string' ? req.query.ref : '';
+    const mediaId = typeof req.query.mediaId === 'string' ? req.query.mediaId : '';
+    const category = typeof req.query.category === 'string' ? req.query.category : '';
+    const episodeId = typeof req.query.episodeId === 'string' ? req.query.episodeId : undefined;
+
+    let userUid = '';
+    let isUserAdmin = false;
+    const token = extractBearerToken(req);
+    if (token) {
+      try {
+        const u = await verifyFirebaseUserToken(token);
+        userUid = u.uid;
+        isUserAdmin = u.isAdmin;
+      } catch {}
+    }
+
+    if (mediaId && !isUserAdmin) {
+      const access = premiumManager.checkContentAccess(mediaId, category, episodeId, userUid);
+      if (!access.allowed) {
+        res.status(403).json({
+          error: 'PREMIUM_REQUIRED',
+          message: access.reason || 'This title requires an active AIT Premium tier pass.',
+          requiredTier: access.requiredTier,
+        });
+        return;
+      }
+
+      if (userUid) {
+        const quota = premiumManager.recordMediaPlayback(userUid, mediaId, category);
+        if (!quota.allowed) {
+          res.status(403).json({
+            error: 'DAILY_LIMIT_EXCEEDED',
+            message: quota.error || 'You have reached your daily watch limit.',
+          });
+          return;
+        }
+      }
+    }
+
     const sealed = unsealToken<SealedSourcePayload>(refToken);
     if (!sealed || (!sealed.mediaUrl && !sealed.embedUrl)) {
       res.status(400).json({ error: 'Invalid or expired stream token.' });

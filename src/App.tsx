@@ -74,6 +74,7 @@ import {
   LibraryView,
   ProfileView,
 } from './components/ProfileAndLibraryViews';
+import { UserPremiumView } from './components/UserPremiumView';
 import { LegalView } from './components/LegalViews';
 
 // ============================================================================
@@ -974,6 +975,16 @@ export default function App() {
       );
     }
 
+    if (view.tab === 'premium') {
+      return (
+        <UserPremiumView
+          user={user}
+          onSignIn={handleSignIn}
+          onBack={() => switchTab('home')}
+        />
+      );
+    }
+
     if (view.tab === 'profile') {
       return (
         <ProfileView
@@ -1248,12 +1259,9 @@ export default function App() {
   const navItems: { tab: ActiveTab; label: string; icon: React.ReactNode }[] = [
     { tab: 'home', label: 'Home', icon: <Home className="w-5 h-5" strokeWidth={1.75} /> },
     { tab: 'explore', label: 'Explore', icon: <Compass className="w-5 h-5" strokeWidth={1.75} /> },
-    {
-      tab: 'bookmarks',
-      label: 'Bookmarks',
-      icon: <Bookmark className="w-5 h-5" strokeWidth={1.75} />,
-    },
+    { tab: 'bookmarks', label: 'Bookmarks', icon: <Bookmark className="w-5 h-5" strokeWidth={1.75} /> },
     { tab: 'library', label: 'Library', icon: <Library className="w-5 h-5" strokeWidth={1.75} /> },
+    { tab: 'premium', label: 'Premium', icon: <Sparkles className="w-5 h-5 text-amber-400" strokeWidth={1.75} /> },
     { tab: 'profile', label: 'Profile', icon: <UserIcon className="w-5 h-5" strokeWidth={1.75} /> },
   ];
 

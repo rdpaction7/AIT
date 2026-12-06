@@ -1,8 +1,8 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { ArrowLeft, Bookmark, BookOpen, Heart, ListMusic, Play } from 'lucide-react';
+import { ArrowLeft, Bookmark, BookOpen, Crown, Heart, ListMusic, Lock, Play } from 'lucide-react';
 import { fetchEpisodes } from '../services/firestoreService';
 import { categoryLabel, formatDuration } from '../lib/validators';
-import type { EpisodeItem, MediaItem, UserLibraryEntry } from '../types';
+import type { EpisodeItem, MediaItem, PremiumTier, UserLibraryEntry } from '../types';
 import { MediaCard } from './MediaCard';
 
 interface MediaDetailViewProps {
@@ -15,6 +15,9 @@ interface MediaDetailViewProps {
   onToggleBookmark?: (item: MediaItem) => void;
   onToggleFavorite?: (item: MediaItem) => void;
   onAddToQueue?: (item: MediaItem) => void;
+  isLocked?: boolean;
+  requiredTier?: PremiumTier;
+  onUnlockTier?: (tier: PremiumTier) => void;
 }
 
 export const MediaDetailView: React.FC<MediaDetailViewProps> = ({
@@ -27,6 +30,9 @@ export const MediaDetailView: React.FC<MediaDetailViewProps> = ({
   onToggleBookmark,
   onToggleFavorite,
   onAddToQueue,
+  isLocked,
+  requiredTier,
+  onUnlockTier,
 }) => {
   const [episodes, setEpisodes] = useState<EpisodeItem[]>([]);
   const [loadingEpisodes, setLoadingEpisodes] = useState(false);
@@ -159,6 +165,53 @@ export const MediaDetailView: React.FC<MediaDetailViewProps> = ({
                 : 'Progressive Stream'}
             </span>
           </div>
+
+          {isLocked && requiredTier && (
+            <div className="p-4 rounded-2xl bg-neutral-950 border border-neutral-800 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="flex items-center gap-3">
+                <div
+                  className="w-10 h-10 rounded-xl flex items-center justify-center shrink-0 border"
+                  style={{
+                    backgroundColor: `${requiredTier.color || '#EAB308'}15`,
+                    borderColor: `${requiredTier.color || '#EAB308'}40`,
+                    color: requiredTier.color || '#EAB308',
+                  }}
+                >
+                  <Crown className="w-5 h-5" />
+                </div>
+                <div className="space-y-0.5">
+                  <div className="flex items-center gap-2">
+                    <span className="text-sm font-bold text-white">
+                      Requires {requiredTier.name}
+                    </span>
+                    <span
+                      className="text-[10px] font-black px-1.5 py-0.2 rounded uppercase"
+                      style={{
+                        backgroundColor: `${requiredTier.color || '#EAB308'}20`,
+                        color: requiredTier.color || '#EAB308',
+                      }}
+                    >
+                      {requiredTier.badge}
+                    </span>
+                  </div>
+                  <p className="text-xs text-neutral-400">
+                    Watch {requiredTier.adsRequired} verified ads to unlock full HD playback for {requiredTier.validityDuration} {requiredTier.validityUnit}.
+                  </p>
+                </div>
+              </div>
+
+              {onUnlockTier && (
+                <button
+                  type="button"
+                  onClick={() => onUnlockTier(requiredTier)}
+                  className="px-5 py-2.5 rounded-xl text-xs font-bold text-black bg-white hover:bg-neutral-200 transition-colors shadow-md shrink-0 inline-flex items-center gap-2"
+                >
+                  <Play className="w-3.5 h-3.5 fill-current" />
+                  <span>Watch Ads to Unlock ({requiredTier.adsRequired})</span>
+                </button>
+              )}
+            </div>
+          )}
 
           <div className="flex flex-wrap items-center gap-3 pt-1">
             <button

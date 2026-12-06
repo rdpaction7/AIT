@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Bookmark, BookOpen, Film, GraduationCap, Music, Tv } from 'lucide-react';
+import { Bookmark, BookOpen, Film, GraduationCap, Lock, Music, Tv } from 'lucide-react';
 import { categoryLabel } from '../lib/validators';
 import type { MediaCategory, MediaItem, UserLibraryEntry } from '../types';
 
@@ -8,6 +8,9 @@ interface MediaCardProps {
   libraryEntry?: UserLibraryEntry;
   onSelect: (mediaId: string) => void;
   onToggleBookmark?: (item: MediaItem) => void;
+  isLocked?: boolean;
+  requiredTierBadge?: string;
+  requiredTierColor?: string;
 }
 
 function CategoryGlyph({ category }: { category: MediaCategory }) {
@@ -31,6 +34,9 @@ export const MediaCard: React.FC<MediaCardProps> = ({
   libraryEntry,
   onSelect,
   onToggleBookmark,
+  isLocked,
+  requiredTierBadge = 'PASS',
+  requiredTierColor = '#EAB308',
 }) => {
   const [imgFailed, setImgFailed] = useState(false);
   const hasImage = Boolean(item.thumbnailUrl) && !imgFailed;
@@ -63,6 +69,19 @@ export const MediaCard: React.FC<MediaCardProps> = ({
             </div>
           )}
         </button>
+
+        {isLocked && (
+          <div
+            className="absolute top-2 left-2 z-10 flex items-center gap-1 px-2 py-0.5 rounded-lg bg-black/85 backdrop-blur-md border text-[10px] font-black uppercase tracking-wider"
+            style={{
+              borderColor: `${requiredTierColor}40`,
+              color: requiredTierColor,
+            }}
+          >
+            <Lock className="w-3 h-3" />
+            <span>{requiredTierBadge}</span>
+          </div>
+        )}
 
         {onToggleBookmark && (
           <button

@@ -207,15 +207,107 @@ export interface StreamProbeResult {
   hasSubtitle?: boolean;
   embedUrl?: string;
   error?: string;
+  requiresPremium?: boolean;
+  requiredTierId?: string;
+  requiredTierName?: string;
 }
 
-export type ActiveTab = 'home' | 'explore' | 'bookmarks' | 'library' | 'profile';
+export type TierValidityUnit = 'hours' | 'days';
+export type TierAccessScope = 'all' | 'custom';
+
+export interface PremiumTier {
+  id: string;
+  name: string;
+  description: string;
+  badge: string;
+  color: string;
+  icon: string;
+  adsRequired: number;
+  validityDuration: number;
+  validityUnit: TierValidityUnit;
+  validityHours: number;
+  maxProfiles: number;
+  dailyShowLimit: number; // 0 = unlimited
+  order: number;
+  enabled: boolean;
+  accessScope: TierAccessScope;
+  includedMediaIds: string[];
+  excludedMediaIds: string[];
+  includedEpisodeIds: string[];
+  maxMovies?: number | null;
+  maxSeries?: number | null;
+  maxEpisodes?: number | null;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export type EntitlementStatus = 'active' | 'expired' | 'revoked';
+
+export interface UserEntitlement {
+  id?: string;
+  userId: string;
+  tierId: string;
+  tierName: string;
+  tierBadge: string;
+  tierColor?: string;
+  status: EntitlementStatus;
+  grantedBy: 'ads' | 'admin' | 'system';
+  activatedAt?: unknown;
+  expiresAt: number; // epoch ms
+  adsCompleted: number;
+  pendingTierId?: string;
+  updatedAt?: unknown;
+}
+
+export interface UserDailyUsage {
+  userId: string;
+  dateKey: string; // YYYY-MM-DD
+  showsCount: number;
+  movieCount: number;
+  episodeCount: number;
+  viewedMediaIds: string[];
+  lastResetAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface SubProfile {
+  id: string;
+  name: string;
+  avatar: string;
+  isKids: boolean;
+  isPrimary: boolean;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface PremiumGlobalSettings {
+  resetHourUtc: number; // 0-23
+  adProviderEnabled: boolean;
+  adProviderName: string;
+  adDurationSeconds: number;
+  freeTierDailyShowLimit: number;
+  freeTierMaxProfiles: number;
+  updatedAt?: unknown;
+}
+
+export interface AdSessionInfo {
+  sessionId: string;
+  adSessionToken: string;
+  tierId: string;
+  provider: string;
+  durationSeconds: number;
+  adsRemaining: number;
+  adsCompleted: number;
+  adsRequired: number;
+}
+
+export type ActiveTab = 'home' | 'explore' | 'bookmarks' | 'library' | 'premium' | 'profile';
 
 export type AppView =
   | { name: 'tab'; tab: ActiveTab }
   | { name: 'category'; category: MediaCategory | 'videos'; initialGenre?: string }
   | { name: 'detail'; mediaId: string }
   | { name: 'player'; mediaId: string; episodeId?: string }
-  | { name: 'admin' }
+  | { name: 'admin'; subSection?: string }
   | { name: 'privacy' }
   | { name: 'terms' };
