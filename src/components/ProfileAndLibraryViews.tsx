@@ -55,6 +55,7 @@ interface BookmarksViewProps {
   onSelectMedia: (mediaId: string) => void;
   onToggleBookmark: (item: MediaItem) => void;
   onSignIn: () => void;
+  authLoading?: boolean;
 }
 
 export const BookmarksView: React.FC<BookmarksViewProps> = ({
@@ -64,6 +65,7 @@ export const BookmarksView: React.FC<BookmarksViewProps> = ({
   onSelectMedia,
   onToggleBookmark,
   onSignIn,
+  authLoading = false,
 }) => {
   const [tab, setTab] = useState<'bookmarks' | 'favorites'>('bookmarks');
 
@@ -87,10 +89,11 @@ export const BookmarksView: React.FC<BookmarksViewProps> = ({
           </p>
           <button
             type="button"
+            disabled={authLoading}
             onClick={onSignIn}
-            className="h-11 px-6 rounded-full bg-white text-black text-sm font-medium hover:bg-neutral-200"
+            className="h-11 px-6 rounded-full bg-white text-black text-sm font-medium hover:bg-neutral-200 disabled:opacity-50"
           >
-            Sign in with Google
+            {authLoading ? 'Signing in...' : 'Sign in with Google'}
           </button>
         </div>
       </div>
@@ -165,6 +168,7 @@ interface LibraryViewProps {
   onSelectMedia: (mediaId: string) => void;
   onToggleBookmark: (item: MediaItem) => void;
   onSignIn: () => void;
+  authLoading?: boolean;
 }
 
 export const LibraryView: React.FC<LibraryViewProps> = ({
@@ -179,6 +183,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   onSelectMedia,
   onToggleBookmark,
   onSignIn,
+  authLoading = false,
 }) => {
   const [subTab, setSubTab] = useState<'continue' | 'history' | 'jellyfin'>('continue');
   const [serverUrl, setServerUrl] = useState(jellyfinConfig?.serverUrl || '');
@@ -292,10 +297,11 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
               </p>
               <button
                 type="button"
+                disabled={authLoading}
                 onClick={onSignIn}
-                className="h-11 px-6 rounded-full bg-white text-black text-sm font-medium hover:bg-neutral-200"
+                className="h-11 px-6 rounded-full bg-white text-black text-sm font-medium hover:bg-neutral-200 disabled:opacity-50"
               >
-                Sign in with Google
+                {authLoading ? 'Signing in...' : 'Sign in with Google'}
               </button>
             </div>
           ) : continueWatching.length === 0 ? (
@@ -325,10 +331,11 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
               <p className="text-sm text-neutral-400">Sign in to view your watch history.</p>
               <button
                 type="button"
+                disabled={authLoading}
                 onClick={onSignIn}
-                className="h-11 px-6 rounded-full bg-white text-black text-sm font-medium hover:bg-neutral-200"
+                className="h-11 px-6 rounded-full bg-white text-black text-sm font-medium hover:bg-neutral-200 disabled:opacity-50"
               >
-                Sign in with Google
+                {authLoading ? 'Signing in...' : 'Sign in with Google'}
               </button>
             </div>
           ) : watchHistory.length === 0 ? (
@@ -475,6 +482,7 @@ interface ProfileViewProps {
   onSignOut: () => void;
   onOpenAdmin: () => void;
   onProfileUpdated: () => Promise<void>;
+  authLoading?: boolean;
 }
 
 export const ProfileView: React.FC<ProfileViewProps> = ({
@@ -484,6 +492,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   onSignOut,
   onOpenAdmin,
   onProfileUpdated,
+  authLoading = false,
 }) => {
   const [displayName, setDisplayName] = useState(profile?.displayName || user?.displayName || '');
   const [prefs, setPrefs] = useState<UserPreferences>(
@@ -509,10 +518,11 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
           </p>
           <button
             type="button"
+            disabled={authLoading}
             onClick={onSignIn}
-            className="h-11 px-6 rounded-full bg-white text-black text-sm font-medium hover:bg-neutral-200 transition-colors"
+            className="h-11 px-6 rounded-full bg-white text-black text-sm font-medium hover:bg-neutral-200 disabled:opacity-50 transition-colors"
           >
-            Continue with Google
+            {authLoading ? 'Signing in...' : 'Continue with Google'}
           </button>
         </div>
       </div>

@@ -13,8 +13,15 @@ import {
   Tv,
   User as UserIcon,
 } from 'lucide-react';
-import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
-import { auth, googleProvider } from './lib/firebase';
+import {
+  getRedirectResult,
+  onAuthStateChanged,
+  signInWithPopup,
+  signInWithRedirect,
+  signOut,
+  type User,
+} from 'firebase/auth';
+import { auth, formatAuthError, googleProvider, popupResolver } from './lib/firebase';
 import {
   DEFAULT_HOMEPAGE_SECTIONS,
   DEFAULT_PREFERENCES,
@@ -87,9 +94,10 @@ const TOP_PILLS: { key: TopFilterPill; label: string }[] = [
 export default function App() {
   // Auth & User state
   const [authReady, setAuthReady] = useState(false);
+  const [authLoading, setAuthLoading] = useState(false);
   const [user, setUser] = useState<User | null>(null);
   const [profile, setProfile] = useState<UserProfile | null>(null);
-  const [authError, setAuthError] = useState<string | null>(null);
+  const [authError, setAuthError] = useState<{ code: string; message: string } | null>(null);
 
   // Navigation
   const [view, setView] = useState<AppView>({ name: 'tab', tab: 'home' });
@@ -189,6 +197,16 @@ export default function App() {
       setJellyfinConfig(jf);
     } catch (err) {
       console.error('Failed loading user data:', err);
+      const raw = err instanceof Error ? err.message : String(err);
+      try {
+        const parsed = JSON.parse(raw) as { error?: string };
+        setAuthError({
+          code: 'firestore/user-data',
+          message: parsed?.error ? `Signed in, but failed to load profile: ${parsed.error}` : raw,
+        });
+      } catch {
+        setAuthError({ code: 'firestore/user-data', message: raw });
+      }
     }
   }, []);
 
@@ -197,10 +215,15 @@ export default function App() {
   }, [loadCatalogData]);
 
   useEffect(() => {
+    void getRedirectResult(auth).catch((err) => {
+      setAuthError(formatAuthError(err));
+    });
+
     const unsub = onAuthStateChanged(auth, (firebaseUser) => {
       setUser(firebaseUser);
       setAuthReady(true);
       if (firebaseUser) {
+        setAuthError(null);
         void loadUserData(firebaseUser);
       } else {
         setProfile(null);
@@ -239,11 +262,30 @@ export default function App() {
   }, []);
 
   const handleSignIn = async () => {
+    if (authLoading) return;
     setAuthError(null);
+    setAuthLoading(true);
     try {
-      await signInWithPopup(auth, googleProvider);
+      await signInWithPopup(auth, googleProvider, popupResolver);
     } catch (err) {
-      setAuthError(err instanceof Error ? err.message : 'Sign-in failed.');
+      const formatted = formatAuthError(err);
+      const isFramed = typeof window !== 'undefined' && window.self !== window.top;
+      if (
+        !isFramed &&
+        (formatted.code === 'auth/popup-blocked' ||
+          formatted.code === 'auth/operation-not-supported-in-this-environment')
+      ) {
+        try {
+          await signInWithRedirect(auth, googleProvider, popupResolver);
+          return;
+        } catch (redirectErr) {
+          setAuthError(formatAuthError(redirectErr));
+          return;
+        }
+      }
+      setAuthError(formatted);
+    } finally {
+      setAuthLoading(false);
     }
   };
 
@@ -729,6 +771,7 @@ export default function App() {
           onSelectMedia={(id) => navigateTo({ name: 'detail', mediaId: id })}
           onToggleBookmark={handleToggleBookmark}
           onSignIn={handleSignIn}
+          authLoading={authLoading}
         />
       );
     }
@@ -752,6 +795,7 @@ export default function App() {
           onSelectMedia={(id) => navigateTo({ name: 'detail', mediaId: id })}
           onToggleBookmark={handleToggleBookmark}
           onSignIn={handleSignIn}
+          authLoading={authLoading}
         />
       );
     }
@@ -767,6 +811,7 @@ export default function App() {
           onProfileUpdated={async () => {
             if (user) await loadUserData(user);
           }}
+          authLoading={authLoading}
         />
       );
     }
@@ -855,11 +900,6 @@ export default function App() {
           </div>
         </div>
 
-        {authError && (
-          <div className="border border-neutral-700 rounded-xl px-4 py-3 text-xs text-neutral-200">
-            {authError}
-          </div>
-        )}
         {aiError && (
           <div className="border border-neutral-700 rounded-xl px-4 py-3 text-xs text-neutral-200">
             {aiError}
@@ -1093,10 +1133,11 @@ export default function App() {
           {authReady && !user && (
             <button
               type="button"
+              disabled={authLoading}
               onClick={handleSignIn}
-              className="h-10 px-4 rounded-full bg-white text-black text-xs font-medium hover:bg-neutral-200 transition-colors"
+              className="h-10 px-4 rounded-full bg-white text-black text-xs font-medium hover:bg-neutral-200 disabled:opacity-50 transition-colors"
             >
-              Sign in
+              {authLoading ? 'Signing in...' : 'Sign in'}
             </button>
           )}
         </aside>
@@ -1127,10 +1168,11 @@ export default function App() {
               {authReady && !user && (
                 <button
                   type="button"
+                  disabled={authLoading}
                   onClick={handleSignIn}
-                  className="h-9 px-3.5 rounded-full bg-white text-black text-xs font-medium"
+                  className="h-9 px-3.5 rounded-full bg-white text-black text-xs font-medium disabled:opacity-50"
                 >
-                  Sign in
+                  {authLoading ? 'Signing in...' : 'Sign in'}
                 </button>
               )}
             </div>
@@ -1141,6 +1183,38 @@ export default function App() {
               audioQueue.length > 0 ? 'pb-40 md:pb-24' : 'pb-24 md:pb-12'
             }`}
           >
+            {authError && (
+              <div className="mb-6 border border-neutral-700 rounded-2xl px-4 py-3.5 bg-neutral-950 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <p className="text-xs text-neutral-200 leading-relaxed">{authError.message}</p>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    disabled={authLoading}
+                    onClick={handleSignIn}
+                    className="h-8 px-3.5 rounded-full bg-white text-black text-xs font-medium hover:bg-neutral-200 disabled:opacity-50"
+                  >
+                    Retry
+                  </button>
+                  {typeof window !== 'undefined' && window.self !== window.top && (
+                    <a
+                      href={window.location.href}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="h-8 px-3.5 rounded-full border border-neutral-700 text-xs text-white hover:bg-neutral-900 inline-flex items-center"
+                    >
+                      Open in new tab
+                    </a>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setAuthError(null)}
+                    className="h-8 px-3 rounded-full text-xs text-neutral-400 hover:text-white"
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              </div>
+            )}
             {renderMainContent()}
           </main>
         </div>
