@@ -84,7 +84,9 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
   const hideControlsTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const [isPlaying, setIsPlaying] = useState(false);
-  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [isNativeFullscreen, setIsNativeFullscreen] = useState(false);
+  const [simulatedFullscreen, setSimulatedFullscreen] = useState(false);
+  const isFullscreen = isNativeFullscreen || simulatedFullscreen;
   const [controlsVisible, setControlsVisible] = useState(true);
   const [speedMenuOpen, setSpeedMenuOpen] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
@@ -95,6 +97,8 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
   const [playbackRate, setPlaybackRate] = useState(preferences.defaultPlaybackSpeed || 1);
   const [subtitlesOn, setSubtitlesOn] = useState(true);
   const [isScrubbing, setIsScrubbing] = useState(false);
+  const [scrubPreviewTime, setScrubPreviewTime] = useState<number | null>(null);
+  const [seekNotice, setSeekNotice] = useState<string | null>(null);
 
   // PDF state
   const [pdfPage, setPdfPage] = useState<number>(Math.max(1, libraryEntry?.lastPage || 1));
@@ -102,6 +106,8 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
   const pdfContainerRef = useRef<HTMLDivElement>(null);
 
   const lastSavedRef = useRef<number>(0);
+  const shouldAutoPlayOnLoadRef = useRef<boolean>(false);
+  const seekNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     setActiveEpisodeId(initialEpisodeId || '');
@@ -127,11 +133,36 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
 
   useEffect(() => {
     const onFsChange = () => {
-      setIsFullscreen(Boolean(document.fullscreenElement));
+      const active = Boolean(document.fullscreenElement);
+      setIsNativeFullscreen(active);
+      if (!active) {
+        try {
+          (screen.orientation as { unlock?: () => void })?.unlock?.();
+        } catch {}
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setSimulatedFullscreen(false);
+      }
     };
     document.addEventListener('fullscreenchange', onFsChange);
-    return () => document.removeEventListener('fullscreenchange', onFsChange);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('fullscreenchange', onFsChange);
+      window.removeEventListener('keydown', onKeyDown);
+      if (seekNoticeTimerRef.current) clearTimeout(seekNoticeTimerRef.current);
+    };
   }, []);
+
+  useEffect(() => {
+    if (!simulatedFullscreen) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => {
+      document.body.style.overflow = prevOverflow;
+    };
+  }, [simulatedFullscreen]);
 
   const activeEpisode = useMemo(
     () => episodes.find((ep) => ep.id === activeEpisodeId) || null,
@@ -410,9 +441,17 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
   const handleLoadedMetadata = () => {
     const v = videoRef.current;
     if (!v) return;
-    setDuration(Number.isFinite(v.duration) ? v.duration : 0);
+    if (Number.isFinite(v.duration) && v.duration > 0) {
+      setDuration(v.duration);
+    }
     v.playbackRate = playbackRate;
     setBuffering(false);
+
+    if (shouldAutoPlayOnLoadRef.current) {
+      shouldAutoPlayOnLoadRef.current = false;
+      void v.play().catch(() => {});
+      return;
+    }
 
     if (
       libraryEntry &&
@@ -420,7 +459,15 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
       libraryEntry.progressSeconds > 3 &&
       (!activeEpisode || libraryEntry.lastEpisodeId === activeEpisode.id)
     ) {
-      if (Number.isFinite(v.duration) && v.duration > 0 && libraryEntry.progressSeconds < v.duration - 5) {
+      const canSeekSaved =
+        probe?.rangeSupported ||
+        (v.seekable.length > 0 && libraryEntry.progressSeconds <= v.seekable.end(v.seekable.length - 1));
+      if (
+        canSeekSaved &&
+        Number.isFinite(v.duration) &&
+        v.duration > 0 &&
+        libraryEntry.progressSeconds < v.duration - 5
+      ) {
         v.currentTime = libraryEntry.progressSeconds;
         setCurrentTime(libraryEntry.progressSeconds);
       }
@@ -433,10 +480,13 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
     const now = Date.now();
     if (!force && now - lastSavedRef.current < 5000) return;
     lastSavedRef.current = now;
-    const dur =
-      Number.isFinite(v.duration) && v.duration > 0
-        ? v.duration
-        : probe?.durationSeconds || item.durationSeconds || 0;
+    const dur = probe?.transcoded
+      ? probe.durationSeconds ||
+        item.durationSeconds ||
+        (Number.isFinite(v.duration) && v.duration > 0 ? v.duration : 0)
+      : Number.isFinite(v.duration) && v.duration > 0
+      ? v.duration
+      : probe?.durationSeconds || item.durationSeconds || 0;
     onSaveProgress(
       item,
       streamOffsetSeconds + (v.currentTime || 0),
@@ -449,10 +499,18 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
   useEffect(() => {
     return () => {
       if (videoRef.current && videoRef.current.currentTime > 0) {
+        const v = videoRef.current;
+        const dur = probe?.transcoded
+          ? probe.durationSeconds ||
+            item.durationSeconds ||
+            (Number.isFinite(v.duration) ? v.duration : 0)
+          : Number.isFinite(v.duration)
+          ? v.duration
+          : probe?.durationSeconds || item.durationSeconds || 0;
         onSaveProgress(
           item,
-          videoRef.current.currentTime,
-          Number.isFinite(videoRef.current.duration) ? videoRef.current.duration : 0,
+          streamOffsetSeconds + v.currentTime,
+          dur,
           activeEpisode?.id || '',
           0
         );
@@ -472,72 +530,116 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
     }
   };
 
-  const effectiveDuration =
-    Number.isFinite(duration) && duration > 0
-      ? duration
-      : probe?.durationSeconds || item.durationSeconds || 0;
-  const displayTime = streamOffsetSeconds + currentTime;
+  const showSeekNotice = (msg: string) => {
+    setSeekNotice(msg);
+    if (seekNoticeTimerRef.current) clearTimeout(seekNoticeTimerRef.current);
+    seekNoticeTimerRef.current = setTimeout(() => setSeekNotice(null), 2600);
+  };
+
+  // On transcoded fragmented MP4 streams, browser video.duration starts at Infinity or grows per fragment;
+  // always prefer ffprobe's true movie durationSeconds when transcoded.
+  const effectiveDuration = probe?.transcoded
+    ? probe.durationSeconds ||
+      item.durationSeconds ||
+      (Number.isFinite(duration) && duration > 0 ? duration : 0)
+    : Number.isFinite(duration) && duration > 0
+    ? duration
+    : probe?.durationSeconds || item.durationSeconds || 0;
+
+  const displayTime = scrubPreviewTime !== null ? scrubPreviewTime : streamOffsetSeconds + currentTime;
+
+  const commitSeek = (targetTotalRaw: number) => {
+    const v = videoRef.current;
+    if (!v) return;
+    scheduleHideControls();
+
+    const maxD = effectiveDuration > 0 ? effectiveDuration : Number.MAX_SAFE_INTEGER;
+    const targetTotal = Math.max(0, Math.min(maxD, targetTotalRaw));
+    const localTarget = targetTotal - streamOffsetSeconds;
+    const bufMax = v.buffered.length > 0 ? v.buffered.end(v.buffered.length - 1) : 0;
+    const hasSeekable = v.seekable.length > 0;
+    const seekableStart = hasSeekable ? v.seekable.start(0) : 0;
+    const seekableEnd = hasSeekable ? v.seekable.end(v.seekable.length - 1) : 0;
+    const safeLocalMax = hasSeekable
+      ? bufMax > 0
+        ? Math.min(seekableEnd, Math.max(0, bufMax - 0.35))
+        : seekableEnd
+      : 0;
+
+    if (probe?.transcoded) {
+      if (hasSeekable && localTarget >= seekableStart && localTarget <= safeLocalMax && safeLocalMax > 0.2) {
+        v.currentTime = localTarget;
+        setCurrentTime(localTarget);
+        return;
+      }
+      if (probe.seekSupported) {
+        shouldAutoPlayOnLoadRef.current = !v.paused;
+        setBuffering(true);
+        setStreamOffsetSeconds(Math.floor(targetTotal));
+        setCurrentTime(0);
+        return;
+      }
+      showSeekNotice('This host only allows scrubbing within buffered playback.');
+      return;
+    }
+
+    // Non-transcoded progressive/HLS stream
+    if (probe?.rangeSupported || probe?.format === 'hls') {
+      v.currentTime = targetTotal;
+      setCurrentTime(targetTotal);
+      return;
+    }
+
+    if (hasSeekable && targetTotal >= seekableStart && safeLocalMax > 0.2 && targetTotal <= safeLocalMax) {
+      v.currentTime = targetTotal;
+      setCurrentTime(targetTotal);
+    } else {
+      showSeekNotice('This host only allows scrubbing within buffered playback.');
+    }
+  };
 
   const seekBy = (delta: number) => {
     const v = videoRef.current;
     if (!v) return;
-    scheduleHideControls();
-    const maxD = effectiveDuration || Number.MAX_SAFE_INTEGER;
-    const targetTotal = Math.max(0, Math.min(maxD, streamOffsetSeconds + v.currentTime + delta));
-    const localTarget = targetTotal - streamOffsetSeconds;
-    const bufMax = v.buffered.length > 0 ? v.buffered.end(v.buffered.length - 1) : 0;
-
-    if (probe?.transcoded && localTarget > bufMax + 2) {
-      if (probe.seekSupported) {
-        setStreamOffsetSeconds(Math.floor(targetTotal));
-        setCurrentTime(0);
-      }
-      return;
-    }
-    if (localTarget >= 0 && Number.isFinite(v.duration) ? localTarget <= v.duration : localTarget <= bufMax + 1) {
-      v.currentTime = localTarget;
-      setCurrentTime(localTarget);
-    }
+    const baseTime = scrubPreviewTime !== null ? scrubPreviewTime : streamOffsetSeconds + v.currentTime;
+    commitSeek(baseTime + delta);
   };
 
-  const seekToClientX = (clientX: number) => {
+  const getSeekTimeFromClientX = (clientX: number): number => {
     const track = scrubTrackRef.current;
-    const v = videoRef.current;
-    if (!track || !v || !effectiveDuration) return;
+    if (!track || !effectiveDuration) return displayTime;
     const rect = track.getBoundingClientRect();
     const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-    const targetTotal = ratio * effectiveDuration;
-    const localTarget = targetTotal - streamOffsetSeconds;
-    const bufMax = v.buffered.length > 0 ? v.buffered.end(v.buffered.length - 1) : 0;
-
-    if (probe?.transcoded) {
-      if (localTarget >= 0 && localTarget <= bufMax) {
-        v.currentTime = localTarget;
-        setCurrentTime(localTarget);
-      } else if (probe.seekSupported) {
-        setStreamOffsetSeconds(Math.floor(targetTotal));
-        setCurrentTime(0);
-      }
-      return;
-    }
-
-    v.currentTime = targetTotal;
-    setCurrentTime(targetTotal);
+    return ratio * effectiveDuration;
   };
 
   const toggleFullscreen = () => {
     const el = isPdf ? pdfContainerRef.current : containerRef.current;
-    if (!el) return;
-    if (document.fullscreenElement) {
-      void document.exitFullscreen();
-    } else if (el.requestFullscreen) {
-      void el.requestFullscreen().catch(() => {
-        const v = videoRef.current as (HTMLVideoElement & { webkitEnterFullscreen?: () => void }) | null;
-        v?.webkitEnterFullscreen?.();
-      });
+    if (isFullscreen) {
+      if (document.fullscreenElement) {
+        void document.exitFullscreen().catch(() => {});
+      }
+      setSimulatedFullscreen(false);
+      try {
+        (screen.orientation as { unlock?: () => void })?.unlock?.();
+      } catch {}
+      return;
+    }
+
+    if (el?.requestFullscreen) {
+      el.requestFullscreen()
+        .then(() => {
+          try {
+            (screen.orientation as { lock?: (o: string) => Promise<void> })
+              ?.lock?.('landscape')
+              .catch(() => {});
+          } catch {}
+        })
+        .catch(() => {
+          setSimulatedFullscreen(true);
+        });
     } else {
-      const v = videoRef.current as (HTMLVideoElement & { webkitEnterFullscreen?: () => void }) | null;
-      v?.webkitEnterFullscreen?.();
+      setSimulatedFullscreen(true);
     }
   };
 
@@ -558,7 +660,7 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
     if (!probe || probe.status !== 'ready') return 'Connecting';
     if (probe.format === 'embed') return 'External Embed';
     if (probe.transcoded) {
-      return probe.seekSupported ? 'MKV · Transcoded Seekable' : 'MKV · Live Stream';
+      return probe.seekSupported ? 'MKV · Seekable Stream' : 'MKV · Live Stream';
     }
     const fmt = (probe.format || 'stream').toUpperCase();
     return probe.rangeSupported ? `${fmt} · Seekable` : `${fmt} · Direct Stream`;
@@ -611,9 +713,15 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
       {isPdf ? (
         <div
           ref={pdfContainerRef}
-          className="border border-neutral-900 rounded-2xl overflow-hidden bg-black flex flex-col"
+          className={
+            simulatedFullscreen
+              ? 'fixed inset-0 z-[9999] bg-black w-screen h-[100dvh] flex flex-col overflow-hidden'
+              : isNativeFullscreen
+              ? 'w-full h-full bg-black flex flex-col overflow-hidden'
+              : 'border border-neutral-900 rounded-2xl overflow-hidden bg-black flex flex-col'
+          }
         >
-          <div className="flex items-center justify-between gap-2 px-3 py-2.5 border-b border-neutral-900 bg-black">
+          <div className="flex items-center justify-between gap-2 px-3 py-2.5 border-b border-neutral-900 bg-black shrink-0">
             <div className="flex items-center gap-1.5">
               <button
                 type="button"
@@ -663,7 +771,7 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
                 className="min-w-[40px] min-h-[40px] rounded-full flex items-center justify-center text-white hover:bg-neutral-900"
                 aria-label="Fullscreen PDF"
               >
-                <Maximize2 className="w-4 h-4" />
+                {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
               </button>
             </div>
           </div>
@@ -678,7 +786,7 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
               key={`${pdfPage}-${pdfZoom}`}
               src={pdfViewerUrl}
               title={effectiveTitle}
-              className="w-full h-[70vh] bg-neutral-950"
+              className={isFullscreen ? 'w-full flex-1 bg-neutral-950' : 'w-full h-[70vh] bg-neutral-950'}
             />
           ) : (
             <div className="h-[46vh] flex flex-col items-center justify-center p-6 text-center space-y-3">
@@ -751,9 +859,21 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
       ) : isEmbed && probe?.embedUrl ? (
         <div
           ref={containerRef}
-          className="border border-neutral-900 rounded-2xl overflow-hidden bg-black"
+          className={
+            simulatedFullscreen
+              ? 'fixed inset-0 z-[9999] bg-black w-screen h-[100dvh] flex flex-col overflow-hidden'
+              : isNativeFullscreen
+              ? 'w-full h-full bg-black flex flex-col overflow-hidden'
+              : 'border border-neutral-900 rounded-2xl overflow-hidden bg-black'
+          }
         >
-          <div className="relative aspect-video w-full bg-black">
+          <div
+            className={
+              isFullscreen
+                ? 'relative flex-1 w-full bg-black'
+                : 'relative aspect-video w-full bg-black'
+            }
+          >
             <iframe
               src={probe.embedUrl}
               title={effectiveTitle}
@@ -762,7 +882,7 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
               className="w-full h-full border-0"
             />
           </div>
-          <div className="flex items-center justify-between px-4 py-2.5 border-t border-neutral-900 bg-black">
+          <div className="flex items-center justify-between px-4 py-2.5 border-t border-neutral-900 bg-black shrink-0">
             <span className="text-xs text-neutral-500">External Embed Player</span>
             <button
               type="button"
@@ -778,10 +898,21 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
         <div
           ref={containerRef}
           onMouseMove={scheduleHideControls}
-          onTouchStart={scheduleHideControls}
-          className="relative rounded-2xl overflow-hidden bg-black border border-neutral-900"
+          className={
+            simulatedFullscreen
+              ? 'fixed inset-0 z-[9999] bg-black w-screen h-[100dvh] flex flex-col justify-center overflow-hidden'
+              : isNativeFullscreen
+              ? 'relative w-full h-full bg-black flex flex-col justify-center overflow-hidden'
+              : 'relative rounded-2xl overflow-hidden bg-black border border-neutral-900'
+          }
         >
-          <div className="relative aspect-video w-full bg-black">
+          <div
+            className={
+              isFullscreen
+                ? 'relative w-full h-full flex items-center justify-center bg-black'
+                : 'relative aspect-video w-full bg-black'
+            }
+          >
             {probing ? (
               <div className="w-full h-full flex flex-col items-center justify-center gap-2.5 px-6 text-center">
                 <Loader2 className="w-7 h-7 text-white animate-spin" />
@@ -808,10 +939,22 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
                     }
                   }}
                   onLoadedMetadata={handleLoadedMetadata}
+                  onDurationChange={() => {
+                    const v = videoRef.current;
+                    if (v && Number.isFinite(v.duration) && v.duration > 0) {
+                      setDuration(v.duration);
+                    }
+                  }}
                   onWaiting={() => setBuffering(true)}
                   onSeeking={() => setBuffering(true)}
                   onSeeked={() => setBuffering(false)}
-                  onCanPlay={() => setBuffering(false)}
+                  onCanPlay={() => {
+                    setBuffering(false);
+                    if (shouldAutoPlayOnLoadRef.current && videoRef.current) {
+                      shouldAutoPlayOnLoadRef.current = false;
+                      void videoRef.current.play().catch(() => {});
+                    }
+                  }}
                   onPlaying={() => {
                     setBuffering(false);
                     setIsPlaying(true);
@@ -858,7 +1001,7 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
                       );
                     }
                   }}
-                  className="w-full h-full object-contain bg-black cursor-pointer"
+                  className="w-full h-full max-h-full max-w-full object-contain bg-black cursor-pointer"
                 >
                   {subtitleProxyUrl && subtitlesOn && (
                     <track
@@ -870,6 +1013,13 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
                     />
                   )}
                 </video>
+
+                {/* Non-intrusive seek hint toast */}
+                {seekNotice && (
+                  <div className="pointer-events-none absolute top-3 left-1/2 -translate-x-1/2 z-30 px-3 py-1.5 rounded-lg bg-black/85 border border-neutral-800 text-[11px] text-neutral-200 whitespace-nowrap max-w-[90%] truncate">
+                    {seekNotice}
+                  </div>
+                )}
 
                 {/* Buffering indicator */}
                 {buffering && (
@@ -930,6 +1080,7 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
                 {/* Sleek Overlaid Bottom Control Bar (Single Line, Zero Native Sliders) */}
                 <div
                   onClick={(e) => e.stopPropagation()}
+                  onPointerDown={scheduleHideControls}
                   className={`absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/90 via-black/55 to-transparent pt-8 pb-2 px-3 sm:px-4 transition-opacity duration-200 ${
                     controlsVisible || !isPlaying || speedMenuOpen
                       ? 'opacity-100'
@@ -947,15 +1098,23 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
                     onPointerDown={(e) => {
                       e.preventDefault();
                       setIsScrubbing(true);
-                      seekToClientX(e.clientX);
-                      const onMove = (ev: PointerEvent) => seekToClientX(ev.clientX);
+                      let latestTime = getSeekTimeFromClientX(e.clientX);
+                      setScrubPreviewTime(latestTime);
+                      const onMove = (ev: PointerEvent) => {
+                        latestTime = getSeekTimeFromClientX(ev.clientX);
+                        setScrubPreviewTime(latestTime);
+                      };
                       const onUp = () => {
                         setIsScrubbing(false);
+                        setScrubPreviewTime(null);
+                        commitSeek(latestTime);
                         window.removeEventListener('pointermove', onMove);
                         window.removeEventListener('pointerup', onUp);
+                        window.removeEventListener('pointercancel', onUp);
                       };
                       window.addEventListener('pointermove', onMove);
                       window.addEventListener('pointerup', onUp);
+                      window.addEventListener('pointercancel', onUp);
                     }}
                     className="group relative h-5 flex items-center cursor-pointer touch-none"
                   >

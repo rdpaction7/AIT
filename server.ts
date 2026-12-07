@@ -260,8 +260,12 @@ async function inspectMediaWithFfprobe(targetUrl: string): Promise<FfprobeStream
       'error',
       '-user_agent',
       BROWSER_UA,
+      '-probesize',
+      '5000000',
+      '-analyzeduration',
+      '5000000',
       '-show_entries',
-      'stream=codec_type,codec_name,pix_fmt',
+      'stream=codec_type,codec_name,pix_fmt,duration',
       '-show_entries',
       'format=duration,format_name',
       '-of',
@@ -294,7 +298,12 @@ async function inspectMediaWithFfprobe(targetUrl: string): Promise<FfprobeStream
       clearTimeout(timer);
       try {
         const parsed = JSON.parse(stdout) as {
-          streams?: Array<{ codec_type?: string; codec_name?: string; pix_fmt?: string }>;
+          streams?: Array<{
+            codec_type?: string;
+            codec_name?: string;
+            pix_fmt?: string;
+            duration?: string;
+          }>;
           format?: { duration?: string; format_name?: string };
         };
         const videoStream = parsed.streams?.find((s) => s.codec_type === 'video');
@@ -303,7 +312,9 @@ async function inspectMediaWithFfprobe(targetUrl: string): Promise<FfprobeStream
         const pixFmt = (videoStream?.pix_fmt || '').toLowerCase();
         const audioCodec = (audioStream?.codec_name || '').toLowerCase();
         const formatName = (parsed.format?.format_name || '').toLowerCase();
-        const durNum = Number(parsed.format?.duration);
+        const rawDur = Number(parsed.format?.duration);
+        const streamDur = Number(videoStream?.duration);
+        const durNum = Number.isFinite(rawDur) && rawDur > 0 ? rawDur : streamDur;
         const durationSeconds = Number.isFinite(durNum) && durNum > 0 ? Math.round(durNum) : null;
 
         const browserVideoCodecs = new Set(['h264', 'vp8', 'vp9', 'av1']);
@@ -1008,7 +1019,32 @@ async function startServer() {
       }
 
       const detectedFormat = detectFormatFromHints(finalUrl, ct, cd);
-      const rangeSupported = upstream.status === 206 || acceptRanges.includes('bytes');
+      let rangeSupported = upstream.status === 206 || acceptRanges.includes('bytes');
+
+      // If HEAD succeeded without advertising Accept-Ranges, verify Range support via a fast 2.5s GET bytes=0-1 check
+      if (!rangeSupported && upstream.status === 200) {
+        const rangeCtrl = new AbortController();
+        const rangeTimer = setTimeout(() => rangeCtrl.abort(), 2500);
+        try {
+          const rangeCheck = await safeFetchWithRedirects(finalUrl, {
+            method: 'GET',
+            headers: {
+              Range: 'bytes=0-1',
+              'User-Agent': BROWSER_UA,
+            },
+            signal: rangeCtrl.signal,
+          });
+          rangeSupported =
+            rangeCheck.response.status === 206 ||
+            (rangeCheck.response.headers.get('accept-ranges') || '').toLowerCase().includes('bytes');
+          await rangeCheck.response.body?.cancel().catch(() => {});
+          rangeCtrl.abort();
+        } catch {
+          // Keep rangeSupported as false if range probe failed/timed out
+        } finally {
+          clearTimeout(rangeTimer);
+        }
+      }
 
       let totalBytes: number | null = null;
       if (contentRange) {
@@ -1018,8 +1054,12 @@ async function startServer() {
         totalBytes = Number(contentLength);
       }
 
-      // Inspect MKV / octet-stream / unknown video downloads via ffprobe so HEVC/10bit/EAC3/MKV play smoothly in all browsers
-      if (detectedFormat === 'mkv' || (detectedFormat === 'unknown' && category !== 'pdf' && category !== 'music')) {
+      // Inspect MKV / octet-stream / unknown / range-less video downloads via ffprobe
+      if (
+        detectedFormat === 'mkv' ||
+        (detectedFormat === 'unknown' && category !== 'pdf' && category !== 'music') ||
+        (detectedFormat === 'mp4' && !rangeSupported)
+      ) {
         const probeInfo = await inspectMediaWithFfprobe(finalUrl);
         if (probeInfo.needsRemux) {
           res.json({
@@ -1036,6 +1076,18 @@ async function startServer() {
           });
           return;
         }
+        res.json({
+          status: 'ready',
+          format: detectedFormat === 'unknown' ? 'mp4' : detectedFormat,
+          rangeSupported,
+          seekSupported: rangeSupported,
+          durationSeconds: probeInfo.durationSeconds,
+          forcedAttachment: cdLower.includes('attachment'),
+          contentType: inferInlineContentType(finalUrl, ct, cd),
+          totalBytes,
+          hasSubtitle: Boolean(sealed.subtitleUrl),
+        });
+        return;
       }
 
       res.json({

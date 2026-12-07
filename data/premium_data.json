@@ -77,8 +77,32 @@
     "updatedAt": "2026-12-06T13:39:09.269Z"
   },
   "entitlements": {},
-  "dailyUsage": {},
-  "profiles": {},
+  "dailyUsage": {
+    "5zEEXKkxtIYoLXYW1PfLchzoeOf2": {
+      "2026-12-07": {
+        "userId": "5zEEXKkxtIYoLXYW1PfLchzoeOf2",
+        "dateKey": "2026-12-07",
+        "showsCount": 0,
+        "movieCount": 0,
+        "episodeCount": 0,
+        "viewedMediaIds": [],
+        "updatedAt": "2026-12-07T15:07:52.296Z"
+      }
+    }
+  },
+  "profiles": {
+    "5zEEXKkxtIYoLXYW1PfLchzoeOf2": [
+      {
+        "id": "primary",
+        "name": "Main Profile",
+        "avatar": "https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=150",
+        "isKids": false,
+        "isPrimary": true,
+        "createdAt": "2026-12-07T15:07:52.297Z",
+        "updatedAt": "2026-12-07T15:07:52.297Z"
+      }
+    ]
+  },
   "adSessions": {},
   "totalAdsWatched": 0
 }
