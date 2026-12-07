@@ -29,6 +29,7 @@ import {
   Check,
 } from 'lucide-react';
 import { fetchEpisodes } from '../services/firestoreService';
+import { CustomSelect } from './CustomSelect';
 import type {
   EpisodeItem,
   MediaItem,
@@ -421,57 +422,57 @@ export const AdminPremiumManager: React.FC<AdminPremiumManagerProps> = ({ catalo
       )}
 
       {/* Sub Tabs Navigation */}
-      <div className="flex flex-wrap items-center gap-2 border-b border-neutral-800 pb-4">
+      <div className="flex items-center gap-2 overflow-x-auto no-scrollbar border-b border-neutral-800 pb-4">
         <button
           type="button"
           onClick={() => setActiveTab('tiers')}
-          className={`px-4 py-2 rounded-xl text-xs font-semibold transition-colors inline-flex items-center gap-2 ${
+          className={`px-4 py-2 rounded-full text-xs font-semibold whitespace-nowrap shrink-0 transition-colors inline-flex items-center gap-1.5 ${
             activeTab === 'tiers'
               ? 'bg-white text-black'
               : 'text-neutral-400 hover:text-white bg-neutral-900'
           }`}
         >
           <Crown className="w-3.5 h-3.5" />
-          <span>Tiers & Passes</span>
+          <span>Tiers</span>
         </button>
 
         <button
           type="button"
           onClick={() => setActiveTab('content')}
-          className={`px-4 py-2 rounded-xl text-xs font-semibold transition-colors inline-flex items-center gap-2 ${
+          className={`px-4 py-2 rounded-full text-xs font-semibold whitespace-nowrap shrink-0 transition-colors inline-flex items-center gap-1.5 ${
             activeTab === 'content'
               ? 'bg-white text-black'
               : 'text-neutral-400 hover:text-white bg-neutral-900'
           }`}
         >
           <Layers className="w-3.5 h-3.5" />
-          <span>Content Access Manager</span>
+          <span>Access</span>
         </button>
 
         <button
           type="button"
           onClick={() => setActiveTab('settings')}
-          className={`px-4 py-2 rounded-xl text-xs font-semibold transition-colors inline-flex items-center gap-2 ${
+          className={`px-4 py-2 rounded-full text-xs font-semibold whitespace-nowrap shrink-0 transition-colors inline-flex items-center gap-1.5 ${
             activeTab === 'settings'
               ? 'bg-white text-black'
               : 'text-neutral-400 hover:text-white bg-neutral-900'
           }`}
         >
           <Sliders className="w-3.5 h-3.5" />
-          <span>Global Settings</span>
+          <span>Settings</span>
         </button>
 
         <button
           type="button"
           onClick={() => setActiveTab('users')}
-          className={`px-4 py-2 rounded-xl text-xs font-semibold transition-colors inline-flex items-center gap-2 ${
+          className={`px-4 py-2 rounded-full text-xs font-semibold whitespace-nowrap shrink-0 transition-colors inline-flex items-center gap-1.5 ${
             activeTab === 'users'
               ? 'bg-white text-black'
               : 'text-neutral-400 hover:text-white bg-neutral-900'
           }`}
         >
           <UserCheck className="w-3.5 h-3.5" />
-          <span>Users & Analytics</span>
+          <span>Users</span>
         </button>
       </div>
 
@@ -654,19 +655,29 @@ export const AdminPremiumManager: React.FC<AdminPremiumManagerProps> = ({ catalo
               <label className="text-[11px] font-medium text-neutral-400 uppercase tracking-wider">
                 Access Mode
               </label>
-              <select
+              <CustomSelect
                 value={includedIds.length > 0 || includedEpIds.length > 0 ? 'custom' : 'all'}
-                onChange={(e) => {
-                  if (e.target.value === 'all') {
+                onChange={(val) => {
+                  if (val === 'all') {
                     setIncludedIds([]);
                     setIncludedEpIds([]);
                   }
                 }}
-                className="w-full h-9 px-3 text-xs bg-neutral-900 border border-neutral-800 rounded-xl text-white focus:outline-none"
-              >
-                <option value="all">Full Catalog (All titles accessible)</option>
-                <option value="custom">Custom Assigned Selection Only</option>
-              </select>
+                options={[
+                  {
+                    value: 'all',
+                    label: 'Full Catalog',
+                    description: 'All titles accessible',
+                  },
+                  {
+                    value: 'custom',
+                    label: 'Custom Selection',
+                    description: 'Assigned titles only',
+                  },
+                ]}
+                variant="sm"
+                ariaLabel="Access Mode"
+              />
             </div>
 
             <div className="space-y-1">
@@ -732,18 +743,21 @@ export const AdminPremiumManager: React.FC<AdminPremiumManagerProps> = ({ catalo
                 />
               </div>
 
-              <select
+              <CustomSelect
                 value={contentCategoryFilter}
-                onChange={(e) => setContentCategoryFilter(e.target.value)}
-                className="h-9 px-3 text-xs bg-neutral-950 border border-neutral-800 rounded-xl text-white focus:outline-none"
-              >
-                <option value="all">All Categories</option>
-                <option value="movie">Movies</option>
-                <option value="tv_show">TV Shows</option>
-                <option value="anime">Anime</option>
-                <option value="course">Courses</option>
-                <option value="music">Music</option>
-              </select>
+                onChange={setContentCategoryFilter}
+                options={[
+                  { value: 'all', label: 'All Categories' },
+                  { value: 'movie', label: 'Movies' },
+                  { value: 'tv_show', label: 'TV Shows' },
+                  { value: 'anime', label: 'Anime' },
+                  { value: 'course', label: 'Courses' },
+                  { value: 'music', label: 'Music' },
+                ]}
+                variant="sm"
+                ariaLabel="Category Filter"
+                className="w-36 sm:w-44 shrink-0"
+              />
             </div>
 
             <div className="flex items-center gap-2">
@@ -1129,18 +1143,18 @@ export const AdminPremiumManager: React.FC<AdminPremiumManagerProps> = ({ catalo
                 className="h-10 px-3 text-xs bg-neutral-900 border border-neutral-800 rounded-xl text-white focus:outline-none"
               />
 
-              <select
+              <CustomSelect
                 value={grantTierId}
-                onChange={(e) => setGrantTierId(e.target.value)}
-                className="h-10 px-3 text-xs bg-neutral-900 border border-neutral-800 rounded-xl text-white focus:outline-none"
-              >
-                <option value="">Select Tier to Grant...</option>
-                {tiers.map((t) => (
-                  <option key={t.id} value={t.id}>
-                    {t.name} ({t.validityDuration} {t.validityUnit})
-                  </option>
-                ))}
-              </select>
+                onChange={setGrantTierId}
+                placeholder="Select Tier to Grant..."
+                options={tiers.map((t) => ({
+                  value: t.id,
+                  label: t.name,
+                  description: `${t.validityDuration} ${t.validityUnit} · ${t.maxProfiles} profiles`,
+                }))}
+                variant="md-box"
+                ariaLabel="Select Tier to Grant"
+              />
 
               <div className="flex items-center gap-2">
                 <input
@@ -1297,17 +1311,28 @@ export const AdminPremiumManager: React.FC<AdminPremiumManagerProps> = ({ catalo
 
                 <div className="space-y-1.5">
                   <label className="text-neutral-400 uppercase font-semibold">Icon</label>
-                  <select
+                  <CustomSelect
                     value={editingTier.icon || 'Crown'}
-                    onChange={(e) => setEditingTier({ ...editingTier, icon: e.target.value })}
-                    className="w-full h-10 px-3 bg-neutral-900 border border-neutral-800 rounded-xl text-white focus:outline-none"
-                  >
-                    {ICON_OPTIONS.map((ico) => (
-                      <option key={ico} value={ico}>
-                        {ico}
-                      </option>
-                    ))}
-                  </select>
+                    onChange={(val) => setEditingTier({ ...editingTier, icon: val })}
+                    options={ICON_OPTIONS.map((ico) => ({
+                      value: ico,
+                      label: ico,
+                      icon:
+                        ico === 'Crown' ? (
+                          <Crown className="w-3.5 h-3.5" />
+                        ) : ico === 'Sparkles' ? (
+                          <Sparkles className="w-3.5 h-3.5" />
+                        ) : ico === 'Film' ? (
+                          <Film className="w-3.5 h-3.5" />
+                        ) : ico === 'Star' ? (
+                          <Star className="w-3.5 h-3.5" />
+                        ) : (
+                          <Zap className="w-3.5 h-3.5" />
+                        ),
+                    }))}
+                    variant="md-box"
+                    ariaLabel="Tier Icon"
+                  />
                 </div>
               </div>
 
@@ -1342,19 +1367,21 @@ export const AdminPremiumManager: React.FC<AdminPremiumManagerProps> = ({ catalo
 
                 <div className="space-y-1.5">
                   <label className="text-neutral-400 uppercase font-semibold">Duration Unit</label>
-                  <select
+                  <CustomSelect
                     value={editingTier.validityUnit || 'days'}
-                    onChange={(e) =>
+                    onChange={(val) =>
                       setEditingTier({
                         ...editingTier,
-                        validityUnit: e.target.value as 'hours' | 'days',
+                        validityUnit: val as 'hours' | 'days',
                       })
                     }
-                    className="w-full h-10 px-3 bg-neutral-900 border border-neutral-800 rounded-xl text-white focus:outline-none"
-                  >
-                    <option value="hours">Hours</option>
-                    <option value="days">Days</option>
-                  </select>
+                    options={[
+                      { value: 'hours', label: 'Hours' },
+                      { value: 'days', label: 'Days' },
+                    ]}
+                    variant="md-box"
+                    ariaLabel="Duration Unit"
+                  />
                 </div>
               </div>
 

@@ -1,6 +1,8 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowLeft,
+  Check,
+  Copy,
   DownloadCloud,
   Edit3,
   Film,
@@ -30,7 +32,6 @@ import {
   saveHomepageConfig,
   saveMediaItem,
   syncGenreCategories,
-  updateUserStatusAdmin,
   uploadPosterImage,
 } from '../services/firestoreService';
 import {
@@ -209,6 +210,24 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
   // Users
   const [usersList, setUsersList] = useState<UserProfile[]>([]);
   const [loadingUsers, setLoadingUsers] = useState(false);
+  const [copiedUid, setCopiedUid] = useState<string | null>(null);
+
+  const handleCopyUid = async (uid: string) => {
+    try {
+      await navigator.clipboard.writeText(uid);
+    } catch {
+      const textarea = document.createElement('textarea');
+      textarea.value = uid;
+      textarea.style.position = 'fixed';
+      textarea.style.opacity = '0';
+      document.body.appendChild(textarea);
+      textarea.select();
+      document.execCommand('copy');
+      document.body.removeChild(textarea);
+    }
+    setCopiedUid(uid);
+    setTimeout(() => setCopiedUid((prev) => (prev === uid ? null : prev)), 1800);
+  };
 
   const authorized = isVerifiedAdminEmail(user);
 
@@ -1761,27 +1780,52 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
           ) : usersList.length === 0 ? (
             <div className="p-6 text-sm text-neutral-500">No users registered yet.</div>
           ) : (
-            usersList.map((u) => (
-              <div key={u.uid} className="px-4 py-3 flex items-center justify-between gap-3">
-                <div className="min-w-0">
-                  <div className="text-sm text-white truncate">{u.displayName || u.email}</div>
-                  <div className="text-xs text-neutral-500 truncate">
-                    {u.email} · {u.status}
+            usersList.map((u) => {
+              const isCopied = copiedUid === u.uid;
+              return (
+                <div
+                  key={u.uid}
+                  className="p-4 flex flex-col md:flex-row md:items-center md:justify-between gap-3"
+                >
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="text-sm font-medium text-white break-words">
+                      {u.displayName || u.email || 'Unnamed User'}
+                    </div>
+                    {u.displayName && u.email && (
+                      <div className="text-xs text-neutral-400 break-all">{u.email}</div>
+                    )}
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2.5 px-3 py-1.5 rounded-xl bg-neutral-950 border border-neutral-800 shrink-0 max-w-full">
+                    <span className="font-mono text-[11px] sm:text-xs text-neutral-300 break-all select-all">
+                      {u.uid}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => handleCopyUid(u.uid)}
+                      aria-label={`Copy UID for ${u.displayName || u.email || u.uid}`}
+                      className={`h-7 px-2.5 rounded-lg border text-xs flex items-center gap-1.5 shrink-0 transition-colors ${
+                        isCopied
+                          ? 'bg-white text-black border-white font-medium'
+                          : 'border-neutral-800 text-white hover:bg-neutral-900'
+                      }`}
+                    >
+                      {isCopied ? (
+                        <>
+                          <Check className="w-3.5 h-3.5" />
+                          <span>Copied</span>
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="w-3.5 h-3.5" />
+                          <span>Copy</span>
+                        </>
+                      )}
+                    </button>
                   </div>
                 </div>
-                <button
-                  type="button"
-                  onClick={async () => {
-                    const nextStatus = u.status === 'active' ? 'suspended' : 'active';
-                    await updateUserStatusAdmin(u.uid, nextStatus);
-                    setUsersList(await fetchAllUsersAdmin());
-                  }}
-                  className="h-8 px-3 rounded-full border border-neutral-800 text-xs text-white hover:bg-neutral-900 shrink-0"
-                >
-                  {u.status === 'active' ? 'Suspend' : 'Activate'}
-                </button>
-              </div>
-            ))
+              );
+            })
           )}
         </div>
       )}
