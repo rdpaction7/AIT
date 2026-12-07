@@ -20,6 +20,7 @@
         "viewCount": { "type": "number" },
         "tmdbId": { "type": "number" },
         "tmdbMediaType": { "type": "string", "enum": ["", "movie", "tv"] },
+        "imdbId": { "type": "string", "maxLength": 32 },
         "createdBy": { "type": "string", "maxLength": 128 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }

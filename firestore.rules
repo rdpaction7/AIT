@@ -64,7 +64,7 @@ service cloud.firestore {
         'title', 'description', 'category', 'genres', 'releaseYear',
         'thumbnailUrl', 'sourceType', 'streamRef', 'hasSubtitle',
         'durationSeconds', 'authorOrCreator', 'featured', 'viewCount',
-        'tmdbId', 'tmdbMediaType',
+        'tmdbId', 'tmdbMediaType', 'imdbId',
         'createdBy', 'createdAt', 'updatedAt'
       ])
       && isValidString(data.title, 1, 200)
@@ -79,6 +79,7 @@ service cloud.firestore {
       && (!('durationSeconds' in data) || data.durationSeconds == null || (data.durationSeconds is number && data.durationSeconds >= 0 && data.durationSeconds <= 864000))
       && (!('tmdbId' in data) || data.tmdbId == null || (data.tmdbId is number && data.tmdbId >= 1 && data.tmdbId <= 999999999))
       && (!('tmdbMediaType' in data) || data.tmdbMediaType == null || data.tmdbMediaType in ['', 'movie', 'tv'])
+      && (!('imdbId' in data) || data.imdbId == null || isValidString(data.imdbId, 0, 32))
       && isValidString(data.authorOrCreator, 0, 200)
       && data.featured is bool
       && data.viewCount is number && data.viewCount >= 0
@@ -134,7 +135,7 @@ service cloud.firestore {
       && data.keys().hasOnly(['name', 'baseUrl', 'sourceKind', 'enabled', 'notes', 'createdAt', 'updatedAt'])
       && isValidString(data.name, 1, 120)
       && isValidString(data.baseUrl, 1, 500)
-      && data.sourceKind in ['embed', 'direct_video', 'audio', 'pdf', 'jellyfin', 'provider', 'tmdb_embed']
+      && data.sourceKind in ['embed', 'direct_video', 'audio', 'pdf', 'jellyfin', 'provider', 'tmdb_embed', 'omdb_embed']
       && data.enabled is bool
       && isValidString(data.notes, 0, 500)
       && data.createdAt is timestamp

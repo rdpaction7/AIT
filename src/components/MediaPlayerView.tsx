@@ -1,16 +1,18 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Hls from 'hls.js';
 import {
   AlertCircle,
   ArrowLeft,
   ChevronLeft,
   ChevronRight,
-  Clock,
   Loader2,
   Lock,
   Maximize2,
+  Minimize2,
   Pause,
   Play,
+  RotateCcw,
+  RotateCw,
   SkipForward,
   Subtitles,
   Volume2,
@@ -19,7 +21,7 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import { fetchEpisodes } from '../services/firestoreService';
-import { formatDuration } from '../lib/validators';
+import { categoryLabel, formatDuration } from '../lib/validators';
 import { auth } from '../lib/firebase';
 import type {
   EpisodeItem,
@@ -28,7 +30,6 @@ import type {
   UserLibraryEntry,
   UserPreferences,
 } from '../types';
-import { CustomSelect } from './CustomSelect';
 
 interface MediaPlayerViewProps {
   item: MediaItem;
@@ -48,14 +49,7 @@ interface MediaPlayerViewProps {
   onOpenPremium?: () => void;
 }
 
-const SPEED_OPTIONS = [
-  { value: '0.5', label: '0.5x' },
-  { value: '0.75', label: '0.75x' },
-  { value: '1', label: '1x' },
-  { value: '1.25', label: '1.25x' },
-  { value: '1.5', label: '1.5x' },
-  { value: '2', label: '2x' },
-];
+const SPEED_VALUES = [0.5, 0.75, 1, 1.25, 1.5, 2];
 
 export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
   item,
@@ -72,6 +66,7 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
   const [activeEpisodeId, setActiveEpisodeId] = useState<string>(initialEpisodeId || '');
   const [probe, setProbe] = useState<StreamProbeResult | null>(null);
   const [probing, setProbing] = useState(false);
+  const [probeNonce, setProbeNonce] = useState(0);
   const [mediaError, setMediaError] = useState<string | null>(null);
   const [restrictionError, setRestrictionError] = useState<{
     code: 'PREMIUM_REQUIRED' | 'DAILY_LIMIT_EXCEEDED';
@@ -85,7 +80,13 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
   const containerRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const hlsRef = useRef<Hls | null>(null);
+  const scrubTrackRef = useRef<HTMLDivElement>(null);
+  const hideControlsTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
   const [isPlaying, setIsPlaying] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [controlsVisible, setControlsVisible] = useState(true);
+  const [speedMenuOpen, setSpeedMenuOpen] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [bufferedEnd, setBufferedEnd] = useState(0);
   const [duration, setDuration] = useState(0);
@@ -93,6 +94,7 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
   const [muted, setMuted] = useState(false);
   const [playbackRate, setPlaybackRate] = useState(preferences.defaultPlaybackSpeed || 1);
   const [subtitlesOn, setSubtitlesOn] = useState(true);
+  const [isScrubbing, setIsScrubbing] = useState(false);
 
   // PDF state
   const [pdfPage, setPdfPage] = useState<number>(Math.max(1, libraryEntry?.lastPage || 1));
@@ -123,6 +125,14 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
     };
   }, [item.id]);
 
+  useEffect(() => {
+    const onFsChange = () => {
+      setIsFullscreen(Boolean(document.fullscreenElement));
+    };
+    document.addEventListener('fullscreenchange', onFsChange);
+    return () => document.removeEventListener('fullscreenchange', onFsChange);
+  }, []);
+
   const activeEpisode = useMemo(
     () => episodes.find((ep) => ep.id === activeEpisodeId) || null,
     [episodes, activeEpisodeId]
@@ -138,7 +148,7 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
   const effectiveStreamRef = activeEpisode?.streamRef || item.streamRef;
   const effectiveHasSubtitle = activeEpisode ? activeEpisode.hasSubtitle : item.hasSubtitle;
   const effectiveTitle = activeEpisode
-    ? `${item.title} — S${activeEpisode.seasonNumber}E${activeEpisode.episodeNumber}: ${activeEpisode.title}`
+    ? `${item.title} — S${activeEpisode.seasonNumber}·E${activeEpisode.episodeNumber}: ${activeEpisode.title}`
     : item.title;
 
   const isPdf = item.category === 'pdf' || effectiveSourceType === 'pdf';
@@ -169,6 +179,10 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
     setRestrictionError(null);
     setProbe(null);
     setBuffering(false);
+    setIsPlaying(false);
+    setCurrentTime(0);
+    setBufferedEnd(0);
+    setDuration(0);
 
     if (isJellyfin) {
       setProbe({
@@ -191,7 +205,7 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
     let cancelled = false;
     setProbing(true);
 
-    const runProbe = async () => {
+    const runProbeAttempt = async (attempt = 0): Promise<void> => {
       let token = '';
       if (auth.currentUser) {
         try {
@@ -213,12 +227,40 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
       const headers: Record<string, string> = {};
       if (token) headers.Authorization = `Bearer ${token}`;
 
-      const res = await fetch(`/api/stream/probe?${params.toString()}`, { headers });
-      const data = (await res.json()) as StreamProbeResult & {
+      let res: Response;
+      try {
+        res = await fetch(`/api/stream/probe?${params.toString()}`, { headers });
+      } catch (networkErr) {
+        if (attempt < 1 && !cancelled) {
+          await new Promise((r) => setTimeout(r, 700));
+          return runProbeAttempt(attempt + 1);
+        }
+        throw networkErr;
+      }
+
+      if (cancelled) return;
+
+      const rawText = await res.text();
+      let data: (StreamProbeResult & {
         message?: string;
         requiredTier?: { name?: string };
-      };
-      if (cancelled) return;
+      }) | null = null;
+      try {
+        data = JSON.parse(rawText);
+      } catch {
+        data = null;
+      }
+
+      if (!data) {
+        if (res.status >= 502 && attempt < 1 && !cancelled) {
+          await new Promise((r) => setTimeout(r, 700));
+          return runProbeAttempt(attempt + 1);
+        }
+        const msg = `Streaming proxy returned an unexpected response (HTTP ${res.status}).`;
+        setProbe({ status: 'error', error: msg });
+        setMediaError(msg);
+        return;
+      }
 
       if (res.status === 403 && (data.error === 'PREMIUM_REQUIRED' || data.error === 'DAILY_LIMIT_EXCEEDED')) {
         const msg = data.message || 'Access restricted by current tier or daily limit.';
@@ -238,11 +280,11 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
       }
     };
 
-    runProbe()
+    runProbeAttempt(0)
       .catch(() => {
         if (!cancelled) {
           setProbe({ status: 'error', error: 'Unable to reach streaming proxy.' });
-          setMediaError('Unable to reach streaming proxy.');
+          setMediaError('Unable to reach streaming proxy. Check server connection and retry.');
         }
       })
       .finally(() => {
@@ -252,7 +294,7 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [effectiveStreamRef, isJellyfin, isMusic, item.id, item.category, activeEpisode?.id]);
+  }, [effectiveStreamRef, isJellyfin, isMusic, item.id, item.category, activeEpisode?.id, probeNonce]);
 
   // Hand off music tracks to persistent background audio player
   useEffect(() => {
@@ -320,6 +362,34 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
     };
   }, [probe, streamPlayUrl, isPdf, isMusic]);
 
+  const scheduleHideControls = useCallback(() => {
+    if (hideControlsTimerRef.current) {
+      clearTimeout(hideControlsTimerRef.current);
+      hideControlsTimerRef.current = null;
+    }
+    setControlsVisible(true);
+    if (isPlaying && !speedMenuOpen && !isScrubbing) {
+      hideControlsTimerRef.current = setTimeout(() => {
+        setControlsVisible(false);
+      }, 2800);
+    }
+  }, [isPlaying, speedMenuOpen, isScrubbing]);
+
+  useEffect(() => {
+    if (!isPlaying || speedMenuOpen || isScrubbing) {
+      if (hideControlsTimerRef.current) {
+        clearTimeout(hideControlsTimerRef.current);
+        hideControlsTimerRef.current = null;
+      }
+      setControlsVisible(true);
+    } else {
+      scheduleHideControls();
+    }
+    return () => {
+      if (hideControlsTimerRef.current) clearTimeout(hideControlsTimerRef.current);
+    };
+  }, [isPlaying, speedMenuOpen, isScrubbing, scheduleHideControls]);
+
   const handleLoadedMetadata = () => {
     const v = videoRef.current;
     if (!v) return;
@@ -372,6 +442,7 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
   const togglePlay = () => {
     const v = videoRef.current;
     if (!v) return;
+    scheduleHideControls();
     if (v.paused) {
       void v.play().catch(() => setMediaError('Playback blocked or source unavailable.'));
     } else {
@@ -380,13 +451,40 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
     }
   };
 
+  const seekBy = (delta: number) => {
+    const v = videoRef.current;
+    if (!v) return;
+    scheduleHideControls();
+    const maxD = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : duration || 0;
+    const next = Math.max(0, Math.min(maxD || Number.MAX_SAFE_INTEGER, v.currentTime + delta));
+    v.currentTime = next;
+    setCurrentTime(next);
+  };
+
+  const seekToClientX = (clientX: number) => {
+    const track = scrubTrackRef.current;
+    const v = videoRef.current;
+    if (!track || !v || !duration) return;
+    const rect = track.getBoundingClientRect();
+    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    const nextTime = ratio * duration;
+    v.currentTime = nextTime;
+    setCurrentTime(nextTime);
+  };
+
   const toggleFullscreen = () => {
     const el = isPdf ? pdfContainerRef.current : containerRef.current;
     if (!el) return;
     if (document.fullscreenElement) {
       void document.exitFullscreen();
+    } else if (el.requestFullscreen) {
+      void el.requestFullscreen().catch(() => {
+        const v = videoRef.current as (HTMLVideoElement & { webkitEnterFullscreen?: () => void }) | null;
+        v?.webkitEnterFullscreen?.();
+      });
     } else {
-      void el.requestFullscreen?.();
+      const v = videoRef.current as (HTMLVideoElement & { webkitEnterFullscreen?: () => void }) | null;
+      v?.webkitEnterFullscreen?.();
     }
   };
 
@@ -402,22 +500,22 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
   }, [streamPlayUrl, pdfPage, pdfZoom]);
 
   const streamingStatusText = useMemo(() => {
-    if (probing) return 'Checking stream...';
+    if (probing) return 'Checking stream';
     if (mediaError) return 'Unavailable';
     if (!probe || probe.status !== 'ready') return 'Connecting';
     if (probe.format === 'embed') return 'External Embed';
     const fmt = (probe.format || 'stream').toUpperCase();
-    return probe.rangeSupported
-      ? `${fmt} · Progressive Range (206)`
-      : `${fmt} · Progressive Stream`;
+    return probe.rangeSupported ? `${fmt} · Seekable` : `${fmt} · Direct Stream`;
   }, [probing, mediaError, probe]);
 
   const isEmbed = probe?.format === 'embed' && Boolean(probe.embedUrl);
+  const progressPct = duration > 0 ? Math.min(100, (currentTime / duration) * 100) : 0;
+  const bufferedPct = duration > 0 ? Math.min(100, (bufferedEnd / duration) * 100) : 0;
 
   return (
-    <div className="space-y-6 select-none" onContextMenu={(e) => e.preventDefault()}>
-      {/* Header */}
-      <div className="flex items-center justify-between gap-4">
+    <div className="space-y-5 select-none" onContextMenu={(e) => e.preventDefault()}>
+      {/* Compact Header */}
+      <div className="flex items-center justify-between gap-3">
         <div className="flex items-center gap-3 min-w-0">
           <button
             type="button"
@@ -442,9 +540,9 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
               setActiveEpisodeId(nextEpisode.id);
               onSelectEpisode(nextEpisode.id);
             }}
-            className="h-10 px-4 rounded-full bg-white text-black text-xs font-medium hover:bg-neutral-200 transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0"
+            className="h-9 px-3.5 rounded-full bg-white text-black text-xs font-medium hover:bg-neutral-200 transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0"
           >
-            <span>Next Episode</span>
+            <span>Next Ep</span>
             <SkipForward className="w-3.5 h-3.5" strokeWidth={1.75} />
           </button>
         )}
@@ -454,48 +552,48 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
       {isPdf ? (
         <div
           ref={pdfContainerRef}
-          className="border border-neutral-800 rounded-2xl overflow-hidden bg-black flex flex-col"
+          className="border border-neutral-900 rounded-2xl overflow-hidden bg-black flex flex-col"
         >
-          <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 border-b border-neutral-900 bg-black">
-            <div className="flex items-center gap-2">
+          <div className="flex items-center justify-between gap-2 px-3 py-2.5 border-b border-neutral-900 bg-black">
+            <div className="flex items-center gap-1.5">
               <button
                 type="button"
                 onClick={() => updatePdfPage(pdfPage - 1)}
                 disabled={pdfPage <= 1}
-                className="min-w-[40px] min-h-[40px] rounded-full border border-neutral-800 flex items-center justify-center text-white disabled:opacity-40 hover:bg-neutral-900"
+                className="min-w-[40px] min-h-[40px] rounded-full flex items-center justify-center text-white disabled:opacity-35 hover:bg-neutral-900"
                 aria-label="Previous page"
               >
                 <ChevronLeft className="w-4 h-4" />
               </button>
-              <span className="text-xs font-mono-tabular text-neutral-300 px-2">
+              <span className="text-xs font-mono-tabular text-neutral-300 px-1.5 whitespace-nowrap">
                 Page {pdfPage}
               </span>
               <button
                 type="button"
                 onClick={() => updatePdfPage(pdfPage + 1)}
-                className="min-w-[40px] min-h-[40px] rounded-full border border-neutral-800 flex items-center justify-center text-white hover:bg-neutral-900"
+                className="min-w-[40px] min-h-[40px] rounded-full flex items-center justify-center text-white hover:bg-neutral-900"
                 aria-label="Next page"
               >
                 <ChevronRight className="w-4 h-4" />
               </button>
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-1">
               <button
                 type="button"
                 onClick={() => setPdfZoom((z) => Math.max(50, z - 25))}
-                className="min-w-[40px] min-h-[40px] rounded-full border border-neutral-800 flex items-center justify-center text-white hover:bg-neutral-900"
+                className="min-w-[40px] min-h-[40px] rounded-full flex items-center justify-center text-white hover:bg-neutral-900"
                 aria-label="Zoom out"
               >
                 <ZoomOut className="w-4 h-4" />
               </button>
-              <span className="text-xs font-mono-tabular text-neutral-300 w-12 text-center">
+              <span className="text-xs font-mono-tabular text-neutral-300 w-11 text-center">
                 {pdfZoom}%
               </span>
               <button
                 type="button"
                 onClick={() => setPdfZoom((z) => Math.min(200, z + 25))}
-                className="min-w-[40px] min-h-[40px] rounded-full border border-neutral-800 flex items-center justify-center text-white hover:bg-neutral-900"
+                className="min-w-[40px] min-h-[40px] rounded-full flex items-center justify-center text-white hover:bg-neutral-900"
                 aria-label="Zoom in"
               >
                 <ZoomIn className="w-4 h-4" />
@@ -503,7 +601,7 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
               <button
                 type="button"
                 onClick={toggleFullscreen}
-                className="min-w-[40px] min-h-[40px] rounded-full border border-neutral-800 flex items-center justify-center text-white hover:bg-neutral-900"
+                className="min-w-[40px] min-h-[40px] rounded-full flex items-center justify-center text-white hover:bg-neutral-900"
                 aria-label="Fullscreen PDF"
               >
                 <Maximize2 className="w-4 h-4" />
@@ -524,7 +622,7 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
               className="w-full h-[70vh] bg-neutral-950"
             />
           ) : (
-            <div className="h-[50vh] flex flex-col items-center justify-center p-6 text-center space-y-3">
+            <div className="h-[46vh] flex flex-col items-center justify-center p-6 text-center space-y-3">
               {restrictionError ? (
                 <div className="w-11 h-11 rounded-full bg-neutral-950 border border-neutral-800 flex items-center justify-center text-white">
                   <Lock className="w-5 h-5" />
@@ -535,20 +633,29 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
               <p className="text-sm text-neutral-300 max-w-md">
                 {mediaError || 'No valid PDF source configured.'}
               </p>
-              {restrictionError && onOpenPremium && (
+              {restrictionError && onOpenPremium ? (
                 <button
                   type="button"
                   onClick={onOpenPremium}
-                  className="h-10 px-5 rounded-full bg-white text-black text-xs font-medium hover:bg-neutral-200 transition-colors"
+                  className="h-9 px-5 rounded-full bg-white text-black text-xs font-medium hover:bg-neutral-200 transition-colors"
                 >
                   Open AIT Premium
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setProbeNonce((n) => n + 1)}
+                  className="h-9 px-4 rounded-full border border-neutral-800 text-xs text-white hover:bg-neutral-900 inline-flex items-center gap-1.5"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>Retry</span>
                 </button>
               )}
             </div>
           )}
         </div>
       ) : isMusic ? (
-        <div className="border border-neutral-800 rounded-2xl p-6 sm:p-8 bg-black space-y-4">
+        <div className="border border-neutral-900 rounded-2xl p-6 bg-black space-y-4">
           <p className="text-sm text-neutral-400">
             Audio streaming is active in the bottom player bar and supports queue management and background playback.
           </p>
@@ -562,13 +669,21 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
                 )}
                 <span>{mediaError}</span>
               </div>
-              {restrictionError && onOpenPremium && (
+              {restrictionError && onOpenPremium ? (
                 <button
                   type="button"
                   onClick={onOpenPremium}
                   className="h-9 px-4 rounded-full bg-white text-black text-xs font-medium hover:bg-neutral-200 transition-colors"
                 >
                   Open AIT Premium
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setProbeNonce((n) => n + 1)}
+                  className="h-9 px-4 rounded-full border border-neutral-800 text-xs text-white hover:bg-neutral-900"
+                >
+                  Retry
                 </button>
               )}
             </div>
@@ -577,7 +692,7 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
       ) : isEmbed && probe?.embedUrl ? (
         <div
           ref={containerRef}
-          className="border border-neutral-800 rounded-2xl overflow-hidden bg-black"
+          className="border border-neutral-900 rounded-2xl overflow-hidden bg-black"
         >
           <div className="relative aspect-video w-full bg-black">
             <iframe
@@ -588,28 +703,30 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
               className="w-full h-full border-0"
             />
           </div>
-          <div className="flex items-center justify-between px-4 py-3 border-t border-neutral-900">
+          <div className="flex items-center justify-between px-4 py-2.5 border-t border-neutral-900 bg-black">
             <span className="text-xs text-neutral-500">External Embed Player</span>
             <button
               type="button"
               onClick={toggleFullscreen}
-              className="h-9 px-3 rounded-full border border-neutral-800 text-xs text-white hover:bg-neutral-900 flex items-center gap-1.5"
+              className="h-8 px-3 rounded-lg text-xs text-neutral-300 hover:text-white hover:bg-neutral-900 inline-flex items-center gap-1.5"
             >
-              <Maximize2 className="w-3.5 h-3.5" />
-              <span>Fullscreen</span>
+              {isFullscreen ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+              <span>{isFullscreen ? 'Exit' : 'Fullscreen'}</span>
             </button>
           </div>
         </div>
       ) : (
         <div
           ref={containerRef}
-          className="border border-neutral-800 rounded-2xl overflow-hidden bg-black flex flex-col"
+          onMouseMove={scheduleHideControls}
+          onTouchStart={scheduleHideControls}
+          className="relative rounded-2xl overflow-hidden bg-black border border-neutral-900"
         >
           <div className="relative aspect-video w-full bg-black">
             {probing ? (
-              <div className="w-full h-full flex flex-col items-center justify-center gap-3">
+              <div className="w-full h-full flex flex-col items-center justify-center gap-2.5 px-6 text-center">
                 <Loader2 className="w-7 h-7 text-white animate-spin" />
-                <p className="text-xs text-neutral-400">Verifying progressive stream...</p>
+                <p className="text-xs text-neutral-400">Connecting stream...</p>
               </div>
             ) : !mediaError && streamPlayUrl ? (
               <>
@@ -620,7 +737,17 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
                   controlsList="nodownload noplaybackrate"
                   disablePictureInPicture
                   onContextMenu={(e) => e.preventDefault()}
-                  onClick={togglePlay}
+                  onClick={() => {
+                    if (speedMenuOpen) {
+                      setSpeedMenuOpen(false);
+                      return;
+                    }
+                    if (!controlsVisible) {
+                      scheduleHideControls();
+                    } else {
+                      togglePlay();
+                    }
+                  }}
                   onLoadedMetadata={handleLoadedMetadata}
                   onWaiting={() => setBuffering(true)}
                   onSeeking={() => setBuffering(true)}
@@ -661,9 +788,16 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
                   }}
                   onError={() => {
                     setBuffering(false);
-                    setMediaError(
-                      'Unable to play this video format or stream. The external source may use an unsupported codec or block streaming.'
-                    );
+                    const errCode = videoRef.current?.error?.code;
+                    if (probe?.format === 'mkv' && errCode === 4) {
+                      setMediaError(
+                        'This MKV stream or audio track is not supported by your current browser. Try Chrome on desktop/Android or an MP4/HLS source.'
+                      );
+                    } else {
+                      setMediaError(
+                        'Stream playback failed. The external link may have expired or blocked browser streaming.'
+                      );
+                    }
                   }}
                   className="w-full h-full object-contain bg-black cursor-pointer"
                 >
@@ -677,176 +811,328 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
                     />
                   )}
                 </video>
+
+                {/* Buffering indicator */}
                 {buffering && (
-                  <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/40">
+                  <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/35">
                     <Loader2 className="w-8 h-8 text-white animate-spin" />
                   </div>
                 )}
+
+                {/* Center Cinema Transport (visible when paused or tapping) */}
+                {!buffering && (controlsVisible || !isPlaying) && (
+                  <div
+                    className={`pointer-events-none absolute inset-0 flex items-center justify-center gap-6 transition-opacity duration-200 ${
+                      controlsVisible || !isPlaying ? 'opacity-100' : 'opacity-0'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        seekBy(-10);
+                      }}
+                      className="pointer-events-auto w-11 h-11 rounded-full bg-black/55 border border-white/15 text-white flex items-center justify-center hover:bg-black/80 transition-colors"
+                      aria-label="Rewind 10 seconds"
+                    >
+                      <RotateCcw className="w-4 h-4" />
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        togglePlay();
+                      }}
+                      className="pointer-events-auto w-14 h-14 rounded-full bg-black/65 border border-white/25 text-white flex items-center justify-center hover:bg-black/85 transition-colors"
+                      aria-label={isPlaying ? 'Pause' : 'Play'}
+                    >
+                      {isPlaying ? (
+                        <Pause className="w-5 h-5" fill="#ffffff" />
+                      ) : (
+                        <Play className="w-5 h-5 ml-0.5" fill="#ffffff" />
+                      )}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        seekBy(10);
+                      }}
+                      className="pointer-events-auto w-11 h-11 rounded-full bg-black/55 border border-white/15 text-white flex items-center justify-center hover:bg-black/80 transition-colors"
+                      aria-label="Forward 10 seconds"
+                    >
+                      <RotateCw className="w-4 h-4" />
+                    </button>
+                  </div>
+                )}
+
+                {/* Sleek Overlaid Bottom Control Bar (Single Line, Zero Native Sliders) */}
+                <div
+                  onClick={(e) => e.stopPropagation()}
+                  className={`absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/90 via-black/55 to-transparent pt-8 pb-2 px-3 sm:px-4 transition-opacity duration-200 ${
+                    controlsVisible || !isPlaying || speedMenuOpen
+                      ? 'opacity-100'
+                      : 'opacity-0 pointer-events-none'
+                  }`}
+                >
+                  {/* Custom Precision Progress Track */}
+                  <div
+                    ref={scrubTrackRef}
+                    role="slider"
+                    aria-label="Seek video"
+                    aria-valuemin={0}
+                    aria-valuemax={duration || 0}
+                    aria-valuenow={currentTime}
+                    onPointerDown={(e) => {
+                      e.preventDefault();
+                      setIsScrubbing(true);
+                      seekToClientX(e.clientX);
+                      const onMove = (ev: PointerEvent) => seekToClientX(ev.clientX);
+                      const onUp = () => {
+                        setIsScrubbing(false);
+                        window.removeEventListener('pointermove', onMove);
+                        window.removeEventListener('pointerup', onUp);
+                      };
+                      window.addEventListener('pointermove', onMove);
+                      window.addEventListener('pointerup', onUp);
+                    }}
+                    className="group relative h-5 flex items-center cursor-pointer touch-none"
+                  >
+                    <div className="relative w-full h-1 group-hover:h-1.5 bg-white/20 rounded-full overflow-hidden transition-all">
+                      <div
+                        className="absolute inset-y-0 left-0 bg-white/30"
+                        style={{ width: `${bufferedPct}%` }}
+                      />
+                      <div
+                        className="absolute inset-y-0 left-0 bg-white"
+                        style={{ width: `${progressPct}%` }}
+                      />
+                    </div>
+                    <div
+                      className="absolute w-3 h-3 -ml-1.5 rounded-full bg-white shadow transition-transform scale-90 group-hover:scale-110 pointer-events-none"
+                      style={{ left: `${progressPct}%` }}
+                    />
+                  </div>
+
+                  {/* Single Clean Control Row */}
+                  <div className="flex items-center justify-between gap-2 h-9">
+                    <div className="flex items-center gap-1 sm:gap-2 min-w-0">
+                      <button
+                        type="button"
+                        onClick={togglePlay}
+                        className="w-9 h-9 rounded-lg flex items-center justify-center text-white hover:bg-white/10 transition-colors shrink-0"
+                        aria-label={isPlaying ? 'Pause' : 'Play'}
+                      >
+                        {isPlaying ? (
+                          <Pause className="w-4 h-4" fill="#ffffff" />
+                        ) : (
+                          <Play className="w-4 h-4" fill="#ffffff" />
+                        )}
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (!videoRef.current) return;
+                          const nextMuted = !muted;
+                          videoRef.current.muted = nextMuted;
+                          setMuted(nextMuted);
+                        }}
+                        className="w-9 h-9 rounded-lg flex items-center justify-center text-white hover:bg-white/10 transition-colors shrink-0"
+                        aria-label={muted ? 'Unmute' : 'Mute'}
+                      >
+                        {muted || volume === 0 ? (
+                          <VolumeX className="w-4 h-4" />
+                        ) : (
+                          <Volume2 className="w-4 h-4" />
+                        )}
+                      </button>
+
+                      {/* Clean inline volume track on sm+ only (keeps mobile uncluttered) */}
+                      <div
+                        role="slider"
+                        aria-label="Volume"
+                        aria-valuemin={0}
+                        aria-valuemax={1}
+                        aria-valuenow={muted ? 0 : volume}
+                        onPointerDown={(e) => {
+                          const rect = e.currentTarget.getBoundingClientRect();
+                          const updateVol = (clientX: number) => {
+                            const vol = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+                            setVolume(vol);
+                            setMuted(vol === 0);
+                            if (videoRef.current) {
+                              videoRef.current.volume = vol;
+                              videoRef.current.muted = vol === 0;
+                            }
+                          };
+                          updateVol(e.clientX);
+                          const onMove = (ev: PointerEvent) => updateVol(ev.clientX);
+                          const onUp = () => {
+                            window.removeEventListener('pointermove', onMove);
+                            window.removeEventListener('pointerup', onUp);
+                          };
+                          window.addEventListener('pointermove', onMove);
+                          window.addEventListener('pointerup', onUp);
+                        }}
+                        className="hidden sm:flex items-center w-16 h-6 cursor-pointer touch-none"
+                      >
+                        <div className="w-full h-1 bg-white/25 rounded-full overflow-hidden">
+                          <div
+                            className="h-full bg-white"
+                            style={{ width: `${(muted ? 0 : volume) * 100}%` }}
+                          />
+                        </div>
+                      </div>
+
+                      <span className="text-[11px] font-mono-tabular text-neutral-300 whitespace-nowrap pl-1">
+                        {formatDuration(currentTime) || '0:00'}
+                        <span className="text-neutral-500 mx-1">/</span>
+                        {formatDuration(duration) || '0:00'}
+                      </span>
+                    </div>
+
+                    <div className="flex items-center gap-1 shrink-0 relative">
+                      <button
+                        type="button"
+                        onClick={() => setSpeedMenuOpen((o) => !o)}
+                        className="h-8 px-2.5 rounded-lg text-xs font-mono-tabular text-neutral-200 hover:text-white hover:bg-white/10 transition-colors whitespace-nowrap"
+                        aria-label="Playback speed"
+                      >
+                        {playbackRate}x
+                      </button>
+
+                      {speedMenuOpen && (
+                        <div className="absolute right-0 bottom-10 z-30 bg-black border border-neutral-800 rounded-xl py-1 shadow-xl min-w-[78px]">
+                          {SPEED_VALUES.map((val) => (
+                            <button
+                              key={val}
+                              type="button"
+                              onClick={() => {
+                                setPlaybackRate(val);
+                                if (videoRef.current) videoRef.current.playbackRate = val;
+                                setSpeedMenuOpen(false);
+                              }}
+                              className={`w-full px-3 py-1.5 text-left text-xs font-mono-tabular transition-colors ${
+                                playbackRate === val
+                                  ? 'bg-white text-black font-medium'
+                                  : 'text-neutral-300 hover:bg-neutral-900 hover:text-white'
+                              }`}
+                            >
+                              {val}x
+                            </button>
+                          ))}
+                        </div>
+                      )}
+
+                      {subtitleProxyUrl && (
+                        <button
+                          type="button"
+                          onClick={() => setSubtitlesOn((s) => !s)}
+                          className={`h-8 px-2 rounded-lg text-xs inline-flex items-center gap-1 transition-colors ${
+                            subtitlesOn
+                              ? 'bg-white text-black font-medium'
+                              : 'text-neutral-300 hover:text-white hover:bg-white/10'
+                          }`}
+                          aria-label="Toggle subtitles"
+                        >
+                          <Subtitles className="w-3.5 h-3.5" />
+                          <span>CC</span>
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={toggleFullscreen}
+                        className="w-9 h-9 rounded-lg flex items-center justify-center text-white hover:bg-white/10 transition-colors shrink-0"
+                        aria-label="Fullscreen"
+                      >
+                        {isFullscreen ? (
+                          <Minimize2 className="w-4 h-4" />
+                        ) : (
+                          <Maximize2 className="w-4 h-4" />
+                        )}
+                      </button>
+                    </div>
+                  </div>
+                </div>
               </>
             ) : (
-              <div className="w-full h-full flex flex-col items-center justify-center p-6 text-center bg-black space-y-3">
+              /* Clean Minimal Error State inside 16:9 Stage (zero dangling dead sliders below) */
+              <div className="w-full h-full flex flex-col items-center justify-center p-5 text-center bg-black space-y-3">
                 {restrictionError ? (
-                  <div className="w-11 h-11 rounded-full bg-neutral-950 border border-neutral-800 flex items-center justify-center text-white">
-                    <Lock className="w-5 h-5" />
+                  <div className="w-10 h-10 rounded-full bg-neutral-950 border border-neutral-800 flex items-center justify-center text-white">
+                    <Lock className="w-4 h-4" />
                   </div>
                 ) : (
-                  <AlertCircle className="w-7 h-7 text-neutral-500" strokeWidth={1.5} />
+                  <AlertCircle className="w-6 h-6 text-neutral-500" strokeWidth={1.5} />
                 )}
-                <p className="text-sm text-neutral-300 max-w-md">
+                <p className="text-xs sm:text-sm text-neutral-300 max-w-md leading-relaxed">
                   {mediaError || 'No streamable source available.'}
                 </p>
-                {restrictionError && onOpenPremium && (
+                {restrictionError && onOpenPremium ? (
                   <button
                     type="button"
                     onClick={onOpenPremium}
-                    className="h-10 px-5 rounded-full bg-white text-black text-xs font-medium hover:bg-neutral-200 transition-colors"
+                    className="h-9 px-5 rounded-full bg-white text-black text-xs font-medium hover:bg-neutral-200 transition-colors"
                   >
                     {restrictionError.tierName
                       ? `Unlock ${restrictionError.tierName}`
                       : 'Open AIT Premium'}
                   </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setProbeNonce((n) => n + 1)}
+                    className="h-9 px-4 rounded-full border border-neutral-800 text-xs text-white hover:bg-neutral-900 transition-colors inline-flex items-center gap-1.5"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>Retry</span>
+                  </button>
                 )}
               </div>
             )}
           </div>
+        </div>
+      )}
 
-          {/* Custom Minimalist Controls (no native download menu) */}
-          <div className="px-4 py-3 border-t border-neutral-900 space-y-2.5 bg-black">
-            <div className="flex items-center gap-3">
-              <span className="text-[11px] font-mono-tabular text-neutral-400 w-12">
-                {formatDuration(currentTime) || '0:00'}
-              </span>
-              <div className="relative flex-1 flex items-center">
-                <div className="absolute left-0 right-0 h-1 bg-neutral-900 rounded-full overflow-hidden pointer-events-none">
-                  <div
-                    className="h-full bg-neutral-700"
-                    style={{
-                      width: `${duration > 0 ? Math.min(100, (bufferedEnd / duration) * 100) : 0}%`,
-                    }}
-                  />
-                </div>
-                <input
-                  type="range"
-                  min={0}
-                  max={duration || 100}
-                  value={Math.min(currentTime, duration || 100)}
-                  onChange={(e) => {
-                    const val = Number(e.target.value);
-                    if (videoRef.current) {
-                      videoRef.current.currentTime = val;
-                      setCurrentTime(val);
-                    }
-                  }}
-                  aria-label="Seek video"
-                  className="relative z-10 w-full accent-white h-1 bg-transparent rounded-full cursor-pointer"
-                />
-              </div>
-              <span className="text-[11px] font-mono-tabular text-neutral-400 w-12 text-right">
-                {formatDuration(duration) || '0:00'}
-              </span>
-            </div>
-
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={togglePlay}
-                  disabled={Boolean(mediaError) || probing}
-                  className="min-w-[40px] min-h-[40px] rounded-full bg-white text-black flex items-center justify-center hover:bg-neutral-200 disabled:opacity-40 transition-colors"
-                  aria-label={isPlaying ? 'Pause' : 'Play'}
-                >
-                  {isPlaying ? (
-                    <Pause className="w-4 h-4" fill="#000000" />
-                  ) : (
-                    <Play className="w-4 h-4" fill="#000000" />
-                  )}
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (!videoRef.current) return;
-                    const nextMuted = !muted;
-                    videoRef.current.muted = nextMuted;
-                    setMuted(nextMuted);
-                  }}
-                  className="min-w-[40px] min-h-[40px] rounded-full border border-neutral-800 flex items-center justify-center text-white hover:bg-neutral-900"
-                  aria-label={muted ? 'Unmute' : 'Mute'}
-                >
-                  {muted || volume === 0 ? (
-                    <VolumeX className="w-4 h-4" />
-                  ) : (
-                    <Volume2 className="w-4 h-4" />
-                  )}
-                </button>
-
-                <input
-                  type="range"
-                  min={0}
-                  max={1}
-                  step={0.05}
-                  value={muted ? 0 : volume}
-                  onChange={(e) => {
-                    const vol = Number(e.target.value);
-                    setVolume(vol);
-                    setMuted(vol === 0);
-                    if (videoRef.current) {
-                      videoRef.current.volume = vol;
-                      videoRef.current.muted = vol === 0;
-                    }
-                  }}
-                  aria-label="Volume"
-                  className="w-20 accent-white h-1 bg-neutral-800 rounded-full cursor-pointer"
-                />
-              </div>
-
-              <div className="flex items-center gap-2">
-                <CustomSelect
-                  value={String(playbackRate)}
-                  options={SPEED_OPTIONS}
-                  onChange={(val) => {
-                    const rate = Number(val);
-                    setPlaybackRate(rate);
-                    if (videoRef.current) videoRef.current.playbackRate = rate;
-                  }}
-                  variant="compact"
-                  ariaLabel="Playback speed"
-                  className="w-20"
-                />
-
-                {subtitleProxyUrl && (
-                  <button
-                    type="button"
-                    onClick={() => setSubtitlesOn((s) => !s)}
-                    className={`h-9 px-3 rounded-full border text-xs flex items-center gap-1.5 ${
-                      subtitlesOn
-                        ? 'bg-white text-black border-white'
-                        : 'border-neutral-800 text-white hover:bg-neutral-900'
-                    }`}
-                    aria-label="Toggle subtitles"
-                  >
-                    <Subtitles className="w-3.5 h-3.5" />
-                    <span>CC</span>
-                  </button>
-                )}
-
-                <button
-                  type="button"
-                  onClick={toggleFullscreen}
-                  className="min-w-[40px] min-h-[40px] rounded-full border border-neutral-800 flex items-center justify-center text-white hover:bg-neutral-900"
-                  aria-label="Fullscreen"
-                >
-                  <Maximize2 className="w-4 h-4" />
-                </button>
-              </div>
-            </div>
+      {/* Clean Unboxed Title Details below player */}
+      {!isPdf && (
+        <div className="pt-1 space-y-2">
+          <div className="flex flex-wrap items-center gap-2 text-xs text-neutral-500">
+            <span>{categoryLabel(item.category)}</span>
+            {item.releaseYear ? (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="font-mono-tabular">{item.releaseYear}</span>
+              </>
+            ) : null}
+            {item.authorOrCreator ? (
+              <>
+                <span aria-hidden="true">·</span>
+                <span>{item.authorOrCreator}</span>
+              </>
+            ) : null}
+            {item.genres?.length > 0 && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span>{item.genres.slice(0, 3).join(', ')}</span>
+              </>
+            )}
           </div>
+          {item.description && (
+            <p className="text-xs sm:text-sm text-neutral-400 leading-relaxed max-w-3xl">
+              {item.description}
+            </p>
+          )}
         </div>
       )}
 
       {/* Episode Switcher inside player */}
       {episodes.length > 0 && (
-        <div className="border border-neutral-800 rounded-2xl overflow-hidden">
+        <div className="border border-neutral-900 rounded-2xl overflow-hidden bg-black">
           <div className="px-4 py-3 border-b border-neutral-900 text-xs text-neutral-400">
             Episodes ({episodes.length})
           </div>

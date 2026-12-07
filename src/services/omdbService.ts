@@ -1,0 +1,169 @@
+import { auth } from '../lib/firebase';
+import type {
+  OmdbApiConfig,
+  OmdbEpisodePreview,
+  OmdbMediaDetails,
+  OmdbSearchResult,
+} from '../types';
+
+export const OMDB_API_CONFIG: OmdbApiConfig = {
+  apiKey: '493ad2ce',
+  apiKeys: ['493ad2ce', '74ec3cf3', 'e6de6623'],
+  endpoint: 'https://www.omdbapi.com/',
+};
+
+async function getAdminAuthHeaders(): Promise<Record<string, string>> {
+  const user = auth.currentUser;
+  if (!user) {
+    throw new Error('Admin authentication required.');
+  }
+  const idToken = await user.getIdToken();
+  return {
+    'Content-Type': 'application/json',
+    Authorization: `Bearer ${idToken}`,
+  };
+}
+
+/**
+ * Parses user input to determine if it is an IMDb ID (e.g. "tt1375666",
+ * "https://www.imdb.com/title/tt1375666/") or a title query (e.g. "Inception").
+ */
+export function parseImdbInput(raw: string): {
+  imdbId?: string;
+  title?: string;
+} | null {
+  const clean = raw.trim();
+  if (!clean) return null;
+
+  // Direct IMDb ID (e.g. tt1234567) or URL
+  const match = clean.match(/(?:imdb\.com\/title\/)?(tt\d{5,12})/i);
+  if (match) {
+    return { imdbId: match[1].toLowerCase() };
+  }
+
+  return { title: clean };
+}
+
+/**
+ * Searches OMDb by title and returns list of matching movies/series.
+ */
+export async function searchOmdb(
+  query: string,
+  mediaType: 'auto' | 'movie' | 'tv' | 'series' = 'auto'
+): Promise<OmdbSearchResult[]> {
+  const headers = await getAdminAuthHeaders();
+  const omdbType =
+    mediaType === 'tv' || mediaType === 'series'
+      ? 'series'
+      : mediaType === 'movie'
+      ? 'movie'
+      : '';
+
+  const res = await fetch('/api/omdb/search', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      query: query.trim(),
+      mediaType: omdbType,
+    }),
+  });
+
+  const data = (await res.json()) as { results?: OmdbSearchResult[]; error?: string };
+  if (!res.ok) {
+    throw new Error(data.error || 'OMDb search failed.');
+  }
+  return data.results || [];
+}
+
+/**
+ * Fetches complete details from OMDb by IMDb ID or Title.
+ */
+export async function fetchOmdbDetails(params: {
+  imdbId?: string;
+  title?: string;
+  mediaType?: 'auto' | 'movie' | 'tv' | 'series';
+}): Promise<OmdbMediaDetails> {
+  const headers = await getAdminAuthHeaders();
+  const omdbType =
+    params.mediaType === 'tv' || params.mediaType === 'series'
+      ? 'series'
+      : params.mediaType === 'movie'
+      ? 'movie'
+      : '';
+
+  const res = await fetch('/api/omdb/details', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      imdbId: params.imdbId?.trim(),
+      title: params.title?.trim(),
+      mediaType: omdbType,
+    }),
+  });
+
+  const data = (await res.json()) as OmdbMediaDetails & { error?: string };
+  if (!res.ok) {
+    throw new Error(data.error || 'Failed to fetch OMDb details.');
+  }
+  return data;
+}
+
+/**
+ * Fetches episodes for a specific season from OMDb by IMDb ID.
+ */
+export async function fetchOmdbSeasonEpisodes(
+  imdbId: string,
+  seasonNumber: number
+): Promise<OmdbEpisodePreview[]> {
+  const headers = await getAdminAuthHeaders();
+  const res = await fetch('/api/omdb/season', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      imdbId: imdbId.trim(),
+      seasonNumber,
+    }),
+  });
+
+  const data = (await res.json()) as { episodes?: OmdbEpisodePreview[]; error?: string };
+  if (!res.ok) {
+    throw new Error(data.error || 'Failed to fetch OMDb season episodes.');
+  }
+  return data.episodes || [];
+}
+
+/**
+ * Builds an embed player URL from template, supporting {id}, {imdb}, {imdb_id}, {type}, {season}, {episode}.
+ */
+export function buildEmbedTemplateUrl(
+  templateUrl: string,
+  params: {
+    id: string;
+    imdbId?: string | null;
+    mediaType: 'movie' | 'tv';
+    season?: number;
+    episode?: number;
+  }
+): string {
+  const clean = templateUrl.trim();
+  if (!clean) return '';
+
+  const s = String(params.season || 1);
+  const e = String(params.episode || 1);
+  const id = params.imdbId || params.id;
+  const type = params.mediaType;
+
+  if (/\{(?:id|imdb|imdb_id|tmdb_id|type|media_type|season|episode)\}/i.test(clean)) {
+    return clean
+      .replace(/\{(?:id|imdb|imdb_id|tmdb_id)\}/gi, id)
+      .replace(/\{(?:type|media_type)\}/gi, type)
+      .replace(/\{season\}/gi, s)
+      .replace(/\{episode\}/gi, e);
+  }
+
+  const base = clean.replace(/\/+$/, '');
+  if (type === 'tv' && params.season && params.episode) {
+    return `${base}/tv/${id}/${s}/${e}`;
+  }
+  return `${base}/${type}/${id}`;
+}

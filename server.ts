@@ -29,9 +29,30 @@ try {
 }
 
 // Signing / encryption key for opaque streamRef tokens (AES-256-GCM)
-const STREAM_KEY: Buffer = process.env.STREAM_SIGNING_SECRET
-  ? crypto.createHash('sha256').update(process.env.STREAM_SIGNING_SECRET).digest()
-  : crypto.randomBytes(32);
+function loadOrCreateStreamKey(): Buffer {
+  const envSecret = process.env.STREAM_SIGNING_SECRET?.trim();
+  if (envSecret) {
+    return crypto.createHash('sha256').update(envSecret).digest();
+  }
+  const keyFile = path.resolve(__dirname, '.env.stream');
+  try {
+    const existing = fs.readFileSync(keyFile, 'utf8').trim();
+    if (existing.length >= 32) {
+      return crypto.createHash('sha256').update(existing).digest();
+    }
+  } catch {
+    // Key file not created yet
+  }
+  const generated = crypto.randomBytes(32).toString('hex');
+  try {
+    fs.writeFileSync(keyFile, `${generated}\n`, { mode: 0o600 });
+  } catch {
+    // Non-writable filesystem fallback
+  }
+  return crypto.createHash('sha256').update(generated).digest();
+}
+
+const STREAM_KEY: Buffer = loadOrCreateStreamKey();
 
 interface SealedSourcePayload {
   mediaUrl: string;
@@ -225,15 +246,18 @@ function detectFormatFromHints(urlStr: string, contentType: string | null): stri
 
 function inferInlineContentType(urlStr: string, upstreamCt: string | null): string {
   const ct = (upstreamCt || '').split(';')[0].trim().toLowerCase();
+  const cleanPath = urlStr.split('?')[0].split('#')[0].toLowerCase();
+  // Chrome/Android Chrome demuxes Matroska (.mkv) reliably when served as video/webm rather than octet-stream or strict x-matroska
+  if (cleanPath.endsWith('.mkv') || ct === 'video/x-matroska') {
+    return 'video/webm';
+  }
   if (ct && ct !== 'application/octet-stream' && ct !== 'binary/octet-stream') {
     return ct;
   }
-  const cleanPath = urlStr.split('?')[0].split('#')[0].toLowerCase();
   if (cleanPath.endsWith('.m3u8')) return 'application/vnd.apple.mpegurl';
   if (cleanPath.endsWith('.ts')) return 'video/mp2t';
   if (cleanPath.endsWith('.m4s')) return 'video/iso.segment';
   if (cleanPath.endsWith('.webm')) return 'video/webm';
-  if (cleanPath.endsWith('.mkv')) return 'video/x-matroska';
   if (cleanPath.endsWith('.mp3')) return 'audio/mpeg';
   if (cleanPath.endsWith('.ogg')) return 'audio/ogg';
   if (cleanPath.endsWith('.pdf')) return 'application/pdf';
@@ -739,23 +763,70 @@ async function startServer() {
     }
 
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 12000);
-    req.on('close', () => controller.abort());
+    const timeoutId = setTimeout(() => controller.abort(), 15000);
+    res.on('close', () => {
+      if (!res.writableEnded) controller.abort();
+    });
+
+    const BROWSER_UA =
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
     try {
-      const { response: upstream, finalUrl } = await safeFetchWithRedirects(
+      let { response: upstream, finalUrl } = await safeFetchWithRedirects(
         targetUrl,
         {
           method: 'GET',
           headers: {
             Range: 'bytes=0-1',
-            'User-Agent': 'AIT-Streaming-Engine/1.0',
+            'User-Agent': BROWSER_UA,
           },
           signal: controller.signal,
         }
       );
 
-      // Immediately cancel body stream so we never download the file during probe
+      // Some direct download servers/workers reject tiny byte ranges (416/405/501); fall back to HEAD
+      if (upstream.status === 416 || upstream.status === 405 || upstream.status === 501) {
+        await upstream.body?.cancel().catch(() => {});
+        const headAttempt = await safeFetchWithRedirects(targetUrl, {
+          method: 'HEAD',
+          headers: { 'User-Agent': BROWSER_UA },
+          signal: controller.signal,
+        });
+        upstream = headAttempt.response;
+        finalUrl = headAttempt.finalUrl;
+      }
+
+      if (!upstream.ok && upstream.status !== 206) {
+        let upstreamMessage = '';
+        try {
+          const snippet = (await upstream.text()).slice(0, 1500).trim();
+          if (snippet.startsWith('{')) {
+            const parsed = JSON.parse(snippet) as {
+              error?: { message?: string } | string;
+              message?: string;
+            };
+            upstreamMessage =
+              (typeof parsed.error === 'object' ? parsed.error?.message : parsed.error) ||
+              parsed.message ||
+              '';
+          }
+        } catch {
+          // Ignore parse errors on error body
+        }
+        await upstream.body?.cancel().catch(() => {});
+        const defaultMsg =
+          upstream.status === 401 || upstream.status === 403
+            ? 'External source denied access or exceeded its download quota.'
+            : `External source returned HTTP ${upstream.status}.`;
+        res.status(upstream.status === 401 || upstream.status === 403 ? 403 : 502).json({
+          status: 'error',
+          statusCode: upstream.status,
+          error: upstreamMessage || defaultMsg,
+        });
+        return;
+      }
+
+      // Cancel tiny probe body immediately once validated
       await upstream.body?.cancel().catch(() => {});
 
       const ct = upstream.headers.get('content-type');
@@ -763,18 +834,6 @@ async function startServer() {
       const acceptRanges = (upstream.headers.get('accept-ranges') || '').toLowerCase();
       const contentRange = upstream.headers.get('content-range');
       const contentLength = upstream.headers.get('content-length');
-
-      if (!upstream.ok && upstream.status !== 206) {
-        res.status(upstream.status === 401 || upstream.status === 403 ? 403 : 502).json({
-          status: 'error',
-          statusCode: upstream.status,
-          error:
-            upstream.status === 401 || upstream.status === 403
-              ? 'External source requires authorization or blocked access.'
-              : `External source returned HTTP ${upstream.status}.`,
-        });
-        return;
-      }
 
       if (ct && ct.toLowerCase().includes('text/html') && !finalUrl.toLowerCase().includes('.m3u8')) {
         res.status(415).json({
@@ -867,11 +926,14 @@ async function startServer() {
     const targetUrl = sealed.mediaUrl || sealed.embedUrl;
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 30000);
-    req.on('close', () => controller.abort());
+    res.on('close', () => {
+      if (!res.writableEnded) controller.abort();
+    });
 
     try {
       const upstreamHeaders: Record<string, string> = {
-        'User-Agent': 'AIT-Streaming-Engine/1.0',
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
       };
       if (typeof req.headers.range === 'string') {
         upstreamHeaders.Range = req.headers.range;
@@ -943,8 +1005,8 @@ async function startServer() {
         if (!res.headersSent) res.status(502).end();
         else res.end();
       });
-      req.on('close', () => {
-        nodeStream.destroy();
+      res.on('close', () => {
+        if (!res.writableEnded) nodeStream.destroy();
       });
       nodeStream.pipe(res);
     } catch (err) {
@@ -972,11 +1034,14 @@ async function startServer() {
 
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 20000);
-    req.on('close', () => controller.abort());
+    res.on('close', () => {
+      if (!res.writableEnded) controller.abort();
+    });
 
     try {
       const headers: Record<string, string> = {
-        'User-Agent': 'AIT-Streaming-Engine/1.0',
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
       };
       if (typeof req.headers.range === 'string') {
         headers.Range = req.headers.range;
@@ -1020,7 +1085,9 @@ async function startServer() {
       }
       const nodeStream = Readable.fromWeb(upstream.body as unknown as import('stream/web').ReadableStream);
       nodeStream.on('error', () => res.end());
-      req.on('close', () => nodeStream.destroy());
+      res.on('close', () => {
+        if (!res.writableEnded) nodeStream.destroy();
+      });
       nodeStream.pipe(res);
     } catch {
       clearTimeout(timeoutId);
@@ -1352,6 +1419,336 @@ async function startServer() {
       res.json({ episodes: eps });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to fetch TMDB season.';
+      res.status(msg.includes('Admin') ? 403 : 400).json({ error: msg });
+    }
+  });
+
+  // --- OMDb Metadata Lookup Proxy (Admin Only, auto-rotating key pool on quota exhaustion) ---
+  const envOmdbKeys = (process.env.OMDB_API_KEYS || process.env.OMDB_API_KEY || '')
+    .split(',')
+    .map((k) => k.trim())
+    .filter(Boolean);
+  const OMDB_API_KEYS = Array.from(new Set([...envOmdbKeys, '493ad2ce', '74ec3cf3', 'e6de6623']));
+  let currentOmdbKeyIndex = 0;
+  const omdbCooldownUntil = new Map<string, number>();
+
+  function isOmdbQuotaOrAuthError(status: number, data: Record<string, unknown>): boolean {
+    if (status === 401 || status === 403 || status === 429) return true;
+    const errText = typeof data.Error === 'string' ? data.Error.toLowerCase() : '';
+    return (
+      errText.includes('limit') ||
+      errText.includes('quota') ||
+      errText.includes('invalid api key') ||
+      errText.includes('unauthorized')
+    );
+  }
+
+  function classifyOmdbCategory(
+    type?: string,
+    genreStr?: string,
+    language?: string,
+    country?: string
+  ): 'movie' | 'tv_show' | 'anime' {
+    const isAnimation = (genreStr || '').toLowerCase().includes('animation');
+    const isJapanese =
+      (language || '').toLowerCase().includes('japanese') ||
+      (country || '').toLowerCase().includes('japan');
+    if (isAnimation && isJapanese) return 'anime';
+    if ((type || '').toLowerCase() === 'series') return 'tv_show';
+    return 'movie';
+  }
+
+  function parseOmdbDuration(runtimeStr?: string): number | null {
+    if (!runtimeStr || runtimeStr === 'N/A') return null;
+    const match = runtimeStr.match(/(\d+)\s*min/i);
+    if (!match) return null;
+    const minutes = Number(match[1]);
+    return minutes > 0 ? minutes * 60 : null;
+  }
+
+  function parseOmdbYear(yearStr?: string): number | null {
+    if (!yearStr || yearStr === 'N/A') return null;
+    const match = yearStr.match(/(\d{4})/);
+    return match ? Number(match[1]) : null;
+  }
+
+  function parseOmdbGenres(genreStr?: string): string[] {
+    if (!genreStr || genreStr === 'N/A') return [];
+    return genreStr
+      .split(',')
+      .map((g) => g.trim())
+      .filter(Boolean)
+      .slice(0, 8);
+  }
+
+  function parseOmdbAuthor(director?: string, writer?: string, actors?: string): string {
+    if (director && director !== 'N/A') return director.split(',')[0].trim();
+    if (writer && writer !== 'N/A') return writer.split(',')[0].trim();
+    if (actors && actors !== 'N/A') return actors.split(',')[0].trim();
+    return '';
+  }
+
+  async function omdbFetchJson(params: Record<string, string>): Promise<{
+    ok: boolean;
+    status: number;
+    data: Record<string, unknown>;
+  }> {
+    const now = Date.now();
+    const total = OMDB_API_KEYS.length;
+    const orderedIndices: number[] = [];
+    for (let offset = 0; offset < total; offset += 1) {
+      const idx = (currentOmdbKeyIndex + offset) % total;
+      const key = OMDB_API_KEYS[idx];
+      if ((omdbCooldownUntil.get(key) || 0) <= now) {
+        orderedIndices.push(idx);
+      }
+    }
+    // If all keys are currently marked cooled down, try all keys anyway in rotation
+    if (orderedIndices.length === 0) {
+      for (let offset = 0; offset < total; offset += 1) {
+        orderedIndices.push((currentOmdbKeyIndex + offset) % total);
+      }
+    }
+
+    let lastResult: { ok: boolean; status: number; data: Record<string, unknown> } = {
+      ok: false,
+      status: 502,
+      data: { Response: 'False', Error: 'All OMDb API keys exhausted.' },
+    };
+
+    for (const idx of orderedIndices) {
+      const apiKey = OMDB_API_KEYS[idx];
+      const url = new URL('https://www.omdbapi.com/');
+      url.searchParams.set('apikey', apiKey);
+      for (const [k, v] of Object.entries(params)) {
+        if (v) url.searchParams.set(k, v);
+      }
+
+      const upstream = await fetch(url.toString(), {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+      });
+      const data = (await upstream.json().catch(() => ({}))) as Record<string, unknown>;
+      lastResult = { ok: upstream.ok, status: upstream.status, data };
+
+      if (isOmdbQuotaOrAuthError(upstream.status, data)) {
+        omdbCooldownUntil.set(apiKey, Date.now() + 6 * 60 * 60 * 1000);
+        currentOmdbKeyIndex = (idx + 1) % total;
+        continue;
+      }
+
+      currentOmdbKeyIndex = idx;
+      omdbCooldownUntil.delete(apiKey);
+      return lastResult;
+    }
+
+    return lastResult;
+  }
+
+  app.post('/api/omdb/details', async (req, res) => {
+    try {
+      const authHeader = req.headers.authorization || '';
+      const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      if (!idToken) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      await verifyAdminFirebaseToken(idToken);
+
+      const { imdbId = '', title = '', mediaType = '' } = (req.body ?? {}) as {
+        imdbId?: string;
+        title?: string;
+        mediaType?: string;
+      };
+
+      const cleanImdb = String(imdbId).trim();
+      const cleanTitle = String(title).trim();
+
+      if (!cleanImdb && !cleanTitle) {
+        res.status(400).json({ error: 'Enter an IMDb ID (e.g. tt1375666) or Title.' });
+        return;
+      }
+
+      const params: Record<string, string> = { plot: 'full' };
+      if (cleanImdb) {
+        params.i = cleanImdb;
+      } else {
+        params.t = cleanTitle;
+        if (mediaType === 'movie' || mediaType === 'series') {
+          params.type = mediaType;
+        }
+      }
+
+      const { ok, status, data } = await omdbFetchJson(params);
+      if (!ok) {
+        res.status(status === 401 ? 401 : 502).json({
+          error: (data.Error as string) || `OMDb returned HTTP ${status}.`,
+        });
+        return;
+      }
+
+      if (data.Response === 'False') {
+        res.status(404).json({
+          error: (data.Error as string) || 'Movie/Show not found on OMDb.',
+        });
+        return;
+      }
+
+      const rawType = String(data.Type || '').toLowerCase();
+      const resolvedMediaType: 'movie' | 'tv' = rawType === 'series' ? 'tv' : 'movie';
+      const rawGenres = String(data.Genre || '');
+      const rawLanguage = String(data.Language || '');
+      const rawCountry = String(data.Country || '');
+      const totalSeasons = Number(data.totalSeasons) || 0;
+
+      const seasons =
+        totalSeasons > 0
+          ? Array.from({ length: totalSeasons }, (_, i) => ({
+              seasonNumber: i + 1,
+              name: `Season ${i + 1}`,
+            }))
+          : [];
+
+      res.json({
+        imdbId: String(data.imdbID || cleanImdb || ''),
+        title: String(data.Title || cleanTitle),
+        description: data.Plot && data.Plot !== 'N/A' ? String(data.Plot) : '',
+        releaseYear: parseOmdbYear(String(data.Year || '')),
+        posterUrl: data.Poster && data.Poster !== 'N/A' ? String(data.Poster) : '',
+        durationSeconds: parseOmdbDuration(String(data.Runtime || '')),
+        authorOrCreator: parseOmdbAuthor(
+          String(data.Director || ''),
+          String(data.Writer || ''),
+          String(data.Actors || '')
+        ),
+        category: classifyOmdbCategory(rawType, rawGenres, rawLanguage, rawCountry),
+        genres: parseOmdbGenres(rawGenres),
+        seasons,
+        totalSeasons,
+        imdbRating: data.imdbRating && data.imdbRating !== 'N/A' ? String(data.imdbRating) : '',
+        mediaType: resolvedMediaType,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to fetch OMDb details.';
+      res.status(msg.includes('Admin') ? 403 : 400).json({ error: msg });
+    }
+  });
+
+  app.post('/api/omdb/search', async (req, res) => {
+    try {
+      const authHeader = req.headers.authorization || '';
+      const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      if (!idToken) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      await verifyAdminFirebaseToken(idToken);
+
+      const { query = '', mediaType = '' } = (req.body ?? {}) as {
+        query?: string;
+        mediaType?: string;
+      };
+
+      const q = String(query).trim();
+      if (!q) {
+        res.status(400).json({ error: 'Enter a movie or series title to search.' });
+        return;
+      }
+
+      const params: Record<string, string> = { s: q, page: '1' };
+      if (mediaType === 'movie' || mediaType === 'series') {
+        params.type = mediaType;
+      }
+
+      const { ok, status, data } = await omdbFetchJson(params);
+      if (!ok) {
+        res.status(status === 401 ? 401 : 502).json({
+          error: (data.Error as string) || `OMDb returned HTTP ${status}.`,
+        });
+        return;
+      }
+
+      if (data.Response === 'False') {
+        res.json({ results: [] });
+        return;
+      }
+
+      const rawResults = Array.isArray(data.Search) ? (data.Search as Array<Record<string, unknown>>) : [];
+      const items = rawResults
+        .filter((r) => r.Title && r.imdbID)
+        .slice(0, 10)
+        .map((r) => ({
+          imdbId: String(r.imdbID),
+          title: String(r.Title),
+          releaseYear: parseOmdbYear(String(r.Year || '')),
+          posterUrl: r.Poster && r.Poster !== 'N/A' ? String(r.Poster) : '',
+          mediaType: String(r.Type || '').toLowerCase() === 'series' ? 'tv' : 'movie',
+        }));
+
+      res.json({ results: items });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'OMDb search failed.';
+      res.status(msg.includes('Admin') ? 403 : 400).json({ error: msg });
+    }
+  });
+
+  app.post('/api/omdb/season', async (req, res) => {
+    try {
+      const authHeader = req.headers.authorization || '';
+      const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      if (!idToken) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      await verifyAdminFirebaseToken(idToken);
+
+      const { imdbId = '', seasonNumber = 1 } = (req.body ?? {}) as {
+        imdbId?: string;
+        seasonNumber?: number | string;
+      };
+
+      const cleanImdb = String(imdbId).trim();
+      const sNum = Number(seasonNumber) || 1;
+      if (!cleanImdb) {
+        res.status(400).json({ error: 'Valid IMDb ID is required.' });
+        return;
+      }
+
+      const { ok, status, data } = await omdbFetchJson({
+        i: cleanImdb,
+        Season: String(sNum),
+      });
+
+      if (!ok) {
+        res.status(status === 401 ? 401 : 502).json({
+          error: (data.Error as string) || `OMDb returned HTTP ${status}.`,
+        });
+        return;
+      }
+
+      if (data.Response === 'False') {
+        res.status(404).json({
+          error: (data.Error as string) || `No episodes found for Season ${sNum}.`,
+        });
+        return;
+      }
+
+      const rawEps = Array.isArray(data.Episodes)
+        ? (data.Episodes as Array<Record<string, unknown>>)
+        : [];
+
+      const episodes = rawEps.map((ep) => ({
+        episodeNumber: Number(ep.Episode) || 1,
+        seasonNumber: sNum,
+        title: String(ep.Title || `Episode ${ep.Episode}`),
+        description: `Released: ${ep.Released || 'N/A'} · IMDb Rating: ${ep.imdbRating || 'N/A'}`,
+        durationSeconds: null,
+        imdbId: ep.imdbID && ep.imdbID !== 'N/A' ? String(ep.imdbID) : undefined,
+      }));
+
+      res.json({ episodes });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to fetch OMDb season episodes.';
       res.status(msg.includes('Admin') ? 403 : 400).json({ error: msg });
     }
   });

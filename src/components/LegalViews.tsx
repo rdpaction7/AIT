@@ -199,7 +199,7 @@ export const LegalView: React.FC<LegalViewProps> = ({ page, onNavigate, onBack }
                 AIT does not own, manufacture, license, produce, upload, host, or store any of the video files, audio tracks, streams, television series, films, or PDF materials indexed on the platform.
               </li>
               <li>
-                All catalog entries, thumbnails, metadata, and media playback references are aggregated from publicly available external APIs (such as The Movie Database — TMDB), authorized external source providers, third-party content hosts, or private user servers.
+                All catalog entries, thumbnails, metadata, and media playback references are aggregated from publicly available external APIs (such as OMDb / IMDb), authorized external source providers, third-party content hosts, or private user servers.
               </li>
               <li>
                 Playback is executed by passing streaming pointers or embedding media directly from third-party hosting servers. AIT does not maintain an archive or copy of any copyrighted material.

@@ -60,6 +60,7 @@ import type {
   MediaCategory,
   MediaItem,
   NvidiaAiConfig,
+  OmdbApiConfig,
   PremiumTier,
   SearchHistoryEntry,
   TmdbApiConfig,
@@ -98,10 +99,15 @@ export const NVIDIA_AI_CONFIG: NvidiaAiConfig = {
 };
 
 // ============================================================================
-// TMDB API CONFIGURATION
-// Replace `apiKey` below with your TMDB v3 API key or v4 Read Access Token
-// (or configure TMDB_API_KEY in the server environment).
+// OMDB & TMDB API CONFIGURATION
+// OMDb API keys auto-rotate on quota exhaustion.
 // ============================================================================
+export const OMDB_API_CONFIG: OmdbApiConfig = {
+  apiKey: '493ad2ce',
+  apiKeys: ['493ad2ce', '74ec3cf3', 'e6de6623'],
+  endpoint: 'https://www.omdbapi.com/',
+};
+
 export const TMDB_API_CONFIG: TmdbApiConfig = {
   apiKey: 'YOUR_TMDB_API_KEY_HERE',
   endpoint: 'https://api.themoviedb.org/3',
@@ -744,6 +750,7 @@ export default function App() {
           externalSources={externalSources}
           homepageConfig={homepageConfig}
           aiConfig={NVIDIA_AI_CONFIG}
+          omdbConfig={OMDB_API_CONFIG}
           tmdbConfig={TMDB_API_CONFIG}
           onBack={navigateBack}
           onRefreshData={loadCatalogData}
@@ -1492,31 +1499,33 @@ export default function App() {
             {renderMainContent()}
 
             {/* Global Aggregator Disclaimer & Legal Links */}
-            <footer className="mt-16 pt-8 border-t border-neutral-900 text-xs text-neutral-500 flex flex-col sm:flex-row items-center justify-between gap-4">
-              <div className="space-y-1 text-center sm:text-left">
-                <div className="font-medium text-neutral-300">Alive Internet Theory (AIT)</div>
-                <div className="text-neutral-500 max-w-md">
-                  Unified media indexer & stream aggregator. Media is streamed on demand from external hosts and personal servers without platform file storage.
+            {view.name !== 'player' && (
+              <footer className="mt-16 pt-8 border-t border-neutral-900 text-xs text-neutral-500 flex flex-col sm:flex-row items-center justify-between gap-4">
+                <div className="space-y-1 text-center sm:text-left">
+                  <div className="font-medium text-neutral-300">Alive Internet Theory (AIT)</div>
+                  <div className="text-neutral-500 max-w-md">
+                    Unified media indexer & stream aggregator. Media is streamed on demand from external hosts and personal servers without platform file storage.
+                  </div>
                 </div>
-              </div>
-              <div className="flex items-center gap-4 text-xs text-neutral-400 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => navigateTo({ name: 'terms' })}
-                  className="hover:text-white transition-colors"
-                >
-                  Terms of Service
-                </button>
-                <span className="text-neutral-700">·</span>
-                <button
-                  type="button"
-                  onClick={() => navigateTo({ name: 'privacy' })}
-                  className="hover:text-white transition-colors"
-                >
-                  Privacy Policy
-                </button>
-              </div>
-            </footer>
+                <div className="flex items-center gap-4 text-xs text-neutral-400 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => navigateTo({ name: 'terms' })}
+                    className="hover:text-white transition-colors"
+                  >
+                    Terms of Service
+                  </button>
+                  <span className="text-neutral-700">·</span>
+                  <button
+                    type="button"
+                    onClick={() => navigateTo({ name: 'privacy' })}
+                    className="hover:text-white transition-colors"
+                  >
+                    Privacy Policy
+                  </button>
+                </div>
+              </footer>
+            )}
           </main>
         </div>
 

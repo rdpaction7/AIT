@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Check,
@@ -39,12 +39,12 @@ import {
   aiSuggestMetadata,
 } from '../services/nvidiaAiService';
 import {
-  buildTmdbTemplateUrl,
-  fetchTmdbDetails,
-  fetchTmdbSeasonEpisodes,
-  parseTmdbCodeInput,
-  searchTmdb,
-} from '../services/tmdbService';
+  buildEmbedTemplateUrl,
+  fetchOmdbDetails,
+  fetchOmdbSeasonEpisodes,
+  parseImdbInput,
+  searchOmdb,
+} from '../services/omdbService';
 import {
   authenticateJellyfin,
   fetchJellyfinLibraryItems,
@@ -60,10 +60,11 @@ import type {
   MediaItem,
   MediaSourceType,
   NvidiaAiConfig,
+  OmdbApiConfig,
+  OmdbMediaDetails,
+  OmdbSearchResult,
+  OmdbSeasonSummary,
   TmdbApiConfig,
-  TmdbMediaDetails,
-  TmdbSearchResult,
-  TmdbSeasonSummary,
   UserProfile,
 } from '../types';
 import { CustomSelect } from './CustomSelect';
@@ -76,7 +77,8 @@ interface AdminPanelViewProps {
   externalSources: ExternalSource[];
   homepageConfig: HomepageConfig;
   aiConfig: NvidiaAiConfig;
-  tmdbConfig: TmdbApiConfig;
+  omdbConfig?: OmdbApiConfig;
+  tmdbConfig?: TmdbApiConfig;
   onBack: () => void;
   onRefreshData: () => Promise<void>;
   initialSection?: string;
@@ -101,6 +103,7 @@ const SECTION_LABELS: Record<string, string> = {
 };
 
 const SOURCE_KIND_OPTIONS: { value: ExternalSourceKind; label: string }[] = [
+  { value: 'omdb_embed', label: 'IMDb / OMDb Provider Template' },
   { value: 'tmdb_embed', label: 'TMDB Provider Template' },
   { value: 'provider', label: 'Provider' },
   { value: 'embed', label: 'Video Embed' },
@@ -122,8 +125,8 @@ const EPISODE_SOURCE_OPTIONS: { value: MediaSourceType; label: string }[] = [
   { value: 'pdf', label: 'PDF URL' },
 ];
 
-const TMDB_MODE_OPTIONS = [
-  { value: 'auto', label: 'Auto (Name or Code)' },
+const OMDB_MODE_OPTIONS = [
+  { value: 'auto', label: 'Auto (ID or Title)' },
   { value: 'movie', label: 'Movie Only' },
   { value: 'tv', label: 'TV Series Only' },
 ];
@@ -162,16 +165,18 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
   const [durationSeconds, setDurationSeconds] = useState('');
   const [authorOrCreator, setAuthorOrCreator] = useState('');
   const [externalSourceId, setExternalSourceId] = useState('');
+  const [imdbId, setImdbId] = useState('');
   const [tmdbId, setTmdbId] = useState<number | null>(null);
   const [tmdbMediaType, setTmdbMediaType] = useState<'movie' | 'tv' | ''>('');
   const [featured, setFeatured] = useState(false);
 
-  // TMDB Lookup state
-  const [tmdbQuery, setTmdbQuery] = useState('');
-  const [tmdbMode, setTmdbMode] = useState<'auto' | 'movie' | 'tv'>('auto');
-  const [tmdbResults, setTmdbResults] = useState<TmdbSearchResult[]>([]);
-  const [tmdbSeasons, setTmdbSeasons] = useState<TmdbSeasonSummary[]>([]);
-  const [tmdbBusy, setTmdbBusy] = useState(false);
+  // OMDb / IMDb Lookup & Auto-fetch state
+  const [omdbQuery, setOmdbQuery] = useState('');
+  const [omdbMode, setOmdbMode] = useState<'auto' | 'movie' | 'tv'>('auto');
+  const [omdbResults, setOmdbResults] = useState<OmdbSearchResult[]>([]);
+  const [omdbSeasons, setOmdbSeasons] = useState<OmdbSeasonSummary[]>([]);
+  const [omdbBusy, setOmdbBusy] = useState(false);
+  const lastAutoFetchedRef = useRef<string>('');
 
   // Episode manager state
   const [episodeParent, setEpisodeParent] = useState<MediaItem | null>(null);
@@ -184,8 +189,8 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
   const [epEmbedUrl, setEpEmbedUrl] = useState('');
   const [epSubtitleUrl, setEpSubtitleUrl] = useState('');
   const [epDescription, setEpDescription] = useState('');
-  const [epTmdbSeason, setEpTmdbSeason] = useState('1');
-  const [epTmdbTemplate, setEpTmdbTemplate] = useState('');
+  const [epOmdbSeason, setEpOmdbSeason] = useState('1');
+  const [epEmbedTemplate, setEpEmbedTemplate] = useState('');
 
   // Categories form
   const [catName, setCatName] = useState('');
@@ -194,7 +199,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
   // External sources form & Jellyfin publish helper
   const [srcName, setSrcName] = useState('');
   const [srcBaseUrl, setSrcBaseUrl] = useState('');
-  const [srcKind, setSrcKind] = useState<ExternalSourceKind>('tmdb_embed');
+  const [srcKind, setSrcKind] = useState<ExternalSourceKind>('omdb_embed');
   const [srcNotes, setSrcNotes] = useState('');
   const [publishingJellyfinSource, setPublishingJellyfinSource] = useState<ExternalSource | null>(null);
   const [jfAdminUser, setJfAdminUser] = useState('');
@@ -331,14 +336,16 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
     setDurationSeconds('');
     setAuthorOrCreator('');
     setExternalSourceId('');
+    setImdbId('');
     setTmdbId(null);
     setTmdbMediaType('');
-    setTmdbResults([]);
-    setTmdbSeasons([]);
+    setOmdbQuery('');
+    setOmdbResults([]);
+    setOmdbSeasons([]);
     setFeatured(false);
   };
 
-  const applyTmdbDetails = (details: TmdbMediaDetails) => {
+  const applyOmdbDetails = (details: OmdbMediaDetails) => {
     setTitle(details.title);
     setDescription(details.description);
     setCategory(details.category);
@@ -346,87 +353,152 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
     setReleaseYear(details.releaseYear ? String(details.releaseYear) : '');
     setDurationSeconds(details.durationSeconds ? String(details.durationSeconds) : '');
     setAuthorOrCreator(details.authorOrCreator);
-    setTmdbId(details.tmdbId);
-    setTmdbMediaType(details.tmdbMediaType);
-    setTmdbSeasons(details.seasons || []);
-    setTmdbResults([]);
+    setImdbId(details.imdbId);
+    setTmdbMediaType(details.mediaType);
+    setOmdbSeasons(details.seasons || []);
+    setOmdbResults([]);
 
-    const imgPath = details.posterPath || details.backdropPath;
-    if (imgPath) {
-      const base = tmdbConfig.imageBaseUrl.replace(/\/+$/, '');
-      setThumbnailUrl(`${base}${imgPath}`);
+    if (details.posterUrl) {
+      setThumbnailUrl(details.posterUrl);
     }
 
-    // Auto-fill embed URL if a TMDB Provider Template source is selected or enabled
+    // Auto-fill embed URL if a provider template source is selected or enabled
     const selectedSrc = externalSources.find((s) => s.id === externalSourceId);
-    const tmdbTemplateSrc =
-      (selectedSrc && selectedSrc.sourceKind === 'tmdb_embed' ? selectedSrc : null) ||
-      externalSources.find((s) => s.enabled && s.sourceKind === 'tmdb_embed');
+    const embedTemplateSrc =
+      (selectedSrc &&
+      (selectedSrc.sourceKind === 'omdb_embed' ||
+        selectedSrc.sourceKind === 'tmdb_embed' ||
+        selectedSrc.sourceKind === 'embed')
+        ? selectedSrc
+        : null) ||
+      externalSources.find(
+        (s) =>
+          s.enabled &&
+          (s.sourceKind === 'omdb_embed' ||
+            s.sourceKind === 'tmdb_embed' ||
+            s.sourceKind === 'embed')
+      );
 
-    if (tmdbTemplateSrc && !embedUrl.trim() && !mediaUrl.trim()) {
-      const built = buildTmdbTemplateUrl(tmdbTemplateSrc.baseUrl, {
-        tmdbId: details.tmdbId,
-        mediaType: details.tmdbMediaType,
+    if (embedTemplateSrc && !embedUrl.trim() && !mediaUrl.trim()) {
+      const built = buildEmbedTemplateUrl(embedTemplateSrc.baseUrl, {
+        id: details.imdbId,
+        imdbId: details.imdbId,
+        mediaType: details.mediaType,
         season: 1,
         episode: 1,
       });
       if (built) {
-        setExternalSourceId(tmdbTemplateSrc.id);
+        setExternalSourceId(embedTemplateSrc.id);
         setSourceType('embed');
         setEmbedUrl(built);
       }
     }
 
     setStatusMsg(
-      `Imported "${details.title}" (${categoryLabel(details.category)}${
+      `Auto-fetched "${details.title}" (${categoryLabel(details.category)}${
         details.genres.length ? ` · ${details.genres.join(', ')}` : ''
-      }) from TMDB #${details.tmdbId}.`
+      }) from IMDb ${details.imdbId}.`
     );
   };
 
-  const handleTmdbLookup = async () => {
-    const q = tmdbQuery.trim();
+  const handleOmdbLookup = async (overrideQuery?: string) => {
+    const q = (overrideQuery ?? omdbQuery).trim();
     if (!q) {
-      setErrorMsg('Enter a movie/series title or TMDB code (e.g. 550 or tv/1399).');
+      setErrorMsg('Enter an IMDb ID (e.g. tt1375666) or Title (e.g. Inception).');
       return;
     }
     setErrorMsg(null);
     setStatusMsg(null);
-    setTmdbBusy(true);
+    setOmdbBusy(true);
     try {
-      const parsedCode = parseTmdbCodeInput(q);
-      if (parsedCode) {
-        const effectiveType =
-          parsedCode.mediaType || (tmdbMode === 'auto' ? 'auto' : tmdbMode);
-        const details = await fetchTmdbDetails(tmdbConfig, parsedCode.tmdbId, effectiveType);
-        applyTmdbDetails(details);
+      const parsed = parseImdbInput(q);
+      const effectiveType = omdbMode;
+      if (parsed?.imdbId) {
+        const details = await fetchOmdbDetails({
+          imdbId: parsed.imdbId,
+          mediaType: effectiveType,
+        });
+        applyOmdbDetails(details);
       } else {
-        const searchType = tmdbMode === 'auto' ? 'multi' : tmdbMode;
-        const results = await searchTmdb(tmdbConfig, q, searchType);
-        setTmdbResults(results);
-        if (results.length === 0) {
-          setErrorMsg(`No TMDB results found for "${q}".`);
+        // Try direct exact title fetch first
+        try {
+          const directDetails = await fetchOmdbDetails({
+            title: q,
+            mediaType: effectiveType,
+          });
+          if (directDetails && directDetails.title.toLowerCase() === q.toLowerCase()) {
+            applyOmdbDetails(directDetails);
+            return;
+          }
+        } catch {
+          // Fall back to title search
+        }
+
+        const results = await searchOmdb(q, effectiveType);
+        setOmdbResults(results);
+        if (results.length === 1) {
+          const details = await fetchOmdbDetails({
+            imdbId: results[0].imdbId,
+            mediaType: results[0].mediaType,
+          });
+          applyOmdbDetails(details);
+        } else if (results.length === 0) {
+          setErrorMsg(`No OMDb results found for "${q}".`);
         }
       }
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'TMDB lookup failed.');
+      setErrorMsg(err instanceof Error ? err.message : 'OMDb lookup failed.');
     } finally {
-      setTmdbBusy(false);
+      setOmdbBusy(false);
     }
   };
 
-  const handleSelectTmdbResult = async (result: TmdbSearchResult) => {
+  const handleSelectOmdbResult = async (result: OmdbSearchResult) => {
     setErrorMsg(null);
-    setTmdbBusy(true);
+    setOmdbBusy(true);
     try {
-      const details = await fetchTmdbDetails(tmdbConfig, result.tmdbId, result.mediaType);
-      applyTmdbDetails(details);
+      const details = await fetchOmdbDetails({
+        imdbId: result.imdbId,
+        mediaType: result.mediaType,
+      });
+      applyOmdbDetails(details);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to load TMDB details.');
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to load OMDb details.');
     } finally {
-      setTmdbBusy(false);
+      setOmdbBusy(false);
     }
   };
+
+  // Auto-fetch hook: automatically fetches when admin enters an IMDb ID or pauses typing a title
+  useEffect(() => {
+    const trimmed = omdbQuery.trim();
+    if (!trimmed) {
+      setOmdbResults([]);
+      return;
+    }
+
+    // 1. Instant auto-fetch if it's an IMDb ID (e.g. tt1234567 or imdb URL)
+    const imdbMatch = trimmed.match(/(?:imdb\.com\/title\/)?(tt\d{5,12})/i);
+    if (imdbMatch) {
+      const id = imdbMatch[1].toLowerCase();
+      if (id !== lastAutoFetchedRef.current) {
+        lastAutoFetchedRef.current = id;
+        void handleOmdbLookup(id);
+      }
+      return;
+    }
+
+    // 2. Debounced search/fetch if it's a title of at least 3 characters
+    if (trimmed.length < 3) return;
+    const timer = setTimeout(() => {
+      if (trimmed !== lastAutoFetchedRef.current) {
+        lastAutoFetchedRef.current = trimmed;
+        void handleOmdbLookup(trimmed);
+      }
+    }, 600);
+
+    return () => clearTimeout(timer);
+  }, [omdbQuery, omdbMode]);
 
   const startEditItem = async (item: MediaItem) => {
     setErrorMsg(null);
@@ -440,6 +512,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
     setSourceType(item.sourceType);
     setDurationSeconds(item.durationSeconds ? String(item.durationSeconds) : '');
     setAuthorOrCreator(item.authorOrCreator);
+    setImdbId(item.imdbId || (item.tmdbId ? `tt${item.tmdbId}` : ''));
     setTmdbId(item.tmdbId ?? null);
     setTmdbMediaType(item.tmdbMediaType ?? '');
     setFeatured(item.featured);
@@ -492,6 +565,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
           authorOrCreator,
           featured,
           externalSourceId,
+          imdbId: imdbId.trim() || null,
           tmdbId,
           tmdbMediaType,
         },
@@ -576,8 +650,14 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
   const openEpisodesManager = async (item: MediaItem) => {
     setEpisodeParent(item);
     const defaultTpl =
-      externalSources.find((s) => s.enabled && s.sourceKind === 'tmdb_embed')?.baseUrl || '';
-    setEpTmdbTemplate(defaultTpl);
+      externalSources.find(
+        (s) =>
+          s.enabled &&
+          (s.sourceKind === 'omdb_embed' ||
+            s.sourceKind === 'tmdb_embed' ||
+            s.sourceKind === 'embed')
+      )?.baseUrl || '';
+    setEpEmbedTemplate(defaultTpl);
     try {
       const list = await fetchEpisodes(item.id);
       setEpisodes(list);
@@ -587,22 +667,29 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
     }
   };
 
-  const handleImportTmdbSeason = async () => {
-    if (!episodeParent?.tmdbId) return;
-    const seasonNum = Math.max(1, Number(epTmdbSeason) || 1);
+  const handleImportOmdbSeason = async () => {
+    if (!episodeParent) return;
+    const parentImdbId =
+      episodeParent.imdbId || (episodeParent.tmdbId ? `tt${episodeParent.tmdbId}` : '');
+    if (!parentImdbId) {
+      setErrorMsg('Series IMDb ID is required to import episodes from OMDb.');
+      return;
+    }
+    const seasonNum = Math.max(1, Number(epOmdbSeason) || 1);
     setErrorMsg(null);
     setBusy(true);
     try {
-      const seasonEps = await fetchTmdbSeasonEpisodes(tmdbConfig, episodeParent.tmdbId, seasonNum);
+      const seasonEps = await fetchOmdbSeasonEpisodes(parentImdbId, seasonNum);
       if (seasonEps.length === 0) {
-        setErrorMsg(`No episodes found on TMDB for Season ${seasonNum}.`);
+        setErrorMsg(`No episodes found on OMDb for Season ${seasonNum}.`);
         return;
       }
       let addedCount = 0;
       for (const ep of seasonEps) {
-        const builtEmbed = epTmdbTemplate.trim()
-          ? buildTmdbTemplateUrl(epTmdbTemplate.trim(), {
-              tmdbId: episodeParent.tmdbId,
+        const builtEmbed = epEmbedTemplate.trim()
+          ? buildEmbedTemplateUrl(epEmbedTemplate.trim(), {
+              id: ep.imdbId || parentImdbId,
+              imdbId: ep.imdbId || parentImdbId,
               mediaType: 'tv',
               season: ep.seasonNumber,
               episode: ep.episodeNumber,
@@ -622,9 +709,9 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
         addedCount += 1;
       }
       setEpisodes(await fetchEpisodes(episodeParent.id));
-      setStatusMsg(`Imported ${addedCount} Season ${seasonNum} episodes from TMDB.`);
+      setStatusMsg(`Imported ${addedCount} Season ${seasonNum} episodes from OMDb.`);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to import TMDB season episodes.');
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to import OMDb season episodes.');
     } finally {
       setBusy(false);
     }
@@ -797,19 +884,29 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
       {/* CONTENT */}
       {section === 'content' && (
         <div className="space-y-8">
-          {/* TMDB Auto-Import Bar */}
+          {/* OMDb / IMDb Auto-Import Bar */}
           <div className="border border-neutral-800 rounded-2xl p-5 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
-                <h2 className="text-base font-semibold text-white">Import from TMDB</h2>
-                <p className="text-xs text-neutral-500 mt-0.5">
-                  Search by movie/series name or enter a TMDB ID code to auto-fill poster, details, category (Movie / TV / Anime), and genres.
+                <h2 className="text-base font-semibold text-white flex items-center gap-2">
+                  <span>Import from OMDb / IMDb</span>
+                  <span className="text-[10px] font-semibold tracking-wider uppercase px-2 py-0.5 rounded-full bg-neutral-900 border border-neutral-800 text-neutral-300">
+                    Auto-Fetch
+                  </span>
+                </h2>
+                <p className="text-xs text-neutral-400 mt-0.5">
+                  Enter an IMDb ID (e.g. <span className="text-neutral-200 font-mono">tt1375666</span>) or Title (e.g. <span className="text-neutral-200">Inception</span>) — poster, category, genres, and metadata auto-fetch instantly.
                 </p>
               </div>
-              {tmdbId && (
-                <span className="px-3 py-1 rounded-full border border-neutral-800 text-xs font-mono-tabular text-neutral-300">
-                  TMDB #{tmdbId}
-                </span>
+              {imdbId && (
+                <a
+                  href={`https://www.imdb.com/title/${imdbId}/`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="px-3 py-1 rounded-full border border-neutral-800 text-xs font-mono text-neutral-300 hover:text-white hover:border-neutral-700 transition-colors inline-flex items-center gap-1.5"
+                >
+                  <span>IMDb #{imdbId}</span>
+                </a>
               )}
             </div>
 
@@ -821,50 +918,54 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                 />
                 <input
                   type="text"
-                  value={tmdbQuery}
-                  onChange={(e) => setTmdbQuery(e.target.value)}
+                  value={omdbQuery}
+                  onChange={(e) => setOmdbQuery(e.target.value)}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter') {
                       e.preventDefault();
-                      void handleTmdbLookup();
+                      void handleOmdbLookup();
                     }
                   }}
-                  placeholder="Title or TMDB code (e.g. Inception, 550, tv/1399)"
+                  placeholder="IMDb ID (e.g. tt1375666) or Title (e.g. Inception)..."
                   className="w-full h-11 pl-10 pr-3.5 rounded-xl bg-black border border-neutral-800 text-sm text-white placeholder:text-neutral-500 focus:outline-none focus:border-neutral-500"
                 />
               </div>
 
               <CustomSelect
-                value={tmdbMode}
-                options={TMDB_MODE_OPTIONS}
-                onChange={(v) => setTmdbMode(v as 'auto' | 'movie' | 'tv')}
-                ariaLabel="TMDB Lookup Mode"
+                value={omdbMode}
+                options={OMDB_MODE_OPTIONS}
+                onChange={(v) => setOmdbMode(v as 'auto' | 'movie' | 'tv')}
+                ariaLabel="OMDb Lookup Mode"
                 className="sm:w-48"
               />
 
               <button
                 type="button"
-                disabled={tmdbBusy}
-                onClick={handleTmdbLookup}
-                className="h-11 px-5 rounded-full bg-white text-black text-xs font-medium hover:bg-neutral-200 disabled:opacity-50 flex items-center justify-center gap-1.5 shrink-0"
+                disabled={omdbBusy}
+                onClick={() => void handleOmdbLookup()}
+                className="h-11 px-5 rounded-full bg-white text-black text-xs font-medium hover:bg-neutral-200 disabled:opacity-50 flex items-center justify-center gap-1.5 shrink-0 transition-colors"
               >
-                <DownloadCloud className="w-4 h-4" />
-                <span>{tmdbBusy ? 'Fetching...' : 'Fetch TMDB'}</span>
+                {omdbBusy ? (
+                  <RefreshCw className="w-4 h-4 animate-spin" />
+                ) : (
+                  <DownloadCloud className="w-4 h-4" />
+                )}
+                <span>{omdbBusy ? 'Fetching...' : 'Fetch OMDb'}</span>
               </button>
             </div>
 
-            {tmdbResults.length > 0 && (
+            {omdbResults.length > 0 && (
               <div className="border border-neutral-800 rounded-xl divide-y divide-neutral-900 max-h-72 overflow-y-auto">
-                {tmdbResults.map((res) => (
+                {omdbResults.map((res) => (
                   <button
-                    key={`${res.mediaType}-${res.tmdbId}`}
+                    key={res.imdbId}
                     type="button"
-                    onClick={() => handleSelectTmdbResult(res)}
+                    onClick={() => handleSelectOmdbResult(res)}
                     className="w-full p-3 text-left hover:bg-neutral-950 transition-colors flex items-center gap-3"
                   >
-                    {res.posterPath ? (
+                    {res.posterUrl ? (
                       <img
-                        src={`${tmdbConfig.imageBaseUrl.replace(/\/+$/, '')}${res.posterPath}`}
+                        src={res.posterUrl}
                         alt={res.title}
                         className="w-10 h-14 rounded-lg object-cover border border-neutral-800 shrink-0"
                       />
@@ -877,7 +978,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                       <div className="text-sm font-medium text-white truncate">{res.title}</div>
                       <div className="text-xs text-neutral-500 font-mono-tabular mt-0.5">
                         {res.mediaType === 'tv' ? 'TV Series' : 'Movie'}
-                        {res.releaseYear ? ` · ${res.releaseYear}` : ''} · TMDB #{res.tmdbId}
+                        {res.releaseYear ? ` · ${res.releaseYear}` : ''} · IMDb {res.imdbId}
                       </div>
                     </div>
                   </button>
@@ -885,9 +986,9 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
               </div>
             )}
 
-            {tmdbSeasons.length > 0 && (
+            {omdbSeasons.length > 0 && (
               <p className="text-xs text-neutral-400">
-                Detected {tmdbSeasons.length} seasons on TMDB. Publish this series first, then click <span className="text-white">Episodes</span> below to batch-import any season.
+                Detected {omdbSeasons.length} seasons on OMDb. Publish this series first, then click <span className="text-white">Episodes</span> below to batch-import any season.
               </p>
             )}
           </div>
@@ -983,6 +1084,29 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                   onChange={(e) => setReleaseYear(e.target.value)}
                   className="w-full h-11 px-3.5 rounded-xl bg-black border border-neutral-800 text-sm text-white focus:outline-none focus:border-neutral-500"
                 />
+              </div>
+
+              <div>
+                <label className="block text-xs text-neutral-400 mb-1.5">IMDb ID</label>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    value={imdbId}
+                    onChange={(e) => setImdbId(e.target.value)}
+                    placeholder="e.g. tt1375666"
+                    className="w-full h-11 px-3.5 rounded-xl bg-black border border-neutral-800 text-sm font-mono text-white focus:outline-none focus:border-neutral-500"
+                  />
+                  {imdbId && (
+                    <a
+                      href={`https://www.imdb.com/title/${imdbId}/`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="h-11 px-3 rounded-xl border border-neutral-800 text-xs text-neutral-300 hover:text-white flex items-center shrink-0 transition-colors"
+                    >
+                      IMDb
+                    </a>
+                  )}
+                </div>
               </div>
 
               <div>
@@ -1143,31 +1267,31 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                 </button>
               </div>
 
-              {episodeParent.tmdbId && (
+              {(episodeParent.imdbId || episodeParent.tmdbId) && (
                 <div className="border border-neutral-800 rounded-xl p-3.5 space-y-2.5">
                   <div className="text-xs font-medium text-neutral-300">
-                    Batch Import Season from TMDB #{episodeParent.tmdbId}
+                    Batch Import Season from OMDb ({episodeParent.imdbId || (episodeParent.tmdbId ? `tt${episodeParent.tmdbId}` : '')})
                   </div>
                   <div className="flex flex-col sm:flex-row gap-2">
                     <input
                       type="number"
                       min={1}
-                      value={epTmdbSeason}
-                      onChange={(e) => setEpTmdbSeason(e.target.value)}
+                      value={epOmdbSeason}
+                      onChange={(e) => setEpOmdbSeason(e.target.value)}
                       placeholder="Season #"
                       className="sm:w-28 h-10 px-3 rounded-xl bg-black border border-neutral-800 text-xs text-white"
                     />
                     <input
                       type="text"
-                      value={epTmdbTemplate}
-                      onChange={(e) => setEpTmdbTemplate(e.target.value)}
+                      value={epEmbedTemplate}
+                      onChange={(e) => setEpEmbedTemplate(e.target.value)}
                       placeholder="Optional embed template: https://.../{type}/{id}/{season}/{episode}"
                       className="flex-1 h-10 px-3 rounded-xl bg-black border border-neutral-800 text-xs text-white"
                     />
                     <button
                       type="button"
                       disabled={busy}
-                      onClick={handleImportTmdbSeason}
+                      onClick={handleImportOmdbSeason}
                       className="h-10 px-4 rounded-full bg-white text-black text-xs font-medium hover:bg-neutral-200 disabled:opacity-50 shrink-0"
                     >
                       Import Season
@@ -1292,6 +1416,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                       <div className="text-sm font-medium text-white truncate">{item.title}</div>
                       <div className="text-xs text-neutral-500">
                         {categoryLabel(item.category)}
+                        {item.imdbId ? ` · ${item.imdbId}` : ''}
                         {item.featured ? ' · Featured' : ''}
                       </div>
                     </div>
@@ -1495,6 +1620,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                             authorOrCreator: item.authorOrCreator,
                             featured: !item.featured,
                             externalSourceId: secret?.externalSourceId || '',
+                            imdbId: item.imdbId ?? null,
                             tmdbId: item.tmdbId ?? null,
                             tmdbMediaType: item.tmdbMediaType ?? '',
                           },
@@ -1557,7 +1683,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
               <input
                 type="text"
                 required
-                placeholder="Provider name (e.g. TMDB Embed, My Jellyfin)"
+                placeholder="Provider name (e.g. IMDb Embed, My Jellyfin)"
                 value={srcName}
                 onChange={(e) => setSrcName(e.target.value)}
                 className="h-11 px-3.5 rounded-xl bg-black border border-neutral-800 text-sm text-white"
@@ -1566,8 +1692,8 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                 type="url"
                 required
                 placeholder={
-                  srcKind === 'tmdb_embed'
-                    ? 'https://provider.example/embed/{type}/{id}'
+                  srcKind === 'omdb_embed' || srcKind === 'tmdb_embed'
+                    ? 'https://provider.example/embed/{type}/{imdb}'
                     : 'https://example.org'
                 }
                 value={srcBaseUrl}
@@ -1581,9 +1707,9 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                 ariaLabel="Source Kind"
               />
             </div>
-            {srcKind === 'tmdb_embed' && (
+            {(srcKind === 'omdb_embed' || srcKind === 'tmdb_embed') && (
               <p className="text-xs text-neutral-500">
-                Template placeholders supported: <span className="text-neutral-300">{'{type}'}</span> (movie/tv), <span className="text-neutral-300">{'{id}'}</span> (TMDB code), <span className="text-neutral-300">{'{season}'}</span>, <span className="text-neutral-300">{'{episode}'}</span>.
+                Template placeholders supported: <span className="text-neutral-300">{'{type}'}</span> (movie/tv), <span className="text-neutral-300">{'{id}'}</span> or <span className="text-neutral-300">{'{imdb}'}</span> (IMDb ID), <span className="text-neutral-300">{'{season}'}</span>, <span className="text-neutral-300">{'{episode}'}</span>.
               </p>
             )}
             <input
@@ -1727,7 +1853,9 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                           setSourceType(
                             src.sourceKind === 'pdf'
                               ? 'pdf'
-                              : src.sourceKind === 'embed' || src.sourceKind === 'tmdb_embed'
+                              : src.sourceKind === 'embed' ||
+                                src.sourceKind === 'omdb_embed' ||
+                                src.sourceKind === 'tmdb_embed'
                               ? 'embed'
                               : 'direct'
                           );

@@ -169,6 +169,7 @@ export interface MediaDraftInput {
   authorOrCreator: string;
   featured: boolean;
   externalSourceId?: string;
+  imdbId?: string | null;
   tmdbId?: number | null;
   tmdbMediaType?: 'movie' | 'tv' | '';
 }
@@ -199,6 +200,10 @@ export async function saveMediaItem(
   const cleanMediaUrl = sanitizeUrlOrEmpty(input.mediaUrl, 2048);
   const cleanEmbedUrl = sanitizeUrlOrEmpty(input.embedUrl, 2048);
   const cleanSubtitleUrl = sanitizeUrlOrEmpty(input.subtitleUrl, 2048);
+  const cleanImdbId =
+    typeof input.imdbId === 'string' && /^tt\d{1,15}$/i.test(input.imdbId.trim())
+      ? input.imdbId.trim()
+      : null;
   const cleanTmdbId =
     input.tmdbId && Number.isInteger(input.tmdbId) && input.tmdbId >= 1 && input.tmdbId <= 999999999
       ? input.tmdbId
@@ -237,6 +242,7 @@ export async function saveMediaItem(
         authorOrCreator: clampString(input.authorOrCreator, 200),
         featured: Boolean(input.featured),
         viewCount: 0,
+        imdbId: cleanImdbId,
         tmdbId: cleanTmdbId,
         tmdbMediaType: cleanTmdbMediaType,
         createdBy: adminUid,
@@ -257,6 +263,7 @@ export async function saveMediaItem(
         durationSeconds: cleanDuration,
         authorOrCreator: clampString(input.authorOrCreator, 200),
         featured: Boolean(input.featured),
+        imdbId: cleanImdbId,
         tmdbId: cleanTmdbId,
         tmdbMediaType: cleanTmdbMediaType,
         updatedAt: serverTimestamp(),

@@ -19,6 +19,7 @@ export interface MediaItem {
   authorOrCreator: string;
   featured: boolean;
   viewCount: number;
+  imdbId?: string | null;
   tmdbId?: number | null;
   tmdbMediaType?: 'movie' | 'tv' | '';
   createdBy: string;
@@ -62,6 +63,7 @@ export interface CategoryItem {
 }
 
 export type ExternalSourceKind =
+  | 'omdb_embed'
   | 'tmdb_embed'
   | 'embed'
   | 'direct_video'
@@ -150,6 +152,50 @@ export interface NvidiaAiConfig {
   apiKey: string;
   endpoint: string;
   model: string;
+}
+
+export interface OmdbApiConfig {
+  apiKey: string;
+  apiKeys?: string[];
+  endpoint: string;
+}
+
+export interface OmdbSearchResult {
+  imdbId: string;
+  title: string;
+  releaseYear: number | null;
+  posterUrl: string;
+  mediaType: 'movie' | 'tv';
+}
+
+export interface OmdbSeasonSummary {
+  seasonNumber: number;
+  name: string;
+}
+
+export interface OmdbMediaDetails {
+  imdbId: string;
+  title: string;
+  description: string;
+  releaseYear: number | null;
+  posterUrl: string;
+  durationSeconds: number | null;
+  authorOrCreator: string;
+  category: MediaCategory;
+  genres: string[];
+  seasons: OmdbSeasonSummary[];
+  totalSeasons: number;
+  imdbRating?: string;
+  mediaType: 'movie' | 'tv';
+}
+
+export interface OmdbEpisodePreview {
+  episodeNumber: number;
+  seasonNumber: number;
+  title: string;
+  description: string;
+  durationSeconds: number | null;
+  imdbId?: string;
 }
 
 export interface TmdbApiConfig {
