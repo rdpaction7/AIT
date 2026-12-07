@@ -1,3 +1,4 @@
+import { spawn } from 'child_process';
 import crypto from 'crypto';
 import express from 'express';
 import fs from 'fs';
@@ -231,36 +232,195 @@ async function safeFetchWithRedirects(
   throw new Error('Too many redirects from external media source.');
 }
 
-function detectFormatFromHints(urlStr: string, contentType: string | null): string {
+const BROWSER_UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+interface FfprobeStreamSummary {
+  videoCodec: string;
+  pixFmt: string;
+  audioCodec: string;
+  durationSeconds: number | null;
+  needsVideoTranscode: boolean;
+  needsAudioTranscode: boolean;
+  needsRemux: boolean;
+  checkedAt: number;
+}
+
+const ffprobeCache = new Map<string, FfprobeStreamSummary>();
+
+async function inspectMediaWithFfprobe(targetUrl: string): Promise<FfprobeStreamSummary> {
+  const cached = ffprobeCache.get(targetUrl);
+  if (cached && Date.now() - cached.checkedAt < 10 * 60 * 1000) {
+    return cached;
+  }
+
+  return new Promise((resolve) => {
+    const args = [
+      '-v',
+      'error',
+      '-user_agent',
+      BROWSER_UA,
+      '-show_entries',
+      'stream=codec_type,codec_name,pix_fmt',
+      '-show_entries',
+      'format=duration,format_name',
+      '-of',
+      'json',
+      targetUrl,
+    ];
+    const child = spawn('ffprobe', args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = '';
+    const timer = setTimeout(() => {
+      try {
+        child.kill('SIGKILL');
+      } catch {}
+      resolve({
+        videoCodec: '',
+        pixFmt: '',
+        audioCodec: '',
+        durationSeconds: null,
+        needsVideoTranscode: true,
+        needsAudioTranscode: true,
+        needsRemux: true,
+        checkedAt: Date.now(),
+      });
+    }, 9000);
+
+    child.stdout.on('data', (chunk: Buffer) => {
+      stdout += chunk.toString('utf8');
+    });
+
+    child.on('close', () => {
+      clearTimeout(timer);
+      try {
+        const parsed = JSON.parse(stdout) as {
+          streams?: Array<{ codec_type?: string; codec_name?: string; pix_fmt?: string }>;
+          format?: { duration?: string; format_name?: string };
+        };
+        const videoStream = parsed.streams?.find((s) => s.codec_type === 'video');
+        const audioStream = parsed.streams?.find((s) => s.codec_type === 'audio');
+        const videoCodec = (videoStream?.codec_name || '').toLowerCase();
+        const pixFmt = (videoStream?.pix_fmt || '').toLowerCase();
+        const audioCodec = (audioStream?.codec_name || '').toLowerCase();
+        const formatName = (parsed.format?.format_name || '').toLowerCase();
+        const durNum = Number(parsed.format?.duration);
+        const durationSeconds = Number.isFinite(durNum) && durNum > 0 ? Math.round(durNum) : null;
+
+        const browserVideoCodecs = new Set(['h264', 'vp8', 'vp9', 'av1']);
+        const browserAudioCodecs = new Set(['aac', 'mp3', 'opus', 'vorbis', 'flac']);
+        const is10Bit = pixFmt.includes('10') || pixFmt.includes('12');
+
+        const needsVideoTranscode = Boolean(
+          videoCodec && (!browserVideoCodecs.has(videoCodec) || is10Bit)
+        );
+        const needsAudioTranscode = Boolean(
+          audioCodec && !browserAudioCodecs.has(audioCodec)
+        );
+        const needsRemux =
+          formatName.includes('matroska') || needsVideoTranscode || needsAudioTranscode;
+
+        const summary: FfprobeStreamSummary = {
+          videoCodec,
+          pixFmt,
+          audioCodec,
+          durationSeconds,
+          needsVideoTranscode,
+          needsAudioTranscode,
+          needsRemux,
+          checkedAt: Date.now(),
+        };
+        ffprobeCache.set(targetUrl, summary);
+        resolve(summary);
+      } catch {
+        const fallback: FfprobeStreamSummary = {
+          videoCodec: '',
+          pixFmt: '',
+          audioCodec: '',
+          durationSeconds: null,
+          needsVideoTranscode: true,
+          needsAudioTranscode: true,
+          needsRemux: true,
+          checkedAt: Date.now(),
+        };
+        resolve(fallback);
+      }
+    });
+  });
+}
+
+function detectFormatFromHints(
+  urlStr: string,
+  contentType: string | null,
+  contentDisposition?: string | null
+): string {
   const ct = (contentType || '').toLowerCase();
+  const cd = (contentDisposition || '').toLowerCase();
   const cleanPath = urlStr.split('?')[0].split('#')[0].toLowerCase();
-  if (ct.includes('mpegurl') || cleanPath.endsWith('.m3u8')) return 'hls';
-  if (ct.includes('video/webm') || cleanPath.endsWith('.webm')) return 'webm';
-  if (ct.includes('matroska') || cleanPath.endsWith('.mkv')) return 'mkv';
-  if (ct.includes('video/mp4') || cleanPath.endsWith('.mp4') || cleanPath.endsWith('.m4v')) return 'mp4';
-  if (ct.startsWith('audio/') || cleanPath.endsWith('.mp3') || cleanPath.endsWith('.aac') || cleanPath.endsWith('.ogg') || cleanPath.endsWith('.flac')) return 'audio';
-  if (ct.includes('application/pdf') || cleanPath.endsWith('.pdf')) return 'pdf';
+  if (ct.includes('mpegurl') || cleanPath.endsWith('.m3u8') || cd.includes('.m3u8')) return 'hls';
+  if (ct.includes('video/webm') || cleanPath.endsWith('.webm') || cd.includes('.webm')) return 'webm';
+  if (
+    ct.includes('matroska') ||
+    ct.includes('video/mkv') ||
+    ct.includes('/x-mkv') ||
+    cleanPath.endsWith('.mkv') ||
+    cd.includes('.mkv')
+  ) {
+    return 'mkv';
+  }
+  if (
+    ct.includes('video/mp4') ||
+    cleanPath.endsWith('.mp4') ||
+    cleanPath.endsWith('.m4v') ||
+    cd.includes('.mp4') ||
+    cd.includes('.m4v')
+  ) {
+    return 'mp4';
+  }
+  if (
+    ct.startsWith('audio/') ||
+    cleanPath.endsWith('.mp3') ||
+    cleanPath.endsWith('.aac') ||
+    cleanPath.endsWith('.ogg') ||
+    cleanPath.endsWith('.flac') ||
+    cd.includes('.mp3') ||
+    cd.includes('.flac')
+  ) {
+    return 'audio';
+  }
+  if (ct.includes('application/pdf') || cleanPath.endsWith('.pdf') || cd.includes('.pdf')) {
+    return 'pdf';
+  }
   if (ct.startsWith('video/')) return 'mp4';
   return 'unknown';
 }
 
-function inferInlineContentType(urlStr: string, upstreamCt: string | null): string {
+function inferInlineContentType(
+  urlStr: string,
+  upstreamCt: string | null,
+  contentDisposition?: string | null
+): string {
   const ct = (upstreamCt || '').split(';')[0].trim().toLowerCase();
+  const cd = (contentDisposition || '').toLowerCase();
   const cleanPath = urlStr.split('?')[0].split('#')[0].toLowerCase();
-  // Chrome/Android Chrome demuxes Matroska (.mkv) reliably when served as video/webm rather than octet-stream or strict x-matroska
-  if (cleanPath.endsWith('.mkv') || ct === 'video/x-matroska') {
+  if (
+    cleanPath.endsWith('.mkv') ||
+    cd.includes('.mkv') ||
+    ct === 'video/x-matroska' ||
+    ct === 'video/mkv' ||
+    ct === 'video/x-mkv'
+  ) {
     return 'video/webm';
   }
   if (ct && ct !== 'application/octet-stream' && ct !== 'binary/octet-stream') {
     return ct;
   }
-  if (cleanPath.endsWith('.m3u8')) return 'application/vnd.apple.mpegurl';
+  if (cleanPath.endsWith('.m3u8') || cd.includes('.m3u8')) return 'application/vnd.apple.mpegurl';
   if (cleanPath.endsWith('.ts')) return 'video/mp2t';
   if (cleanPath.endsWith('.m4s')) return 'video/iso.segment';
-  if (cleanPath.endsWith('.webm')) return 'video/webm';
-  if (cleanPath.endsWith('.mp3')) return 'audio/mpeg';
-  if (cleanPath.endsWith('.ogg')) return 'audio/ogg';
-  if (cleanPath.endsWith('.pdf')) return 'application/pdf';
+  if (cleanPath.endsWith('.webm') || cd.includes('.webm')) return 'video/webm';
+  if (cleanPath.endsWith('.mp3') || cd.includes('.mp3')) return 'audio/mpeg';
+  if (cleanPath.endsWith('.ogg') || cd.includes('.ogg')) return 'audio/ogg';
+  if (cleanPath.endsWith('.pdf') || cd.includes('.pdf')) return 'application/pdf';
   return 'video/mp4';
 }
 
@@ -768,32 +928,36 @@ async function startServer() {
       if (!res.writableEnded) controller.abort();
     });
 
-    const BROWSER_UA =
-      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
-
     try {
+      // Try HEAD first so direct download hosts without Range support don't begin pushing multi-GB bodies
       let { response: upstream, finalUrl } = await safeFetchWithRedirects(
         targetUrl,
         {
+          method: 'HEAD',
+          headers: { 'User-Agent': BROWSER_UA },
+          signal: controller.signal,
+        }
+      );
+
+      // Fall back to tiny ranged GET if HEAD is unsupported/rejected or missing content-type
+      if (
+        upstream.status === 405 ||
+        upstream.status === 501 ||
+        upstream.status === 400 ||
+        upstream.status === 403 ||
+        (upstream.ok && !upstream.headers.get('content-type'))
+      ) {
+        await upstream.body?.cancel().catch(() => {});
+        const getAttempt = await safeFetchWithRedirects(targetUrl, {
           method: 'GET',
           headers: {
             Range: 'bytes=0-1',
             'User-Agent': BROWSER_UA,
           },
           signal: controller.signal,
-        }
-      );
-
-      // Some direct download servers/workers reject tiny byte ranges (416/405/501); fall back to HEAD
-      if (upstream.status === 416 || upstream.status === 405 || upstream.status === 501) {
-        await upstream.body?.cancel().catch(() => {});
-        const headAttempt = await safeFetchWithRedirects(targetUrl, {
-          method: 'HEAD',
-          headers: { 'User-Agent': BROWSER_UA },
-          signal: controller.signal,
         });
-        upstream = headAttempt.response;
-        finalUrl = headAttempt.finalUrl;
+        upstream = getAttempt.response;
+        finalUrl = getAttempt.finalUrl;
       }
 
       if (!upstream.ok && upstream.status !== 206) {
@@ -826,11 +990,11 @@ async function startServer() {
         return;
       }
 
-      // Cancel tiny probe body immediately once validated
       await upstream.body?.cancel().catch(() => {});
 
       const ct = upstream.headers.get('content-type');
-      const cd = (upstream.headers.get('content-disposition') || '').toLowerCase();
+      const cd = upstream.headers.get('content-disposition') || '';
+      const cdLower = cd.toLowerCase();
       const acceptRanges = (upstream.headers.get('accept-ranges') || '').toLowerCase();
       const contentRange = upstream.headers.get('content-range');
       const contentLength = upstream.headers.get('content-length');
@@ -843,7 +1007,7 @@ async function startServer() {
         return;
       }
 
-      const format = detectFormatFromHints(finalUrl, ct);
+      const detectedFormat = detectFormatFromHints(finalUrl, ct, cd);
       const rangeSupported = upstream.status === 206 || acceptRanges.includes('bytes');
 
       let totalBytes: number | null = null;
@@ -854,12 +1018,33 @@ async function startServer() {
         totalBytes = Number(contentLength);
       }
 
+      // Inspect MKV / octet-stream / unknown video downloads via ffprobe so HEVC/10bit/EAC3/MKV play smoothly in all browsers
+      if (detectedFormat === 'mkv' || (detectedFormat === 'unknown' && category !== 'pdf' && category !== 'music')) {
+        const probeInfo = await inspectMediaWithFfprobe(finalUrl);
+        if (probeInfo.needsRemux) {
+          res.json({
+            status: 'ready',
+            format: 'mp4',
+            transcoded: true,
+            rangeSupported: false,
+            seekSupported: rangeSupported,
+            durationSeconds: probeInfo.durationSeconds,
+            forcedAttachment: cdLower.includes('attachment'),
+            contentType: 'video/mp4',
+            totalBytes: null,
+            hasSubtitle: Boolean(sealed.subtitleUrl),
+          });
+          return;
+        }
+      }
+
       res.json({
         status: 'ready',
-        format,
+        format: detectedFormat,
         rangeSupported,
-        forcedAttachment: cd.includes('attachment'),
-        contentType: inferInlineContentType(finalUrl, ct),
+        seekSupported: rangeSupported,
+        forcedAttachment: cdLower.includes('attachment'),
+        contentType: inferInlineContentType(finalUrl, ct, cd),
         totalBytes,
         hasSubtitle: Boolean(sealed.subtitleUrl),
       });
@@ -924,6 +1109,106 @@ async function startServer() {
     }
 
     const targetUrl = sealed.mediaUrl || sealed.embedUrl;
+    const wantTranscode = req.query.transcode === '1';
+    const startSec = Math.max(0, Number(req.query.start) || 0);
+
+    // Live FFmpeg remux / transcode pipeline for MKV, HEVC 10-bit, EAC3/AC3/DTS direct downloads
+    const cachedProbe = ffprobeCache.get(targetUrl);
+    if (wantTranscode || cachedProbe?.needsRemux) {
+      try {
+        validatePublicUrl(targetUrl, false);
+        const probeInfo = cachedProbe || (await inspectMediaWithFfprobe(targetUrl));
+
+        const ffArgs: string[] = [
+          '-hide_banner',
+          '-loglevel',
+          'error',
+          '-user_agent',
+          BROWSER_UA,
+        ];
+        if (startSec > 0) {
+          ffArgs.push('-ss', String(startSec));
+        }
+        ffArgs.push('-i', targetUrl, '-map', '0:v:0', '-map', '0:a:0?');
+
+        if (!probeInfo.needsVideoTranscode && probeInfo.videoCodec === 'h264') {
+          ffArgs.push('-c:v', 'copy');
+        } else {
+          ffArgs.push(
+            '-vf',
+            "scale='min(1280,iw)':-2",
+            '-c:v',
+            'libx264',
+            '-preset',
+            'ultrafast',
+            '-tune',
+            'zerolatency',
+            '-crf',
+            '24',
+            '-pix_fmt',
+            'yuv420p'
+          );
+        }
+
+        if (!probeInfo.needsAudioTranscode && (probeInfo.audioCodec === 'aac' || probeInfo.audioCodec === 'mp3')) {
+          ffArgs.push('-c:a', 'copy');
+        } else {
+          ffArgs.push('-c:a', 'aac', '-ac', '2', '-b:a', '160k');
+        }
+
+        ffArgs.push(
+          '-f',
+          'mp4',
+          '-movflags',
+          'frag_keyframe+empty_moov+default_base_moof',
+          'pipe:1'
+        );
+
+        res.status(200);
+        res.setHeader('Content-Type', 'video/mp4');
+        res.setHeader('Accept-Ranges', 'none');
+        res.setHeader('Content-Disposition', 'inline');
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Cache-Control', 'no-store');
+
+        const ffProc = spawn('ffmpeg', ffArgs, { stdio: ['ignore', 'pipe', 'pipe'] });
+        let killed = false;
+        const stopFfmpeg = () => {
+          if (killed) return;
+          killed = true;
+          try {
+            ffProc.kill('SIGTERM');
+          } catch {}
+          setTimeout(() => {
+            try {
+              ffProc.kill('SIGKILL');
+            } catch {}
+          }, 1000);
+        };
+
+        res.on('close', () => {
+          if (!res.writableEnded) stopFfmpeg();
+        });
+
+        ffProc.stdout.pipe(res);
+        ffProc.on('error', () => {
+          if (!res.headersSent) res.status(502).end();
+          else res.end();
+        });
+        ffProc.on('close', () => {
+          if (!res.writableEnded) res.end();
+        });
+        return;
+      } catch (err) {
+        if (!res.headersSent) {
+          res.status(502).json({
+            error: err instanceof Error ? err.message : 'Failed to transcode media stream.',
+          });
+        }
+        return;
+      }
+    }
+
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 30000);
     res.on('close', () => {
@@ -932,8 +1217,7 @@ async function startServer() {
 
     try {
       const upstreamHeaders: Record<string, string> = {
-        'User-Agent':
-          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        'User-Agent': BROWSER_UA,
       };
       if (typeof req.headers.range === 'string') {
         upstreamHeaders.Range = req.headers.range;
@@ -956,13 +1240,14 @@ async function startServer() {
       }
 
       const ct = upstream.headers.get('content-type');
+      const cd = upstream.headers.get('content-disposition');
       if (ct && ct.toLowerCase().includes('text/html') && !finalUrl.toLowerCase().includes('.m3u8')) {
         await upstream.body?.cancel().catch(() => {});
         res.status(415).json({ error: 'External URL points to an HTML page, not a playable stream.' });
         return;
       }
 
-      const format = detectFormatFromHints(finalUrl, ct);
+      const format = detectFormatFromHints(finalUrl, ct, cd);
 
       // HLS Manifest Rewriting (keeps segment URLs completely hidden from browser)
       if (format === 'hls') {
@@ -982,13 +1267,15 @@ async function startServer() {
       }
 
       // Progressive Binary Stream (HTTP 206 Partial Content / 200 OK)
-      const contentType = inferInlineContentType(finalUrl, ct);
+      const contentType = inferInlineContentType(finalUrl, ct, cd);
       const contentLength = upstream.headers.get('content-length');
       const contentRange = upstream.headers.get('content-range');
+      const upstreamAcceptRanges = (upstream.headers.get('accept-ranges') || '').toLowerCase();
+      const supportsRanges = upstream.status === 206 || upstreamAcceptRanges.includes('bytes');
 
       res.status(upstream.status === 206 ? 206 : 200);
       res.setHeader('Content-Type', contentType);
-      res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('Accept-Ranges', supportsRanges ? 'bytes' : 'none');
       res.setHeader('Content-Disposition', 'inline');
       res.setHeader('X-Content-Type-Options', 'nosniff');
       res.setHeader('Cache-Control', 'no-store');

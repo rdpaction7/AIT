@@ -247,6 +247,9 @@ export interface StreamProbeResult {
   status: 'ready' | 'error';
   format?: string;
   rangeSupported?: boolean;
+  transcoded?: boolean;
+  seekSupported?: boolean;
+  durationSeconds?: number | null;
   forcedAttachment?: boolean;
   contentType?: string;
   totalBytes?: number | null;

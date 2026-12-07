@@ -155,6 +155,8 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
   const isMusic = item.category === 'music';
   const isJellyfin = Boolean(item.isJellyfin && item.jellyfinStreamUrl);
 
+  const [streamOffsetSeconds, setStreamOffsetSeconds] = useState(0);
+
   const streamPlayUrl = useMemo(() => {
     if (isJellyfin) return item.jellyfinStreamUrl || '';
     if (!effectiveStreamRef) return '';
@@ -165,8 +167,22 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
     });
     if (activeEpisode?.id) params.set('episodeId', activeEpisode.id);
     if (authToken) params.set('token', authToken);
+    if (probe?.transcoded) params.set('transcode', '1');
+    if (probe?.transcoded && streamOffsetSeconds > 0) {
+      params.set('start', String(Math.floor(streamOffsetSeconds)));
+    }
     return `/api/stream/play?${params.toString()}`;
-  }, [isJellyfin, item.jellyfinStreamUrl, item.id, item.category, effectiveStreamRef, activeEpisode?.id, authToken]);
+  }, [
+    isJellyfin,
+    item.jellyfinStreamUrl,
+    item.id,
+    item.category,
+    effectiveStreamRef,
+    activeEpisode?.id,
+    authToken,
+    probe?.transcoded,
+    streamOffsetSeconds,
+  ]);
 
   const subtitleProxyUrl = useMemo(() => {
     if (!effectiveHasSubtitle || !effectiveStreamRef) return '';
@@ -180,6 +196,7 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
     setProbe(null);
     setBuffering(false);
     setIsPlaying(false);
+    setStreamOffsetSeconds(0);
     setCurrentTime(0);
     setBufferedEnd(0);
     setDuration(0);
@@ -403,7 +420,7 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
       libraryEntry.progressSeconds > 3 &&
       (!activeEpisode || libraryEntry.lastEpisodeId === activeEpisode.id)
     ) {
-      if (v.duration && libraryEntry.progressSeconds < v.duration - 5) {
+      if (Number.isFinite(v.duration) && v.duration > 0 && libraryEntry.progressSeconds < v.duration - 5) {
         v.currentTime = libraryEntry.progressSeconds;
         setCurrentTime(libraryEntry.progressSeconds);
       }
@@ -416,10 +433,14 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
     const now = Date.now();
     if (!force && now - lastSavedRef.current < 5000) return;
     lastSavedRef.current = now;
+    const dur =
+      Number.isFinite(v.duration) && v.duration > 0
+        ? v.duration
+        : probe?.durationSeconds || item.durationSeconds || 0;
     onSaveProgress(
       item,
-      v.currentTime || 0,
-      Number.isFinite(v.duration) ? v.duration : 0,
+      streamOffsetSeconds + (v.currentTime || 0),
+      dur,
       activeEpisode?.id || '',
       0
     );
@@ -451,25 +472,57 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
     }
   };
 
+  const effectiveDuration =
+    Number.isFinite(duration) && duration > 0
+      ? duration
+      : probe?.durationSeconds || item.durationSeconds || 0;
+  const displayTime = streamOffsetSeconds + currentTime;
+
   const seekBy = (delta: number) => {
     const v = videoRef.current;
     if (!v) return;
     scheduleHideControls();
-    const maxD = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : duration || 0;
-    const next = Math.max(0, Math.min(maxD || Number.MAX_SAFE_INTEGER, v.currentTime + delta));
-    v.currentTime = next;
-    setCurrentTime(next);
+    const maxD = effectiveDuration || Number.MAX_SAFE_INTEGER;
+    const targetTotal = Math.max(0, Math.min(maxD, streamOffsetSeconds + v.currentTime + delta));
+    const localTarget = targetTotal - streamOffsetSeconds;
+    const bufMax = v.buffered.length > 0 ? v.buffered.end(v.buffered.length - 1) : 0;
+
+    if (probe?.transcoded && localTarget > bufMax + 2) {
+      if (probe.seekSupported) {
+        setStreamOffsetSeconds(Math.floor(targetTotal));
+        setCurrentTime(0);
+      }
+      return;
+    }
+    if (localTarget >= 0 && Number.isFinite(v.duration) ? localTarget <= v.duration : localTarget <= bufMax + 1) {
+      v.currentTime = localTarget;
+      setCurrentTime(localTarget);
+    }
   };
 
   const seekToClientX = (clientX: number) => {
     const track = scrubTrackRef.current;
     const v = videoRef.current;
-    if (!track || !v || !duration) return;
+    if (!track || !v || !effectiveDuration) return;
     const rect = track.getBoundingClientRect();
     const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-    const nextTime = ratio * duration;
-    v.currentTime = nextTime;
-    setCurrentTime(nextTime);
+    const targetTotal = ratio * effectiveDuration;
+    const localTarget = targetTotal - streamOffsetSeconds;
+    const bufMax = v.buffered.length > 0 ? v.buffered.end(v.buffered.length - 1) : 0;
+
+    if (probe?.transcoded) {
+      if (localTarget >= 0 && localTarget <= bufMax) {
+        v.currentTime = localTarget;
+        setCurrentTime(localTarget);
+      } else if (probe.seekSupported) {
+        setStreamOffsetSeconds(Math.floor(targetTotal));
+        setCurrentTime(0);
+      }
+      return;
+    }
+
+    v.currentTime = targetTotal;
+    setCurrentTime(targetTotal);
   };
 
   const toggleFullscreen = () => {
@@ -504,13 +557,19 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
     if (mediaError) return 'Unavailable';
     if (!probe || probe.status !== 'ready') return 'Connecting';
     if (probe.format === 'embed') return 'External Embed';
+    if (probe.transcoded) {
+      return probe.seekSupported ? 'MKV · Transcoded Seekable' : 'MKV · Live Stream';
+    }
     const fmt = (probe.format || 'stream').toUpperCase();
     return probe.rangeSupported ? `${fmt} · Seekable` : `${fmt} · Direct Stream`;
   }, [probing, mediaError, probe]);
 
   const isEmbed = probe?.format === 'embed' && Boolean(probe.embedUrl);
-  const progressPct = duration > 0 ? Math.min(100, (currentTime / duration) * 100) : 0;
-  const bufferedPct = duration > 0 ? Math.min(100, (bufferedEnd / duration) * 100) : 0;
+  const progressPct = effectiveDuration > 0 ? Math.min(100, (displayTime / effectiveDuration) * 100) : 0;
+  const bufferedPct =
+    effectiveDuration > 0
+      ? Math.min(100, ((streamOffsetSeconds + bufferedEnd) / effectiveDuration) * 100)
+      : 0;
 
   return (
     <div className="space-y-5 select-none" onContextMenu={(e) => e.preventDefault()}>
@@ -883,8 +942,8 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
                     role="slider"
                     aria-label="Seek video"
                     aria-valuemin={0}
-                    aria-valuemax={duration || 0}
-                    aria-valuenow={currentTime}
+                    aria-valuemax={effectiveDuration || 0}
+                    aria-valuenow={displayTime}
                     onPointerDown={(e) => {
                       e.preventDefault();
                       setIsScrubbing(true);
@@ -988,9 +1047,9 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
                       </div>
 
                       <span className="text-[11px] font-mono-tabular text-neutral-300 whitespace-nowrap pl-1">
-                        {formatDuration(currentTime) || '0:00'}
+                        {formatDuration(displayTime) || '0:00'}
                         <span className="text-neutral-500 mx-1">/</span>
-                        {formatDuration(duration) || '0:00'}
+                        {formatDuration(effectiveDuration) || '0:00'}
                       </span>
                     </div>
 
