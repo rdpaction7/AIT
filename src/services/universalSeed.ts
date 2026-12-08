@@ -119,21 +119,23 @@ export async function ensureRequestedUniversalMovies(
       let genres = entry.fallback.genres;
       let category: MediaItem['category'] = 'movie';
 
-      try {
-        const details = await fetchTmdbDetails(tmdbConfig, entry.tmdbId, 'movie');
-        if (details?.title) {
-          title = details.title;
-          description = details.description || description;
-          releaseYear = details.releaseYear ?? releaseYear;
-          const resolvedPoster = resolveTmdbPosterUrl(details.posterPath, tmdbConfig.imageBaseUrl);
-          if (resolvedPoster) thumbnailUrl = resolvedPoster;
-          durationSeconds = details.durationSeconds ?? durationSeconds;
-          authorOrCreator = details.authorOrCreator || authorOrCreator;
-          if (details.genres?.length) genres = details.genres;
-          category = details.category || category;
+      if (tmdbConfig?.apiKey && tmdbConfig.apiKey !== 'YOUR_TMDB_API_KEY_HERE') {
+        try {
+          const details = await fetchTmdbDetails(tmdbConfig, entry.tmdbId, 'movie');
+          if (details?.title) {
+            title = details.title;
+            description = details.description || description;
+            releaseYear = details.releaseYear ?? releaseYear;
+            const resolvedPoster = resolveTmdbPosterUrl(details.posterPath, tmdbConfig.imageBaseUrl);
+            if (resolvedPoster) thumbnailUrl = resolvedPoster;
+            durationSeconds = details.durationSeconds ?? durationSeconds;
+            authorOrCreator = details.authorOrCreator || authorOrCreator;
+            if (details.genres?.length) genres = details.genres;
+            category = details.category || category;
+          }
+        } catch {
+          // Fall back to curated metadata
         }
-      } catch {
-        // Fall back to curated metadata if TMDB endpoint is temporarily unreachable
       }
 
       await saveMediaItem(

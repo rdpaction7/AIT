@@ -323,8 +323,8 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
       try {
         res = await fetch(`/api/stream/probe?${params.toString()}`, { headers });
       } catch (networkErr) {
-        if (attempt < 1 && !cancelled) {
-          await new Promise((r) => setTimeout(r, 700));
+        if (attempt < 2 && !cancelled) {
+          await new Promise((r) => setTimeout(r, 800 * (attempt + 1)));
           return runProbeAttempt(attempt + 1);
         }
         throw networkErr;
@@ -346,12 +346,12 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
       if (!data) {
         const isRateLimited =
           res.status === 429 || /rate\s*exceeded|too\s*many\s*requests/i.test(rawText);
-        if ((isRateLimited || res.status >= 502) && attempt < 1 && !cancelled) {
-          await new Promise((r) => setTimeout(r, isRateLimited ? 1100 : 700));
+        if ((isRateLimited || res.status >= 502) && attempt < 3 && !cancelled) {
+          await new Promise((r) => setTimeout(r, isRateLimited ? 1100 * (attempt + 1) : 700));
           return runProbeAttempt(attempt + 1);
         }
         const msg = isRateLimited
-          ? 'Server rate limit reached. Wait a few seconds and click Retry.'
+          ? 'Stream server is temporarily busy. Click Retry to connect.'
           : `Streaming proxy returned an unexpected response (HTTP ${res.status}).`;
         setProbe({ status: 'error', error: msg });
         setMediaError(msg);

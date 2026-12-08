@@ -11,18 +11,41 @@ function looksRateLimited(status: number, text: string): boolean {
 export async function fetchWith429Retry(
   input: RequestInfo | URL,
   init?: RequestInit,
-  maxRetries = 1
+  maxRetries = 3
 ): Promise<Response> {
   let attempt = 0;
   while (true) {
     const res = await fetch(input, init);
-    if (res.status !== 429 || attempt >= maxRetries) {
-      return res;
+
+    if (res.status === 429) {
+      if (attempt >= maxRetries) {
+        return res;
+      }
+      await res.body?.cancel().catch(() => {});
+      const delayMs = 900 * (attempt + 1) + Math.floor(Math.random() * 300);
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+      attempt += 1;
+      continue;
     }
-    await res.body?.cancel().catch(() => {});
-    const delayMs = 950 * (attempt + 1) + Math.floor(Math.random() * 250);
-    await new Promise((resolve) => setTimeout(resolve, delayMs));
-    attempt += 1;
+
+    // Google Front End (GFE) / Cloud Run sometimes returns HTTP 403 or 503 with plain text 'Rate exceeded.'
+    if ((res.status === 403 || res.status === 502 || res.status === 503) && attempt < maxRetries) {
+      try {
+        const cloned = res.clone();
+        const text = await cloned.text();
+        if (looksRateLimited(res.status, text)) {
+          await res.body?.cancel().catch(() => {});
+          const delayMs = 1000 * (attempt + 1) + Math.floor(Math.random() * 300);
+          await new Promise((resolve) => setTimeout(resolve, delayMs));
+          attempt += 1;
+          continue;
+        }
+      } catch {
+        // Non-fatal, return res as-is
+      }
+    }
+
+    return res;
   }
 }
 

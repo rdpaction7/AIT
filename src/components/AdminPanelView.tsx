@@ -31,6 +31,7 @@ import {
   syncGenreCategories,
 } from '../services/firestoreService';
 import { auth } from '../lib/firebase';
+import { fetchWith429Retry, safeParseJsonResponse } from '../lib/safeJson';
 import {
   buildEmbedTemplateUrl,
   fetchOmdbSeasonEpisodes,
@@ -305,10 +306,14 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
       const [secrets, cacheRes] = await Promise.all([
         fetchAllMediaSourcesAdmin().catch(() => null),
         token
-          ? fetch('/api/admin/universal-cache', {
+          ? fetchWith429Retry('/api/admin/universal-cache', {
               headers: { Authorization: `Bearer ${token}` },
             })
-              .then((r) => (r.ok ? r.json().catch(() => null) : null))
+              .then((r) =>
+                safeParseJsonResponse<{
+                  streams?: Record<string, { streamUrl: string; updatedAt: number }>;
+                }>(r, 'Failed to load cache.').catch(() => null)
+              )
               .catch(() => null)
           : Promise.resolve(null),
       ]);
@@ -457,7 +462,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
         if (auth.currentUser) {
           token = await auth.currentUser.getIdToken();
         }
-        const res = await fetch('/api/admin/extract-hls', {
+        const res = await fetchWith429Retry('/api/admin/extract-hls', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -465,11 +470,11 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
           },
           body: JSON.stringify({ targetUrl: cleanUrl }),
         });
-        const data = (await res.json().catch(() => null)) as {
+        const data = await safeParseJsonResponse<{
           streamUrl?: string;
           detectedTmdbId?: number | null;
           detectedTmdbType?: 'movie' | 'tv' | '';
-        } | null;
+        }>(res, 'Failed to extract stream.').catch(() => null);
 
         const stillCurrent = sourceUrlInputRef.current.trim() === cleanUrl;
         if (res.ok && data?.streamUrl) {

@@ -597,7 +597,12 @@ function inferInlineContentType(
   return 'video/mp4';
 }
 
-function rewriteHlsPlaylist(playlistText: string, baseUrl: string, ua = ''): string {
+function rewriteHlsPlaylist(
+  playlistText: string,
+  baseUrl: string,
+  ua = '',
+  allowDirectCors = false
+): string {
   const lines = playlistText.split(/\r?\n/);
   const uaHash = computeUaHash(ua);
   const exp = Date.now() + PLAYBACK_TICKET_TTL_MS;
@@ -611,6 +616,9 @@ function rewriteHlsPlaylist(playlistText: string, baseUrl: string, ua = ''): str
           try {
             const abs = new URL(uriVal, baseUrl).toString();
             validatePublicUrl(abs, false);
+            if (allowDirectCors) {
+              return `URI="${abs}"`;
+            }
             const segToken = sealToken({ url: abs, uaHash, exp, iat: Date.now() });
             return `URI="/api/stream/hls-seg?t=${encodeURIComponent(segToken)}"`;
           } catch {
@@ -622,6 +630,9 @@ function rewriteHlsPlaylist(playlistText: string, baseUrl: string, ua = ''): str
       try {
         const abs = new URL(trimmed, baseUrl).toString();
         validatePublicUrl(abs, false);
+        if (allowDirectCors) {
+          return abs;
+        }
         const segToken = sealToken({ url: abs, uaHash, exp, iat: Date.now() });
         return `/api/stream/hls-seg?t=${encodeURIComponent(segToken)}`;
       } catch {
@@ -1033,7 +1044,13 @@ async function startServer() {
   const universalExtractInFlight = new Map<string, Promise<string | null>>();
   const hlsMasterManifestCache = new Map<
     string,
-    { text: string; finalUrl: string; contentType: string | null; cachedAt: number }
+    {
+      text: string;
+      finalUrl: string;
+      contentType: string | null;
+      allowDirectCors: boolean;
+      cachedAt: number;
+    }
   >();
   const HLS_MANIFEST_CACHE_TTL_MS = 30 * 1000;
 
@@ -1135,10 +1152,13 @@ async function startServer() {
       if (upstream.ok && !(ct || '').toLowerCase().includes('text/html')) {
         const text = await upstream.text().catch(() => '');
         if (text.trimStart().startsWith('#EXTM3U') && text.length <= 2 * 1024 * 1024) {
+          const corsHeader = (upstream.headers.get('access-control-allow-origin') || '').trim();
+          const allowDirectCors = corsHeader === '*' || corsHeader.length > 0;
           const entry = {
             text,
             finalUrl,
             contentType: ct,
+            allowDirectCors,
             cachedAt: Date.now(),
           };
           hlsMasterManifestCache.set(candidateUrl, entry);
@@ -1749,7 +1769,12 @@ async function startServer() {
     if (!wantTranscode) {
       const cachedHls = hlsMasterManifestCache.get(targetUrl);
       if (cachedHls && Date.now() - cachedHls.cachedAt < HLS_MANIFEST_CACHE_TTL_MS) {
-        const rewritten = rewriteHlsPlaylist(cachedHls.text, cachedHls.finalUrl, ua);
+        const rewritten = rewriteHlsPlaylist(
+          cachedHls.text,
+          cachedHls.finalUrl,
+          ua,
+          cachedHls.allowDirectCors
+        );
         res.status(200);
         res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
         applyStreamSecurityHeaders(res);
@@ -1860,12 +1885,20 @@ async function startServer() {
           res.status(413).json({ error: 'HLS manifest exceeded maximum allowed size.' });
           return;
         }
+        const corsHeader = (upstream.headers.get('access-control-allow-origin') || '').trim();
+        const allowDirectCors = corsHeader === '*' || corsHeader.length > 0;
         if (text.trimStart().startsWith('#EXTM3U')) {
-          const entry = { text, finalUrl, contentType: ct, cachedAt: Date.now() };
+          const entry = {
+            text,
+            finalUrl,
+            contentType: ct,
+            allowDirectCors,
+            cachedAt: Date.now(),
+          };
           hlsMasterManifestCache.set(targetUrl, entry);
           hlsMasterManifestCache.set(finalUrl, entry);
         }
-        const rewritten = rewriteHlsPlaylist(text, finalUrl, ua);
+        const rewritten = rewriteHlsPlaylist(text, finalUrl, ua, allowDirectCors);
         res.status(200);
         res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
         applyStreamSecurityHeaders(res);
