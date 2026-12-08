@@ -33,9 +33,20 @@ export async function signInWithAdminPassword(email: string, pass: string) {
   }
   try {
     return await signInWithEmailAndPassword(auth, cleanEmail, pass);
-  } catch {
-    // If account doesn't exist yet in Auth, create it automatically for admin
-    return await createUserWithEmailAndPassword(auth, cleanEmail, pass);
+  } catch (err: unknown) {
+    const code = typeof err === 'object' && err !== null && 'code' in err ? String((err as { code?: unknown }).code) : '';
+    if (code === 'auth/user-not-found' || code === 'auth/invalid-credential') {
+      try {
+        return await createUserWithEmailAndPassword(auth, cleanEmail, pass);
+      } catch (createErr: unknown) {
+        const createCode = typeof createErr === 'object' && createErr !== null && 'code' in createErr ? String((createErr as { code?: unknown }).code) : '';
+        if (createCode === 'auth/email-already-in-use') {
+          return await signInWithEmailAndPassword(auth, cleanEmail, pass);
+        }
+        throw createErr;
+      }
+    }
+    throw err;
   }
 }
 

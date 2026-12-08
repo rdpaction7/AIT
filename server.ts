@@ -7,6 +7,7 @@ import { Readable } from 'stream';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
 import { createServer as createViteServer } from 'vite';
+import { chromium } from 'playwright-core';
 import { premiumManager } from './server/premiumManager.ts';
 
 dotenv.config();
@@ -1328,13 +1329,13 @@ async function startServer() {
     const episodeId = typeof req.query.episodeId === 'string' ? req.query.episodeId : undefined;
     const ua = String(req.headers['user-agent'] || '');
 
-    if (isBlockedExtractionRequest(req, { allowIframeDest: category === 'pdf' })) {
-      res.status(403).json({ error: 'Direct stream extraction is blocked.' });
+    if (!refToken || !playbackTicket || !verifyPlaybackTicket(playbackTicket, refToken, ua)) {
+      res.status(403).json({ error: 'Playback session invalid or expired. Reload player to watch.' });
       return;
     }
 
-    if (!refToken || !playbackTicket || !verifyPlaybackTicket(playbackTicket, refToken, ua)) {
-      res.status(403).json({ error: 'Playback session invalid or expired. Reload player to watch.' });
+    if (isBlockedExtractionRequest(req, { allowIframeDest: category === 'pdf' })) {
+      res.status(403).json({ error: 'Direct stream extraction is blocked.' });
       return;
     }
 
@@ -1503,11 +1504,14 @@ async function startServer() {
     });
 
     try {
-      const upstreamHeaders: Record<string, string> = {
-        'User-Agent': BROWSER_UA,
-        Accept: '*/*',
-      };
-      if (typeof req.headers.range === 'string') {
+      const isPresignedS3 = /X-Amz-|r2\.cloudflarestorage\.com|amazonaws\.com/i.test(targetUrl);
+      const upstreamHeaders: Record<string, string> = isPresignedS3
+        ? {}
+        : {
+            'User-Agent': BROWSER_UA,
+            Accept: '*/*',
+          };
+      if (!isPresignedS3 && typeof req.headers.range === 'string') {
         upstreamHeaders.Range = req.headers.range;
       }
 
@@ -1518,7 +1522,7 @@ async function startServer() {
       });
 
       // Retry without Range header if upstream rejects ranged requests with 403/416
-      if ((upstream.status === 403 || upstream.status === 416) && upstreamHeaders.Range) {
+      if (!isPresignedS3 && (upstream.status === 403 || upstream.status === 416) && upstreamHeaders.Range) {
         await upstream.body?.cancel().catch(() => {});
         const retry = await safeFetchWithRedirects(finalUrl, {
           method: 'GET',
@@ -2428,6 +2432,472 @@ async function startServer() {
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Failed to reach NVIDIA AI endpoint.';
       res.status(502).json({ error: message });
+    }
+  });
+
+  // --- Automatic HLS / Stream Extractor Endpoint ---
+  interface ExtractedCandidate {
+    url: string;
+    format: 'hls' | 'direct';
+    score: number;
+    label: string;
+  }
+
+  function scoreStreamUrl(
+    rawUrl: string,
+    opts?: { isMaster?: boolean; isFinalDirect?: boolean; isAudioOnly?: boolean; isSubOnly?: boolean }
+  ): number {
+    const lower = rawUrl.toLowerCase();
+    // Exclude non-playable segment / asset files
+    if (/\.(ts|m4s|vtt|srt|jpg|jpeg|png|webp|gif|css|js|svg|woff2?)(\?|$)/i.test(lower)) {
+      return -1000;
+    }
+    let score = 0;
+    if (opts?.isMaster) score += 1000;
+    if (opts?.isFinalDirect) score += 600;
+    if (/\.m3u8(\?|$)/i.test(lower) || lower.includes('m3u8')) score += 300;
+    else if (/\.(mp4|mkv|webm)(\?|$)/i.test(lower)) score += 150;
+
+    if (lower.includes('master')) score += 220;
+    else if (lower.includes('playlist') || lower.includes('index')) score += 90;
+
+    if (lower.includes('2160') || lower.includes('4k')) score += 140;
+    else if (lower.includes('1080')) score += 120;
+    else if (lower.includes('720')) score += 80;
+    else if (lower.includes('480')) score += 30;
+
+    if (opts?.isAudioOnly || /\/a[a-z]{2,3}\//i.test(lower) || lower.includes('audio')) score -= 600;
+    if (opts?.isSubOnly || /\/s[a-z]{2,3}\//i.test(lower) || lower.includes('subtitle')) score -= 600;
+    if (lower.includes('preview') || lower.includes('trailer') || lower.includes('sample')) score -= 200;
+
+    return score;
+  }
+
+  function unpackDeanEdwardsPacker(source: string): string {
+    const match = source.match(
+      /eval\(function\(p,a,c,k,e,[dr]\)\{[\s\S]*?\}\('([\s\S]*?)',(\d+),(\d+),'([\s\S]*?)'\.split\('\|'\)/
+    );
+    if (!match) return '';
+    try {
+      const payload = match[1];
+      const radix = Number(match[2]);
+      let count = Number(match[3]);
+      const dict = match[4].split('|');
+      const encode = (c: number): string =>
+        (c < radix ? '' : encode(Math.floor(c / radix))) +
+        ((c % radix) > 35 ? String.fromCharCode((c % radix) + 29) : (c % radix).toString(36));
+      let unpacked = payload;
+      while (count--) {
+        if (dict[count]) {
+          const token = encode(count);
+          unpacked = unpacked.replace(new RegExp(`\\b${token}\\b`, 'g'), dict[count]);
+        }
+      }
+      return unpacked;
+    } catch {
+      return '';
+    }
+  }
+
+  function extractStaticCandidatesFromText(rawText: string, baseUrl: string): ExtractedCandidate[] {
+    const candidates: ExtractedCandidate[] = [];
+    const seen = new Set<string>();
+    const addCandidate = (raw: string, label = 'Static Stream') => {
+      try {
+        const cleaned = raw.replace(/\\\//g, '/').replace(/&amp;/g, '&').trim();
+        const abs = new URL(cleaned, baseUrl).toString();
+        const validated = validatePublicUrl(abs, false).toString();
+        const score = scoreStreamUrl(validated);
+        if (score <= 0 || seen.has(validated)) return;
+        seen.add(validated);
+        candidates.push({
+          url: validated,
+          format: validated.toLowerCase().includes('.m3u8') ? 'hls' : 'direct',
+          score,
+          label,
+        });
+      } catch {}
+    };
+
+    const unpacked = unpackDeanEdwardsPacker(rawText);
+    const corpus = unpacked ? `${rawText}\n${unpacked}` : rawText;
+    const unescaped = corpus.replace(/\\\//g, '/');
+
+    const urlRegex = /(?:https?:)?\/\/[^\s"'<>`]+?\.(?:m3u8|mp4|mkv|webm)(?:\?[^\s"'<>`]*)?/gi;
+    for (const m of unescaped.match(urlRegex) || []) {
+      addCandidate(m, m.toLowerCase().includes('.m3u8') ? 'HLS Stream' : 'Direct Video');
+    }
+
+    // Check Base64 strings that decode to stream URLs
+    const b64Regex = /\b(aHR0c[A-Za-z0-9+/=_-]{16,})\b/g;
+    for (const b64 of unescaped.match(b64Regex) || []) {
+      try {
+        const normalized = b64.replace(/-/g, '+').replace(/_/g, '/');
+        const padded = normalized + '='.repeat((4 - (normalized.length % 4)) % 4);
+        const decoded = Buffer.from(padded, 'base64').toString('utf8').trim();
+        if (/^https?:\/\/.+\.(?:m3u8|mp4|mkv|webm)/i.test(decoded)) {
+          addCandidate(decoded, 'Decoded Stream');
+        }
+      } catch {}
+    }
+
+    return candidates;
+  }
+
+  async function extractStreamsWithStaticPass(
+    startUrl: string,
+    depth = 0,
+    visited = new Set<string>(),
+    referer = ''
+  ): Promise<ExtractedCandidate[]> {
+    if (depth > 2 || visited.has(startUrl)) return [];
+    visited.add(startUrl);
+
+    const unwrapped = unwrapWrapperPlayerUrl(startUrl);
+    if (/\.(m3u8|mp4|mkv|webm)(\?|$)/i.test(unwrapped.split('#')[0])) {
+      return [
+        {
+          url: unwrapped,
+          format: unwrapped.toLowerCase().includes('.m3u8') ? 'hls' : 'direct',
+          score: scoreStreamUrl(unwrapped, { isFinalDirect: true }),
+          label: 'Direct Stream URL',
+        },
+      ];
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 9000);
+    try {
+      const headers: Record<string, string> = {
+        'User-Agent': BROWSER_UA,
+        Accept: 'text/html,application/xhtml+xml,application/json,*/*',
+      };
+      if (referer) headers.Referer = referer;
+
+      const { response: upstream, finalUrl } = await safeFetchWithRedirects(unwrapped, {
+        method: 'GET',
+        headers,
+        signal: controller.signal,
+      });
+
+      const ct = (upstream.headers.get('content-type') || '').toLowerCase();
+      if (ct.includes('mpegurl')) {
+        await upstream.body?.cancel().catch(() => {});
+        return [
+          {
+            url: finalUrl,
+            format: 'hls',
+            score: scoreStreamUrl(finalUrl, { isFinalDirect: true, isMaster: true }),
+            label: 'HLS Playlist',
+          },
+        ];
+      }
+      if (ct.startsWith('video/')) {
+        await upstream.body?.cancel().catch(() => {});
+        return [
+          {
+            url: finalUrl,
+            format: 'direct',
+            score: scoreStreamUrl(finalUrl, { isFinalDirect: true }),
+            label: 'Direct Video',
+          },
+        ];
+      }
+
+      const text = await upstream.text();
+      const found = extractStaticCandidatesFromText(text, finalUrl);
+      if (found.length > 0) return found;
+
+      // Follow up to 3 iframe embeds if current page had no direct stream
+      if (depth < 2) {
+        const iframeMatches = [...text.matchAll(/<iframe[^>]+src=["']([^"']+)["']/gi)]
+          .map((m) => m[1])
+          .filter((src) => src && !src.startsWith('about:') && !src.includes('youtube.com'));
+        for (const iframeSrc of iframeMatches.slice(0, 3)) {
+          try {
+            const absIframe = validatePublicUrl(new URL(iframeSrc, finalUrl).toString(), false).toString();
+            const sub = await extractStreamsWithStaticPass(absIframe, depth + 1, visited, finalUrl);
+            if (sub.length > 0) return sub;
+          } catch {}
+        }
+      }
+      return [];
+    } catch {
+      return [];
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  function resolveChromiumExecutable(): string | undefined {
+    try {
+      const defaultPath = chromium.executablePath();
+      if (defaultPath && fs.existsSync(defaultPath)) return defaultPath;
+    } catch {}
+    const directCandidates = [
+      '/ms-playwright/chrome-headless-shell-linux64/chrome-headless-shell',
+      '/usr/bin/chromium',
+      '/usr/bin/chromium-browser',
+      '/usr/bin/google-chrome',
+    ];
+    for (const p of directCandidates) {
+      if (fs.existsSync(p)) return p;
+    }
+    try {
+      const pwDir = process.env.PLAYWRIGHT_BROWSERS_PATH || '/ms-playwright';
+      if (fs.existsSync(pwDir)) {
+        for (const entry of fs.readdirSync(pwDir)) {
+          if (entry.startsWith('chromium')) {
+            const p1 = path.join(pwDir, entry, 'chrome-headless-shell-linux64', 'chrome-headless-shell');
+            const p2 = path.join(pwDir, entry, 'chrome-linux', 'chrome');
+            if (fs.existsSync(p1)) return p1;
+            if (fs.existsSync(p2)) return p2;
+          }
+        }
+      }
+    } catch {}
+    return undefined;
+  }
+
+  async function extractStreamsWithHeadlessBrowser(targetUrl: string): Promise<ExtractedCandidate[]> {
+    const candidates = new Map<string, ExtractedCandidate>();
+    const executablePath = resolveChromiumExecutable();
+    const browser = await chromium.launch({
+      ...(executablePath ? { executablePath } : {}),
+      headless: true,
+      args: [
+        '--no-sandbox',
+        '--disable-setuid-sandbox',
+        '--disable-dev-shm-usage',
+        '--disable-blink-features=AutomationControlled',
+      ],
+    });
+
+    try {
+      const ctx = await browser.newContext({
+        userAgent: BROWSER_UA,
+        viewport: { width: 1280, height: 720 },
+      });
+      await ctx.addInitScript(() => {
+        Object.defineProperty(navigator, 'webdriver', { get: () => false });
+      });
+
+      const page = await ctx.newPage();
+
+      // SSRF guard inside headless browser network layer
+      await page.route('**/*', (route) => {
+        const reqUrl = route.request().url();
+        if (reqUrl.startsWith('data:') || reqUrl.startsWith('blob:') || reqUrl === 'about:blank') {
+          route.continue().catch(() => {});
+          return;
+        }
+        try {
+          validatePublicUrl(reqUrl, false);
+          route.continue().catch(() => {});
+        } catch {
+          route.abort().catch(() => {});
+        }
+      });
+
+      page.on('response', async (res) => {
+        try {
+          const status = res.status();
+          if (status !== 200 && status !== 206) return;
+          const resUrl = res.url();
+          const headers = res.headers();
+          const ct = (headers['content-type'] || '').toLowerCase();
+
+          if (ct.includes('mpegurl') || /\.m3u8(\?|$)/i.test(resUrl)) {
+            // Check if proxy header exposes clean final destination (e.g. x-final-destination) immediately
+            const xFinal = headers['x-final-destination']?.trim();
+            if (xFinal) {
+              try {
+                const safeFinal = validatePublicUrl(xFinal, false).toString();
+                const directTest = await safeFetchWithRedirects(safeFinal, {
+                  method: 'GET',
+                  headers: { 'User-Agent': BROWSER_UA },
+                  signal: AbortSignal.timeout(4500),
+                });
+                if (directTest.response.ok) {
+                  const directText = await directTest.response.text().catch(() => '');
+                  if (directText.includes('#EXTM3U')) {
+                    const directMaster = directText.includes('#EXT-X-STREAM-INF');
+                    const directAudioOnly =
+                      !directMaster &&
+                      directText.includes('#EXT-X-MAP') &&
+                      /\/a[a-z]{2,3}\//i.test(safeFinal);
+                    const score = scoreStreamUrl(safeFinal, {
+                      isMaster: directMaster,
+                      isFinalDirect: true,
+                      isAudioOnly: directAudioOnly,
+                    });
+                    if (score > 0) {
+                      candidates.set(safeFinal, {
+                        url: safeFinal,
+                        format: 'hls',
+                        score,
+                        label: directMaster ? 'Master HLS (Direct)' : 'HLS Stream (Direct)',
+                      });
+                    }
+                  }
+                } else {
+                  await directTest.response.body?.cancel().catch(() => {});
+                }
+              } catch {}
+            }
+
+            const body = await res.text().catch(() => '');
+            if (!body.includes('#EXTM3U')) return;
+            const isMaster = body.includes('#EXT-X-STREAM-INF');
+            const isAudioOnly =
+              !isMaster &&
+              body.includes('#EXT-X-MAP') &&
+              (/\/a[a-z]{2,3}\//i.test(resUrl) || /\/a[a-z]{2,3}\//i.test(headers['x-final-destination'] || ''));
+
+            const reqHeaders = res.request().headers();
+            // Verify whether resUrl works directly without custom origin lock
+            let worksDirectly = false;
+            try {
+              const probe = await safeFetchWithRedirects(resUrl, {
+                method: 'GET',
+                headers: { 'User-Agent': BROWSER_UA },
+                signal: AbortSignal.timeout(3500),
+              });
+              worksDirectly = probe.response.ok;
+              await probe.response.body?.cancel().catch(() => {});
+            } catch {}
+
+            if (worksDirectly || !reqHeaders['origin']) {
+              const score = scoreStreamUrl(resUrl, {
+                isMaster,
+                isFinalDirect: worksDirectly,
+                isAudioOnly,
+              });
+              if (score > 0) {
+                candidates.set(resUrl, {
+                  url: resUrl,
+                  format: 'hls',
+                  score,
+                  label: isMaster ? 'Master HLS' : 'HLS Stream',
+                });
+              }
+            }
+          } else if (ct.startsWith('video/') || /\.(mp4|mkv|webm)(\?|$)/i.test(resUrl)) {
+            const len = Number(headers['content-length'] || 0);
+            if (!len || len > 150_000) {
+              const score = scoreStreamUrl(resUrl, { isFinalDirect: true });
+              if (score > 0) {
+                candidates.set(resUrl, {
+                  url: resUrl,
+                  format: 'direct',
+                  score,
+                  label: 'Direct Video',
+                });
+              }
+            }
+          }
+        } catch {}
+      });
+
+      await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 22000 }).catch(() => {});
+
+      for (let step = 0; step < 16; step += 1) {
+        await page.waitForTimeout(1500);
+        const domStreams = await page
+          .evaluate(() => {
+            const out: string[] = [];
+            document.querySelectorAll('video, source').forEach((el) => {
+              const src = (el as HTMLMediaElement).currentSrc || el.getAttribute('src') || '';
+              if (src && /^https?:\/\//i.test(src)) out.push(src);
+            });
+            return out;
+          })
+          .catch(() => [] as string[]);
+
+        for (const s of domStreams) {
+          try {
+            const safe = validatePublicUrl(s, false).toString();
+            const score = scoreStreamUrl(safe, { isFinalDirect: true });
+            if (score > 0 && !candidates.has(safe)) {
+              candidates.set(safe, {
+                url: safe,
+                format: safe.toLowerCase().includes('.m3u8') ? 'hls' : 'direct',
+                score,
+                label: 'Player Video Element',
+              });
+            }
+          } catch {}
+        }
+
+        const hasMaster = Array.from(candidates.values()).some((c) => c.score >= 1000);
+        const videoAttached = await page
+          .evaluate(() => Boolean(document.querySelector('video')?.currentSrc || document.querySelector('video')?.src))
+          .catch(() => false);
+
+        if (videoAttached && hasMaster) {
+          await page.waitForTimeout(1500);
+          break;
+        }
+        if (videoAttached && candidates.size > 0 && step >= 4) {
+          await page.waitForTimeout(1000);
+          break;
+        }
+      }
+
+      return Array.from(candidates.values()).sort((a, b) => b.score - a.score);
+    } finally {
+      await browser.close().catch(() => {});
+    }
+  }
+
+  app.post('/api/admin/extract-hls', async (req, res) => {
+    try {
+      const authHeader = req.headers.authorization || '';
+      const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      if (!idToken) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      await verifyAdminFirebaseToken(idToken);
+
+      const { targetUrl = '' } = (req.body ?? {}) as { targetUrl?: string };
+      const cleanUrl = String(targetUrl).trim();
+      if (!cleanUrl) {
+        res.status(400).json({ error: 'Target extraction URL is required.' });
+        return;
+      }
+
+      const parsed = validatePublicUrl(cleanUrl, false).toString();
+
+      // 1) Fast static/JSON/iframe pass
+      let ranked = (await extractStreamsWithStaticPass(parsed)).sort((a, b) => b.score - a.score);
+
+      // 2) Full headless browser SPA network sniffer fallback (for React/Vite players like sleepy.lat)
+      if (ranked.length === 0) {
+        ranked = await extractStreamsWithHeadlessBrowser(parsed);
+      }
+
+      if (ranked.length > 0) {
+        const best = ranked[0];
+        res.json({
+          streamUrl: best.url,
+          format: best.format,
+          candidates: ranked.slice(0, 6).map((c) => ({
+            url: c.url,
+            format: c.format,
+            label: c.label,
+          })),
+        });
+        return;
+      }
+
+      res.status(404).json({
+        error:
+          'No playable stream (.m3u8 or video file) could be automatically extracted from this URL.',
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Stream extraction failed.';
+      res.status(msg.includes('Admin') ? 403 : 502).json({ error: msg });
     }
   });
 

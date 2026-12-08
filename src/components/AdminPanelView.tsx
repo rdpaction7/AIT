@@ -34,6 +34,7 @@ import {
   syncGenreCategories,
   uploadPosterImage,
 } from '../services/firestoreService';
+import { auth } from '../lib/firebase';
 import {
   aiGenerateDescription,
   aiSuggestMetadata,
@@ -169,6 +170,11 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
   const [tmdbId, setTmdbId] = useState<number | null>(null);
   const [tmdbMediaType, setTmdbMediaType] = useState<'movie' | 'tv' | ''>('');
   const [featured, setFeatured] = useState(false);
+  const [extractPageUrl, setExtractPageUrl] = useState('');
+  const [extractingStream, setExtractingStream] = useState(false);
+  const [extractedCandidates, setExtractedCandidates] = useState<
+    Array<{ url: string; format: string; label: string }>
+  >([]);
 
   // OMDb / IMDb Lookup & Auto-fetch state
   const [omdbQuery, setOmdbQuery] = useState('');
@@ -1122,8 +1128,109 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                 </div>
               </div>
 
+              {/* Auto-Extract Stream URL from page */}
+              <div className="sm:col-span-2 border border-neutral-800 rounded-2xl p-4 space-y-2.5 bg-neutral-950 overflow-hidden">
+                <label className="block text-xs font-semibold text-white">
+                  Auto-Extract HLS / Stream from Web Page
+                </label>
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <input
+                    type="text"
+                    inputMode="url"
+                    value={extractPageUrl}
+                    onChange={(e) => setExtractPageUrl(e.target.value)}
+                    placeholder="Paste page or player URL (e.g. https://sleepy.lat/m/...)"
+                    className="w-full sm:flex-1 min-w-0 h-10 px-3.5 rounded-xl bg-black border border-neutral-800 text-xs text-white focus:outline-none focus:border-neutral-500"
+                  />
+                  <button
+                    type="button"
+                    disabled={busy || extractingStream}
+                    onClick={async () => {
+                      const targetUrl = extractPageUrl.trim();
+                      if (!targetUrl) {
+                        setErrorMsg('Enter a URL to extract from.');
+                        return;
+                      }
+                      setExtractingStream(true);
+                      setErrorMsg(null);
+                      setStatusMsg(null);
+                      setExtractedCandidates([]);
+                      try {
+                        let token = '';
+                        if (auth.currentUser) {
+                          token = await auth.currentUser.getIdToken();
+                        }
+                        const res = await fetch('/api/admin/extract-hls', {
+                          method: 'POST',
+                          headers: {
+                            'Content-Type': 'application/json',
+                            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+                          },
+                          body: JSON.stringify({ targetUrl }),
+                        });
+                        const data = (await res.json().catch(() => null)) as {
+                          streamUrl?: string;
+                          format?: string;
+                          candidates?: Array<{ url: string; format: string; label: string }>;
+                          error?: string;
+                        } | null;
+                        if (!res.ok || !data?.streamUrl) {
+                          throw new Error(data?.error || 'Failed to extract stream from URL.');
+                        }
+                        if (Array.isArray(data.candidates)) {
+                          setExtractedCandidates(data.candidates);
+                        }
+                        // Direct playable HLS/MP4 streams belong in Direct Media URL so the native player handles them
+                        setSourceType('direct');
+                        setMediaUrl(data.streamUrl);
+                        setStatusMsg(`Successfully extracted and assigned nicest stream: ${data.streamUrl}`);
+                      } catch (err) {
+                        setErrorMsg(extractReadableError(err, 'Extraction failed.'));
+                      } finally {
+                        setExtractingStream(false);
+                      }
+                    }}
+                    className="w-full sm:w-auto h-10 px-4 rounded-xl bg-white text-black text-xs font-semibold hover:bg-neutral-200 disabled:opacity-50 shrink-0 whitespace-nowrap transition-colors"
+                  >
+                    {extractingStream ? 'Extracting Stream...' : 'Extract Nicest Stream'}
+                  </button>
+                </div>
+
+                {extractedCandidates.length > 1 && (
+                  <div className="pt-1 space-y-1.5">
+                    <p className="text-[11px] text-neutral-400">
+                      Other detected streams ({extractedCandidates.length}):
+                    </p>
+                    <div className="space-y-1 max-h-32 overflow-y-auto">
+                      {extractedCandidates.map((cand) => {
+                        const active = mediaUrl === cand.url;
+                        return (
+                          <button
+                            key={cand.url}
+                            type="button"
+                            onClick={() => {
+                              setSourceType('direct');
+                              setMediaUrl(cand.url);
+                              setStatusMsg(`Selected ${cand.label}: ${cand.url}`);
+                            }}
+                            className={`w-full text-left px-2.5 py-1.5 rounded-lg border text-[11px] transition-colors flex items-center justify-between gap-2 ${
+                              active
+                                ? 'border-white bg-neutral-900 text-white'
+                                : 'border-neutral-800 bg-black text-neutral-400 hover:text-white'
+                            }`}
+                          >
+                            <span className="font-medium shrink-0">{cand.label}</span>
+                            <span className="truncate font-mono text-[10px] opacity-80">{cand.url}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+
               <div>
-                <label className="block text-xs text-neutral-400 mb-1.5">Source Type</label>
+                <label className="block text-xs text-neutral-400 mb-1.5">Source Type *</label>
                 <CustomSelect
                   value={sourceType}
                   options={SOURCE_TYPE_OPTIONS}
@@ -1132,33 +1239,53 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                 />
               </div>
 
-              <div>
-                <label className="block text-xs text-neutral-400 mb-1.5">
-                  Direct Download / Stream / PDF URL (Hidden from users)
-                </label>
-                <input
-                  type="text"
-                  inputMode="url"
-                  value={mediaUrl}
-                  onChange={(e) => setMediaUrl(e.target.value)}
-                  placeholder="https://... (.mp4, .webm, .mkv, .m3u8, .mp3, .pdf)"
-                  className="w-full h-11 px-3.5 rounded-xl bg-black border border-neutral-800 text-sm text-white focus:outline-none focus:border-neutral-500"
-                />
-              </div>
+              {sourceType === 'direct' && (
+                <div>
+                  <label className="block text-xs text-neutral-400 mb-1.5">
+                    Direct Stream URL (.m3u8, .mp4, .mkv) *
+                  </label>
+                  <input
+                    type="text"
+                    inputMode="url"
+                    value={mediaUrl}
+                    onChange={(e) => setMediaUrl(e.target.value)}
+                    placeholder="https://... (.m3u8, .mp4, .mkv)"
+                    className="w-full h-11 px-3.5 rounded-xl bg-black border border-neutral-800 text-sm text-white focus:outline-none focus:border-neutral-500"
+                  />
+                </div>
+              )}
 
-              <div>
-                <label className="block text-xs text-neutral-400 mb-1.5">
-                  External Embed URL (Hidden from public catalog)
-                </label>
-                <input
-                  type="text"
-                  inputMode="url"
-                  value={embedUrl}
-                  onChange={(e) => setEmbedUrl(e.target.value)}
-                  placeholder="https://..."
-                  className="w-full h-11 px-3.5 rounded-xl bg-black border border-neutral-800 text-sm text-white focus:outline-none focus:border-neutral-500"
-                />
-              </div>
+              {sourceType === 'embed' && (
+                <div>
+                  <label className="block text-xs text-neutral-400 mb-1.5">
+                    External Embed URL *
+                  </label>
+                  <input
+                    type="text"
+                    inputMode="url"
+                    value={embedUrl}
+                    onChange={(e) => setEmbedUrl(e.target.value)}
+                    placeholder="https://..."
+                    className="w-full h-11 px-3.5 rounded-xl bg-black border border-neutral-800 text-sm text-white focus:outline-none focus:border-neutral-500"
+                  />
+                </div>
+              )}
+
+              {sourceType === 'pdf' && (
+                <div>
+                  <label className="block text-xs text-neutral-400 mb-1.5">
+                    PDF Document URL *
+                  </label>
+                  <input
+                    type="text"
+                    inputMode="url"
+                    value={mediaUrl}
+                    onChange={(e) => setMediaUrl(e.target.value)}
+                    placeholder="https://... (.pdf)"
+                    className="w-full h-11 px-3.5 rounded-xl bg-black border border-neutral-800 text-sm text-white focus:outline-none focus:border-neutral-500"
+                  />
+                </div>
+              )}
 
               <div>
                 <label className="block text-xs text-neutral-400 mb-1.5">
