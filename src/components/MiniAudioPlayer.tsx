@@ -11,6 +11,7 @@ import {
   Volume2,
   X,
 } from 'lucide-react';
+import { auth } from '../lib/firebase';
 import { formatDuration } from '../lib/validators';
 import type { MediaItem } from '../types';
 
@@ -44,24 +45,72 @@ export const MiniAudioPlayer: React.FC<MiniAudioPlayerProps> = ({
   const lastSavedRef = useRef<number>(0);
 
   const track = queue[currentIndex] || null;
-  const streamUrl = track
-    ? track.isJellyfin && track.jellyfinStreamUrl
-      ? track.jellyfinStreamUrl
-      : track.streamRef
-      ? `/api/stream/play?ref=${encodeURIComponent(track.streamRef)}`
-      : ''
-    : '';
+  const directJellyfinUrl =
+    track && track.isJellyfin && track.jellyfinStreamUrl ? track.jellyfinStreamUrl : '';
 
   useEffect(() => {
     setAudioError(null);
-    if (!track || !streamUrl || !audioRef.current) return;
+    if (!track || !audioRef.current) return;
     const audio = audioRef.current;
-    audio.src = streamUrl;
-    audio.load();
-    audio
-      .play()
-      .then(() => setPlaying(true))
-      .catch(() => setPlaying(false));
+    let cancelled = false;
+
+    const loadAudio = async () => {
+      let resolvedUrl = directJellyfinUrl;
+      if (!resolvedUrl && track.streamRef) {
+        let token = '';
+        if (auth.currentUser) {
+          try {
+            token = await auth.currentUser.getIdToken();
+          } catch {
+            token = '';
+          }
+        }
+        const probeParams = new URLSearchParams({
+          ref: track.streamRef,
+          mediaId: track.id,
+          category: track.category,
+        });
+        const headers: Record<string, string> = {};
+        if (token) headers.Authorization = `Bearer ${token}`;
+
+        const probeRes = await fetch(`/api/stream/probe?${probeParams.toString()}`, { headers });
+        const probeData = (await probeRes.json().catch(() => null)) as {
+          status?: string;
+          playbackTicket?: string;
+          error?: string;
+          message?: string;
+        } | null;
+
+        if (!probeRes.ok || !probeData || probeData.status === 'error' || !probeData.playbackTicket) {
+          if (!cancelled) {
+            setAudioError(probeData?.message || probeData?.error || 'Audio source unavailable.');
+          }
+          return;
+        }
+
+        const playParams = new URLSearchParams({
+          ref: track.streamRef,
+          mediaId: track.id,
+          category: track.category,
+          pt: probeData.playbackTicket,
+        });
+        if (token) playParams.set('token', token);
+        resolvedUrl = `/api/stream/play?${playParams.toString()}`;
+      }
+
+      if (cancelled || !resolvedUrl) return;
+      (audio as HTMLAudioElement & { disableRemotePlayback?: boolean }).disableRemotePlayback = true;
+      audio.src = resolvedUrl;
+      audio.load();
+      audio
+        .play()
+        .then(() => setPlaying(true))
+        .catch(() => setPlaying(false));
+    };
+
+    void loadAudio().catch(() => {
+      if (!cancelled) setAudioError('Unable to reach audio stream.');
+    });
 
     if ('mediaSession' in navigator) {
       navigator.mediaSession.metadata = new MediaMetadata({
@@ -84,7 +133,11 @@ export const MiniAudioPlayer: React.FC<MiniAudioPlayerProps> = ({
         if (currentIndex < queue.length - 1) onChangeIndex(currentIndex + 1);
       });
     }
-  }, [track?.id, streamUrl]);
+
+    return () => {
+      cancelled = true;
+    };
+  }, [track?.id, track?.streamRef, directJellyfinUrl]);
 
   if (!track) return null;
 
@@ -110,7 +163,7 @@ export const MiniAudioPlayer: React.FC<MiniAudioPlayerProps> = ({
     >
       <audio
         ref={audioRef}
-        controlsList="nodownload"
+        controlsList="nodownload noplaybackrate noremoteplayback"
         onLoadedMetadata={() => {
           const a = audioRef.current;
           if (!a) return;

@@ -88,6 +88,110 @@ function unsealToken<T>(token: string): T | null {
   }
 }
 
+const PLAYBACK_TICKET_TTL_MS = 4 * 60 * 60 * 1000;
+
+interface PlaybackTicketPayload {
+  refHash: string;
+  uaHash: string;
+  allowAppleCoreMedia?: boolean;
+  iat: number;
+  exp: number;
+}
+
+function computeRefHash(refToken: string): string {
+  return crypto.createHash('sha256').update(refToken).digest('hex').slice(0, 24);
+}
+
+function computeUaHash(ua: string): string {
+  return crypto.createHash('sha256').update(ua.trim().toLowerCase()).digest('hex').slice(0, 24);
+}
+
+function mintPlaybackTicket(refToken: string, ua: string): string {
+  const now = Date.now();
+  const uaLower = ua.toLowerCase();
+  const allowAppleCoreMedia =
+    uaLower.includes('safari') ||
+    uaLower.includes('iphone') ||
+    uaLower.includes('ipad') ||
+    uaLower.includes('macintosh');
+  const payload: PlaybackTicketPayload = {
+    refHash: computeRefHash(refToken),
+    uaHash: computeUaHash(ua),
+    allowAppleCoreMedia,
+    iat: now,
+    exp: now + PLAYBACK_TICKET_TTL_MS,
+  };
+  const dataB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sigB64 = crypto.createHmac('sha256', STREAM_KEY).update(dataB64).digest('base64url');
+  return `pt1.${dataB64}.${sigB64}`;
+}
+
+function verifyPlaybackTicket(ticket: string, refToken: string, ua: string): boolean {
+  try {
+    const parts = ticket.split('.');
+    if (parts.length !== 3 || parts[0] !== 'pt1') return false;
+    const expected = crypto.createHmac('sha256', STREAM_KEY).update(parts[1]).digest();
+    const actual = Buffer.from(parts[2], 'base64url');
+    if (expected.length !== actual.length || !crypto.timingSafeEqual(expected, actual)) {
+      return false;
+    }
+    const payload = JSON.parse(
+      Buffer.from(parts[1], 'base64url').toString('utf8')
+    ) as PlaybackTicketPayload;
+    if (!payload || typeof payload.exp !== 'number' || payload.exp <= Date.now()) {
+      return false;
+    }
+    if (payload.refHash !== computeRefHash(refToken)) {
+      return false;
+    }
+    const uaLower = ua.trim().toLowerCase();
+    if (payload.uaHash === computeUaHash(ua)) {
+      return true;
+    }
+    if (payload.allowAppleCoreMedia && uaLower.includes('applecoremedia/')) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+const BLOCKED_DOWNLOADER_UA_RE =
+  /\b(curl|wget|yt-dlp|youtube-dl|aria2|idm|fdm|python-requests|python-urllib|aiohttp|httpx|scrapy|httpie|go-http-client|libwww-perl|axel|jdownloader|streamlink|ffmpeg|vlc|mpv)\b/i;
+
+function isBlockedExtractionRequest(
+  req: express.Request,
+  opts?: { allowIframeDest?: boolean }
+): boolean {
+  const ua = String(req.headers['user-agent'] || '').trim();
+  if (!ua || BLOCKED_DOWNLOADER_UA_RE.test(ua)) {
+    return true;
+  }
+  const secFetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase();
+  if (secFetchSite === 'cross-site') {
+    return true;
+  }
+  const secFetchDest = String(req.headers['sec-fetch-dest'] || '').toLowerCase();
+  if (secFetchDest === 'document') {
+    return true;
+  }
+  const secFetchMode = String(req.headers['sec-fetch-mode'] || '').toLowerCase();
+  if (secFetchMode === 'navigate' && !(opts?.allowIframeDest && secFetchDest === 'iframe')) {
+    return true;
+  }
+  return false;
+}
+
+function applyStreamSecurityHeaders(res: express.Response): void {
+  res.setHeader('Content-Disposition', 'inline');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Robots-Tag', 'noindex, noarchive, nosnippet');
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+}
+
 function isBlockedHost(hostname: string): boolean {
   const host = hostname.toLowerCase().replace(/^\[|\]$/g, '');
   if (
@@ -489,8 +593,10 @@ function inferInlineContentType(
   return 'video/mp4';
 }
 
-function rewriteHlsPlaylist(playlistText: string, baseUrl: string): string {
+function rewriteHlsPlaylist(playlistText: string, baseUrl: string, ua = ''): string {
   const lines = playlistText.split(/\r?\n/);
+  const uaHash = computeUaHash(ua);
+  const exp = Date.now() + PLAYBACK_TICKET_TTL_MS;
   return lines
     .map((line) => {
       const trimmed = line.trim();
@@ -501,7 +607,7 @@ function rewriteHlsPlaylist(playlistText: string, baseUrl: string): string {
           try {
             const abs = new URL(uriVal, baseUrl).toString();
             validatePublicUrl(abs, false);
-            const segToken = sealToken({ url: abs, iat: Date.now() });
+            const segToken = sealToken({ url: abs, uaHash, exp, iat: Date.now() });
             return `URI="/api/stream/hls-seg?t=${encodeURIComponent(segToken)}"`;
           } catch {
             return `URI=""`;
@@ -512,7 +618,7 @@ function rewriteHlsPlaylist(playlistText: string, baseUrl: string): string {
       try {
         const abs = new URL(trimmed, baseUrl).toString();
         validatePublicUrl(abs, false);
-        const segToken = sealToken({ url: abs, iat: Date.now() });
+        const segToken = sealToken({ url: abs, uaHash, exp, iat: Date.now() });
         return `/api/stream/hls-seg?t=${encodeURIComponent(segToken)}`;
       } catch {
         return line;
@@ -910,6 +1016,11 @@ async function startServer() {
 
   // --- Universal Streaming Engine: Probe Format & HTTP Range Support ---
   app.get('/api/stream/probe', async (req, res) => {
+    if (isBlockedExtractionRequest(req)) {
+      res.status(403).json({ status: 'error', error: 'Direct stream extraction is blocked.' });
+      return;
+    }
+
     const refToken = typeof req.query.ref === 'string' ? req.query.ref : '';
     const mediaId = typeof req.query.mediaId === 'string' ? req.query.mediaId : '';
     const category = typeof req.query.category === 'string' ? req.query.category : '';
@@ -961,6 +1072,8 @@ async function startServer() {
       return;
     }
 
+    const playbackTicket = mintPlaybackTicket(refToken, String(req.headers['user-agent'] || ''));
+
     const unwrappedEmbed =
       sealed.sourceType === 'embed' && !sealed.mediaUrl && sealed.embedUrl
         ? unwrapWrapperPlayerUrl(sealed.embedUrl)
@@ -986,6 +1099,7 @@ async function startServer() {
         format: 'embed',
         rangeSupported: false,
         embedUrl: sealed.embedUrl,
+        playbackTicket,
       });
       return;
     }
@@ -1160,6 +1274,7 @@ async function startServer() {
             contentType: 'video/mp4',
             totalBytes: null,
             hasSubtitle: Boolean(sealed.subtitleUrl),
+            playbackTicket,
           });
           return;
         }
@@ -1173,6 +1288,7 @@ async function startServer() {
           contentType: inferInlineContentType(finalUrl, ct, cd),
           totalBytes,
           hasSubtitle: Boolean(sealed.subtitleUrl),
+          playbackTicket,
         });
         return;
       }
@@ -1186,6 +1302,7 @@ async function startServer() {
         contentType: inferInlineContentType(finalUrl, ct, cd),
         totalBytes,
         hasSubtitle: Boolean(sealed.subtitleUrl),
+        playbackTicket,
       });
     } catch (err) {
       const msg =
@@ -1203,9 +1320,21 @@ async function startServer() {
   // --- Universal Streaming Engine: Progressive Range & HLS Proxy ---
   app.get('/api/stream/play', async (req, res) => {
     const refToken = typeof req.query.ref === 'string' ? req.query.ref : '';
+    const playbackTicket = typeof req.query.pt === 'string' ? req.query.pt : '';
     const mediaId = typeof req.query.mediaId === 'string' ? req.query.mediaId : '';
     const category = typeof req.query.category === 'string' ? req.query.category : '';
     const episodeId = typeof req.query.episodeId === 'string' ? req.query.episodeId : undefined;
+    const ua = String(req.headers['user-agent'] || '');
+
+    if (isBlockedExtractionRequest(req, { allowIframeDest: category === 'pdf' })) {
+      res.status(403).json({ error: 'Direct stream extraction is blocked.' });
+      return;
+    }
+
+    if (!refToken || !playbackTicket || !verifyPlaybackTicket(playbackTicket, refToken, ua)) {
+      res.status(403).json({ error: 'Playback session invalid or expired. Reload player to watch.' });
+      return;
+    }
 
     let userUid = '';
     let isUserAdmin = false;
@@ -1244,6 +1373,11 @@ async function startServer() {
     const sealed = unsealToken<SealedSourcePayload>(refToken);
     if (!sealed || (!sealed.mediaUrl && !sealed.embedUrl)) {
       res.status(400).json({ error: 'Invalid or expired stream token.' });
+      return;
+    }
+    const secFetchDest = String(req.headers['sec-fetch-dest'] || '').toLowerCase();
+    if (secFetchDest === 'iframe' && category !== 'pdf' && sealed.sourceType !== 'pdf') {
+      res.status(403).json({ error: 'Direct frame extraction is blocked.' });
       return;
     }
 
@@ -1320,9 +1454,7 @@ async function startServer() {
         res.status(200);
         res.setHeader('Content-Type', 'video/mp4');
         res.setHeader('Accept-Ranges', 'none');
-        res.setHeader('Content-Disposition', 'inline');
-        res.setHeader('X-Content-Type-Options', 'nosniff');
-        res.setHeader('Cache-Control', 'no-store');
+        applyStreamSecurityHeaders(res);
 
         const ffProc = spawn('ffmpeg', ffArgs, { stdio: ['ignore', 'pipe', 'pipe'] });
         let killed = false;
@@ -1425,12 +1557,10 @@ async function startServer() {
           res.status(413).json({ error: 'HLS manifest exceeded maximum allowed size.' });
           return;
         }
-        const rewritten = rewriteHlsPlaylist(text, finalUrl);
+        const rewritten = rewriteHlsPlaylist(text, finalUrl, ua);
         res.status(200);
         res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
-        res.setHeader('Content-Disposition', 'inline');
-        res.setHeader('Cache-Control', 'no-store');
-        res.setHeader('X-Content-Type-Options', 'nosniff');
+        applyStreamSecurityHeaders(res);
         res.send(rewritten);
         return;
       }
@@ -1445,9 +1575,7 @@ async function startServer() {
       res.status(upstream.status === 206 ? 206 : 200);
       res.setHeader('Content-Type', contentType);
       res.setHeader('Accept-Ranges', supportsRanges ? 'bytes' : 'none');
-      res.setHeader('Content-Disposition', 'inline');
-      res.setHeader('X-Content-Type-Options', 'nosniff');
-      res.setHeader('Cache-Control', 'no-store');
+      applyStreamSecurityHeaders(res);
       if (contentLength) res.setHeader('Content-Length', contentLength);
       if (contentRange) res.setHeader('Content-Range', contentRange);
 
@@ -1481,10 +1609,28 @@ async function startServer() {
 
   // --- HLS Segment & Child Playlist Proxy ---
   app.get('/api/stream/hls-seg', async (req, res) => {
+    if (isBlockedExtractionRequest(req)) {
+      res.status(403).end();
+      return;
+    }
+
     const token = typeof req.query.t === 'string' ? req.query.t : '';
-    const sealed = unsealToken<{ url: string }>(token);
+    const ua = String(req.headers['user-agent'] || '');
+    const sealed = unsealToken<{ url: string; uaHash?: string; exp?: number }>(token);
     if (!sealed?.url) {
-      res.status(400).json({ error: 'Invalid HLS segment token.' });
+      res.status(403).json({ error: 'Invalid HLS segment token.' });
+      return;
+    }
+    if (typeof sealed.exp === 'number' && sealed.exp <= Date.now()) {
+      res.status(403).json({ error: 'Expired HLS segment token.' });
+      return;
+    }
+    if (
+      sealed.uaHash &&
+      sealed.uaHash !== computeUaHash(ua) &&
+      !ua.toLowerCase().includes('applecoremedia/')
+    ) {
+      res.status(403).json({ error: 'Session mismatch on HLS segment.' });
       return;
     }
 
@@ -1521,15 +1667,14 @@ async function startServer() {
         const text = await upstream.text();
         res.status(200);
         res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
-        res.setHeader('Cache-Control', 'no-store');
-        res.send(rewriteHlsPlaylist(text, finalUrl));
+        applyStreamSecurityHeaders(res);
+        res.send(rewriteHlsPlaylist(text, finalUrl, ua));
         return;
       }
 
       res.status(upstream.status === 206 ? 206 : 200);
       res.setHeader('Content-Type', inferInlineContentType(finalUrl, ct));
-      res.setHeader('Content-Disposition', 'inline');
-      res.setHeader('Cache-Control', 'no-store');
+      applyStreamSecurityHeaders(res);
       const len = upstream.headers.get('content-length');
       const range = upstream.headers.get('content-range');
       if (len) res.setHeader('Content-Length', len);
@@ -1553,7 +1698,19 @@ async function startServer() {
 
   // --- Subtitle Proxy (Supports VTT & SRT without exposing provider URL) ---
   app.get('/api/stream/sub', async (req, res) => {
+    if (isBlockedExtractionRequest(req)) {
+      res.status(403).end();
+      return;
+    }
+
     const refToken = typeof req.query.ref === 'string' ? req.query.ref : '';
+    const playbackTicket = typeof req.query.pt === 'string' ? req.query.pt : '';
+    const ua = String(req.headers['user-agent'] || '');
+    if (!refToken || !playbackTicket || !verifyPlaybackTicket(playbackTicket, refToken, ua)) {
+      res.status(403).end();
+      return;
+    }
+
     const sealed = unsealToken<SealedSourcePayload>(refToken);
     if (!sealed?.subtitleUrl) {
       res.status(404).end();
@@ -1577,7 +1734,7 @@ async function startServer() {
         ? convertSrtToVtt(text)
         : text;
       res.setHeader('Content-Type', 'text/vtt; charset=utf-8');
-      res.setHeader('Cache-Control', 'no-store');
+      applyStreamSecurityHeaders(res);
       res.send(vtt);
     } catch {
       clearTimeout(timeoutId);

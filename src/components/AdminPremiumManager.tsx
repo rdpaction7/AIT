@@ -29,6 +29,7 @@ import {
   Check,
 } from 'lucide-react';
 import { fetchEpisodes } from '../services/firestoreService';
+import { extractReadableError } from '../lib/validators';
 import { CustomSelect } from './CustomSelect';
 import type {
   EpisodeItem,
@@ -204,8 +205,7 @@ export const AdminPremiumManager: React.FC<AdminPremiumManagerProps> = ({ catalo
       setEditingTier(null);
       void loadAll();
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to save tier.';
-      showFeedback('error', msg);
+      showFeedback('error', extractReadableError(err, 'Failed to save tier.'));
     }
   };
 
@@ -216,8 +216,7 @@ export const AdminPremiumManager: React.FC<AdminPremiumManagerProps> = ({ catalo
       showFeedback('success', `Tier "${name}" deleted.`);
       void loadAll();
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to delete tier.';
-      showFeedback('error', msg);
+      showFeedback('error', extractReadableError(err, 'Failed to delete tier.'));
     }
   };
 
@@ -229,7 +228,7 @@ export const AdminPremiumManager: React.FC<AdminPremiumManagerProps> = ({ catalo
       );
       showFeedback('success', `Tier "${tier.name}" ${tier.enabled ? 'disabled' : 'enabled'}.`);
     } catch (err) {
-      showFeedback('error', 'Failed to toggle tier status.');
+      showFeedback('error', extractReadableError(err, 'Failed to toggle tier status.'));
     }
   };
 
@@ -253,8 +252,8 @@ export const AdminPremiumManager: React.FC<AdminPremiumManagerProps> = ({ catalo
         adminSaveTier(newTiers[index]),
         adminSaveTier(newTiers[targetIndex]),
       ]);
-    } catch {
-      showFeedback('error', 'Failed to save order.');
+    } catch (err) {
+      showFeedback('error', extractReadableError(err, 'Failed to save order.'));
     }
   };
 
@@ -354,8 +353,8 @@ export const AdminPremiumManager: React.FC<AdminPremiumManagerProps> = ({ catalo
       });
       showFeedback('success', `Content access for "${currentContentTier.name}" saved!`);
       void loadAll();
-    } catch {
-      showFeedback('error', 'Failed to save content access.');
+    } catch (err) {
+      showFeedback('error', extractReadableError(err, 'Failed to save content access.'));
     }
   };
 
@@ -367,8 +366,8 @@ export const AdminPremiumManager: React.FC<AdminPremiumManagerProps> = ({ catalo
       const updated = await adminUpdateSettings(settings);
       setSettings(updated);
       showFeedback('success', 'Global premium settings updated.');
-    } catch {
-      showFeedback('error', 'Failed to update settings.');
+    } catch (err) {
+      showFeedback('error', extractReadableError(err, 'Failed to update settings.'));
     }
   };
 
@@ -385,8 +384,7 @@ export const AdminPremiumManager: React.FC<AdminPremiumManagerProps> = ({ catalo
       setGrantUserId('');
       void loadAll();
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Grant failed.';
-      showFeedback('error', msg);
+      showFeedback('error', extractReadableError(err, 'Grant failed.'));
     }
   };
 
@@ -396,8 +394,8 @@ export const AdminPremiumManager: React.FC<AdminPremiumManagerProps> = ({ catalo
       await adminRevokeEntitlement(uid);
       showFeedback('success', `Revoked pass for user ${uid}.`);
       void loadAll();
-    } catch {
-      showFeedback('error', 'Failed to revoke.');
+    } catch (err) {
+      showFeedback('error', extractReadableError(err, 'Failed to revoke.'));
     }
   };
 
@@ -1455,6 +1453,26 @@ export const AdminPremiumManager: React.FC<AdminPremiumManagerProps> = ({ catalo
                 Save Tier
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* Floating Feedback Toast */}
+      {feedback && (
+        <div className="fixed bottom-20 md:bottom-6 right-4 z-50 max-w-sm">
+          <div
+            className={`p-4 rounded-2xl flex items-center gap-3 text-xs font-medium shadow-2xl backdrop-blur-md ${
+              feedback.type === 'success'
+                ? 'bg-neutral-950/95 border border-emerald-500/40 text-emerald-300'
+                : 'bg-neutral-950/95 border border-red-500/40 text-red-300'
+            }`}
+          >
+            {feedback.type === 'success' ? (
+              <Check className="w-4 h-4 text-emerald-400 shrink-0" />
+            ) : (
+              <AlertCircle className="w-4 h-4 text-red-400 shrink-0" />
+            )}
+            <span>{feedback.message}</span>
           </div>
         </div>
       )}

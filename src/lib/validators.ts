@@ -1,7 +1,19 @@
 import type { MediaCategory, TopFilterPill } from '../types';
 
-export function isSafeHttpUrl(rawUrl: string): boolean {
+export function normalizeHttpUrl(rawUrl: string): string {
   const trimmed = rawUrl.trim();
+  if (!trimmed) return '';
+  if (/^[a-zA-Z][a-zA-Z\d+\-.]*:/.test(trimmed)) {
+    return trimmed;
+  }
+  if (/^[a-z0-9.-]+\.[a-z]{2,}(?:[:/?#]|$)/i.test(trimmed)) {
+    return `https://${trimmed}`;
+  }
+  return trimmed;
+}
+
+export function isSafeHttpUrl(rawUrl: string): boolean {
+  const trimmed = normalizeHttpUrl(rawUrl);
   if (!trimmed) return false;
   try {
     const parsed = new URL(trimmed);
@@ -11,10 +23,29 @@ export function isSafeHttpUrl(rawUrl: string): boolean {
   }
 }
 
-export function sanitizeUrlOrEmpty(rawUrl: string, maxLen = 2048): string {
-  const trimmed = rawUrl.trim().slice(0, maxLen);
+export function sanitizeUrlOrEmpty(rawUrl: string, maxLen = 8192): string {
+  const trimmed = normalizeHttpUrl(rawUrl).slice(0, maxLen);
   if (!trimmed) return '';
   return isSafeHttpUrl(trimmed) ? trimmed : '';
+}
+
+export function extractReadableError(err: unknown, fallback = 'Operation failed.'): string {
+  const raw = err instanceof Error ? err.message : typeof err === 'string' ? err : fallback;
+  const trimmed = (raw || fallback).trim();
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(trimmed) as { error?: string; operationType?: string; path?: string };
+      if (parsed?.error) {
+        if (parsed.error.toLowerCase().includes('missing or insufficient permissions')) {
+          return `Permission denied on ${parsed.path || 'database'}. Verify you are signed in with your verified admin account.`;
+        }
+        return parsed.error;
+      }
+    } catch {
+      // keep trimmed message
+    }
+  }
+  return trimmed || fallback;
 }
 
 export function clampString(value: string, maxLen: number): string {

@@ -49,7 +49,7 @@ import {
   authenticateJellyfin,
   fetchJellyfinLibraryItems,
 } from '../services/jellyfinService';
-import { categoryLabel, categoryPluralLabel } from '../lib/validators';
+import { categoryLabel, categoryPluralLabel, extractReadableError } from '../lib/validators';
 import type {
   CategoryItem,
   EpisodeItem,
@@ -447,7 +447,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
         }
       }
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'OMDb lookup failed.');
+      setErrorMsg(extractReadableError(err, 'OMDb lookup failed.'));
     } finally {
       setOmdbBusy(false);
     }
@@ -463,7 +463,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
       });
       applyOmdbDetails(details);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to load OMDb details.');
+      setErrorMsg(extractReadableError(err, 'Failed to load OMDb details.'));
     } finally {
       setOmdbBusy(false);
     }
@@ -582,7 +582,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
       );
       resetContentForm();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to save media item.');
+      setErrorMsg(extractReadableError(err, 'Failed to save media item.'));
     } finally {
       setBusy(false);
     }
@@ -599,9 +599,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
       setStatusMsg('Poster uploaded.');
     } catch (err) {
       setErrorMsg(
-        err instanceof Error
-          ? `${err.message} (You can paste a direct image URL instead.)`
-          : 'Upload failed — paste a direct image URL instead.'
+        `${extractReadableError(err, 'Upload failed.')} (You can paste a direct image URL instead.)`
       );
     } finally {
       setBusy(false);
@@ -620,7 +618,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
       setDescription(generated);
       setStatusMsg('Description generated via NVIDIA AI.');
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'NVIDIA AI request failed.');
+      setErrorMsg(extractReadableError(err, 'NVIDIA AI request failed.'));
     } finally {
       setBusy(false);
     }
@@ -711,7 +709,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
       setEpisodes(await fetchEpisodes(episodeParent.id));
       setStatusMsg(`Imported ${addedCount} Season ${seasonNum} episodes from OMDb.`);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to import OMDb season episodes.');
+      setErrorMsg(extractReadableError(err, 'Failed to import OMDb season episodes.'));
     } finally {
       setBusy(false);
     }
@@ -722,6 +720,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
     if (!episodeParent || !epTitle.trim()) return;
     setBusy(true);
     setErrorMsg(null);
+    setStatusMsg(null);
     try {
       await saveEpisodeItem(episodeParent.id, {
         title: epTitle,
@@ -744,7 +743,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
       setEpNumber(String(list.length + 1));
       setStatusMsg('Episode added with protected stream token.');
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to save episode.');
+      setErrorMsg(extractReadableError(err, 'Failed to save episode.'));
     } finally {
       setBusy(false);
     }
@@ -781,7 +780,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
               await onRefreshData();
               setStatusMsg(`Re-sealed ${updated} stream tokens.`);
             } catch (err) {
-              setErrorMsg(err instanceof Error ? err.message : 'Failed to sync stream tokens.');
+              setErrorMsg(extractReadableError(err, 'Failed to sync stream tokens.'));
             } finally {
               setBusy(false);
             }
@@ -822,13 +821,27 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
       </div>
 
       {statusMsg && (
-        <div className="border border-neutral-700 rounded-xl px-4 py-3 text-xs text-white bg-neutral-950">
-          {statusMsg}
+        <div className="border border-emerald-500/40 rounded-xl px-4 py-3 text-xs text-emerald-200 bg-emerald-950/30 flex items-center justify-between gap-2">
+          <span>{statusMsg}</span>
+          <button
+            type="button"
+            onClick={() => setStatusMsg(null)}
+            className="text-neutral-400 hover:text-white shrink-0"
+          >
+            Dismiss
+          </button>
         </div>
       )}
       {errorMsg && (
-        <div className="border border-neutral-700 rounded-xl px-4 py-3 text-xs text-neutral-200 bg-neutral-950">
-          {errorMsg}
+        <div className="border border-red-500/40 rounded-xl px-4 py-3 text-xs text-red-200 bg-red-950/30 flex items-center justify-between gap-2">
+          <span>{errorMsg}</span>
+          <button
+            type="button"
+            onClick={() => setErrorMsg(null)}
+            className="text-neutral-400 hover:text-white shrink-0"
+          >
+            Dismiss
+          </button>
         </div>
       )}
 
@@ -1124,7 +1137,8 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                   Direct Download / Stream / PDF URL (Hidden from users)
                 </label>
                 <input
-                  type="url"
+                  type="text"
+                  inputMode="url"
                   value={mediaUrl}
                   onChange={(e) => setMediaUrl(e.target.value)}
                   placeholder="https://... (.mp4, .webm, .mkv, .m3u8, .mp3, .pdf)"
@@ -1137,7 +1151,8 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                   External Embed URL (Hidden from public catalog)
                 </label>
                 <input
-                  type="url"
+                  type="text"
+                  inputMode="url"
                   value={embedUrl}
                   onChange={(e) => setEmbedUrl(e.target.value)}
                   placeholder="https://..."
@@ -1150,7 +1165,8 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                   Subtitle Track URL (.vtt or .srt)
                 </label>
                 <input
-                  type="url"
+                  type="text"
+                  inputMode="url"
                   value={subtitleUrl}
                   onChange={(e) => setSubtitleUrl(e.target.value)}
                   placeholder="https://..."
@@ -1178,7 +1194,8 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
               </label>
               <div className="flex gap-2">
                 <input
-                  type="url"
+                  type="text"
+                  inputMode="url"
                   value={thumbnailUrl}
                   onChange={(e) => setThumbnailUrl(e.target.value)}
                   placeholder="https://..."
@@ -1230,6 +1247,17 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
               />
               <span>Feature on homepage</span>
             </label>
+
+            {statusMsg && (
+              <div className="border border-emerald-500/40 rounded-xl px-3.5 py-2.5 text-xs text-emerald-200 bg-emerald-950/30">
+                {statusMsg}
+              </div>
+            )}
+            {errorMsg && (
+              <div className="border border-red-500/40 rounded-xl px-3.5 py-2.5 text-xs text-red-200 bg-red-950/30">
+                {errorMsg}
+              </div>
+            )}
 
             <div className="flex items-center gap-3">
               <button
@@ -1334,21 +1362,24 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                   ariaLabel="Episode Source Type"
                 />
                 <input
-                  type="url"
+                  type="text"
+                  inputMode="url"
                   placeholder="Direct stream URL"
                   value={epMediaUrl}
                   onChange={(e) => setEpMediaUrl(e.target.value)}
                   className="h-11 px-3.5 rounded-xl bg-black border border-neutral-800 text-sm text-white"
                 />
                 <input
-                  type="url"
+                  type="text"
+                  inputMode="url"
                   placeholder="Embed URL"
                   value={epEmbedUrl}
                   onChange={(e) => setEpEmbedUrl(e.target.value)}
                   className="h-11 px-3.5 rounded-xl bg-black border border-neutral-800 text-sm text-white"
                 />
                 <input
-                  type="url"
+                  type="text"
+                  inputMode="url"
                   placeholder="Subtitle .vtt / .srt URL"
                   value={epSubtitleUrl}
                   onChange={(e) => setEpSubtitleUrl(e.target.value)}
@@ -1367,7 +1398,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                   className="h-11 px-4 rounded-full bg-white text-black text-xs font-medium hover:bg-neutral-200 flex items-center justify-center gap-1.5"
                 >
                   <Plus className="w-3.5 h-3.5" />
-                  <span>Add Episode</span>
+                  <span>{busy ? 'Saving...' : 'Add Episode'}</span>
                 </button>
               </form>
 
@@ -1380,11 +1411,21 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                       </span>
                       <button
                         type="button"
+                        disabled={busy}
                         onClick={async () => {
-                          await deleteEpisodeItem(episodeParent.id, ep.id);
-                          setEpisodes(await fetchEpisodes(episodeParent.id));
+                          setBusy(true);
+                          setErrorMsg(null);
+                          try {
+                            await deleteEpisodeItem(episodeParent.id, ep.id);
+                            setEpisodes(await fetchEpisodes(episodeParent.id));
+                            setStatusMsg(`Deleted episode "${ep.title}".`);
+                          } catch (err) {
+                            setErrorMsg(extractReadableError(err, 'Failed to delete episode.'));
+                          } finally {
+                            setBusy(false);
+                          }
                         }}
-                        className="p-1.5 text-neutral-400 hover:text-white"
+                        className="p-1.5 text-neutral-400 hover:text-white disabled:opacity-40"
                         aria-label="Delete episode"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
@@ -1438,12 +1479,21 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                       </button>
                       <button
                         type="button"
+                        disabled={busy}
                         onClick={async () => {
-                          await deleteMediaItem(item.id);
-                          await onRefreshData();
-                          setStatusMsg(`Deleted "${item.title}".`);
+                          setBusy(true);
+                          setErrorMsg(null);
+                          try {
+                            await deleteMediaItem(item.id);
+                            await onRefreshData();
+                            setStatusMsg(`Deleted "${item.title}".`);
+                          } catch (err) {
+                            setErrorMsg(extractReadableError(err, 'Failed to delete media item.'));
+                          } finally {
+                            setBusy(false);
+                          }
                         }}
-                        className="min-w-[36px] min-h-[36px] rounded-full border border-neutral-800 flex items-center justify-center text-neutral-300 hover:text-white"
+                        className="min-w-[36px] min-h-[36px] rounded-full border border-neutral-800 flex items-center justify-center text-neutral-300 hover:text-white disabled:opacity-40"
                         aria-label="Delete item"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
@@ -1465,13 +1515,15 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
               e.preventDefault();
               if (!catName.trim()) return;
               setBusy(true);
+              setErrorMsg(null);
+              setStatusMsg(null);
               try {
                 await saveCategory(catName, catMediaType);
                 setCatName('');
                 await onRefreshData();
                 setStatusMsg('Category/genre saved.');
               } catch (err) {
-                setErrorMsg(err instanceof Error ? err.message : 'Failed to add category.');
+                setErrorMsg(extractReadableError(err, 'Failed to add category.'));
               } finally {
                 setBusy(false);
               }
@@ -1518,11 +1570,21 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                   </div>
                   <button
                     type="button"
+                    disabled={busy}
                     onClick={async () => {
-                      await deleteCategory(c.id);
-                      await onRefreshData();
+                      setBusy(true);
+                      setErrorMsg(null);
+                      try {
+                        await deleteCategory(c.id);
+                        await onRefreshData();
+                        setStatusMsg(`Deleted category "${c.name}".`);
+                      } catch (err) {
+                        setErrorMsg(extractReadableError(err, 'Failed to delete category.'));
+                      } finally {
+                        setBusy(false);
+                      }
                     }}
-                    className="p-2 text-neutral-400 hover:text-white"
+                    className="p-2 text-neutral-400 hover:text-white disabled:opacity-40"
                     aria-label="Delete category"
                   >
                     <Trash2 className="w-4 h-4" />
@@ -1568,25 +1630,38 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
               })}
             </div>
 
+            {statusMsg && (
+              <div className="border border-emerald-500/40 rounded-xl px-3.5 py-2.5 text-xs text-emerald-200 bg-emerald-950/30">
+                {statusMsg}
+              </div>
+            )}
+            {errorMsg && (
+              <div className="border border-red-500/40 rounded-xl px-3.5 py-2.5 text-xs text-red-200 bg-red-950/30">
+                {errorMsg}
+              </div>
+            )}
+
             <button
               type="button"
               disabled={busy}
               onClick={async () => {
                 setBusy(true);
+                setErrorMsg(null);
+                setStatusMsg(null);
                 try {
                   const featuredIds = catalog.filter((m) => m.featured).map((m) => m.id);
                   await saveHomepageConfig(featuredIds, enabledSections);
                   await onRefreshData();
                   setStatusMsg('Homepage sections saved.');
                 } catch (err) {
-                  setErrorMsg(err instanceof Error ? err.message : 'Failed to save layout.');
+                  setErrorMsg(extractReadableError(err, 'Failed to save layout.'));
                 } finally {
                   setBusy(false);
                 }
               }}
-              className="h-11 px-6 rounded-full bg-white text-black text-sm font-medium hover:bg-neutral-200"
+              className="h-11 px-6 rounded-full bg-white text-black text-sm font-medium hover:bg-neutral-200 disabled:opacity-50"
             >
-              Save Homepage Layout
+              {busy ? 'Saving...' : 'Save Homepage Layout'}
             </button>
           </div>
 
@@ -1601,34 +1676,49 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                     <span className="text-sm text-white truncate">{item.title}</span>
                     <button
                       type="button"
+                      disabled={busy}
                       onClick={async () => {
-                        const secret = await fetchMediaSourceSecret(item.id);
-                        await saveMediaItem(
-                          {
-                            id: item.id,
-                            title: item.title,
-                            description: item.description,
-                            category: item.category,
-                            genres: item.genres,
-                            releaseYear: item.releaseYear,
-                            thumbnailUrl: item.thumbnailUrl,
-                            sourceType: item.sourceType,
-                            mediaUrl: secret?.mediaUrl || '',
-                            embedUrl: secret?.embedUrl || '',
-                            subtitleUrl: secret?.subtitleUrl || '',
-                            durationSeconds: item.durationSeconds,
-                            authorOrCreator: item.authorOrCreator,
-                            featured: !item.featured,
-                            externalSourceId: secret?.externalSourceId || '',
-                            imdbId: item.imdbId ?? null,
-                            tmdbId: item.tmdbId ?? null,
-                            tmdbMediaType: item.tmdbMediaType ?? '',
-                          },
-                          user.uid
-                        );
-                        await onRefreshData();
+                        setBusy(true);
+                        setErrorMsg(null);
+                        setStatusMsg(null);
+                        try {
+                          const secret = await fetchMediaSourceSecret(item.id);
+                          await saveMediaItem(
+                            {
+                              id: item.id,
+                              title: item.title,
+                              description: item.description,
+                              category: item.category,
+                              genres: item.genres,
+                              releaseYear: item.releaseYear,
+                              thumbnailUrl: item.thumbnailUrl,
+                              sourceType: item.sourceType,
+                              mediaUrl: secret?.mediaUrl || '',
+                              embedUrl: secret?.embedUrl || '',
+                              subtitleUrl: secret?.subtitleUrl || '',
+                              durationSeconds: item.durationSeconds,
+                              authorOrCreator: item.authorOrCreator,
+                              featured: !item.featured,
+                              externalSourceId: secret?.externalSourceId || '',
+                              imdbId: item.imdbId ?? null,
+                              tmdbId: item.tmdbId ?? null,
+                              tmdbMediaType: item.tmdbMediaType ?? '',
+                            },
+                            user.uid
+                          );
+                          await onRefreshData();
+                          setStatusMsg(
+                            `${!item.featured ? 'Featured' : 'Unfeatured'} "${item.title}".`
+                          );
+                        } catch (err) {
+                          setErrorMsg(
+                            extractReadableError(err, 'Failed to toggle featured state.')
+                          );
+                        } finally {
+                          setBusy(false);
+                        }
                       }}
-                      className={`h-8 px-3 rounded-full border text-xs flex items-center gap-1.5 ${
+                      className={`h-8 px-3 rounded-full border text-xs flex items-center gap-1.5 disabled:opacity-40 ${
                         item.featured
                           ? 'bg-white text-black border-white'
                           : 'border-neutral-800 text-neutral-400 hover:text-white'
@@ -1657,6 +1747,8 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
               e.preventDefault();
               if (!srcName.trim() || !srcBaseUrl.trim()) return;
               setBusy(true);
+              setErrorMsg(null);
+              setStatusMsg(null);
               try {
                 await saveExternalSource({
                   name: srcName,
@@ -1671,7 +1763,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                 await onRefreshData();
                 setStatusMsg('Authorized source added (hidden from non-admin users).');
               } catch (err) {
-                setErrorMsg(err instanceof Error ? err.message : 'Failed to save source.');
+                setErrorMsg(extractReadableError(err, 'Failed to save source.'));
               } finally {
                 setBusy(false);
               }
@@ -1689,7 +1781,8 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                 className="h-11 px-3.5 rounded-xl bg-black border border-neutral-800 text-sm text-white"
               />
               <input
-                type="url"
+                type="text"
+                inputMode="url"
                 required
                 placeholder={
                   srcKind === 'omdb_embed' || srcKind === 'tmdb_embed'
@@ -1719,12 +1812,22 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
               onChange={(e) => setSrcNotes(e.target.value)}
               className="w-full h-11 px-3.5 rounded-xl bg-black border border-neutral-800 text-sm text-white"
             />
+            {statusMsg && (
+              <div className="border border-emerald-500/40 rounded-xl px-3.5 py-2.5 text-xs text-emerald-200 bg-emerald-950/30">
+                {statusMsg}
+              </div>
+            )}
+            {errorMsg && (
+              <div className="border border-red-500/40 rounded-xl px-3.5 py-2.5 text-xs text-red-200 bg-red-950/30">
+                {errorMsg}
+              </div>
+            )}
             <button
               type="submit"
               disabled={busy}
-              className="h-11 px-6 rounded-full bg-white text-black text-sm font-medium hover:bg-neutral-200"
+              className="h-11 px-6 rounded-full bg-white text-black text-sm font-medium hover:bg-neutral-200 disabled:opacity-50"
             >
-              Add Source
+              {busy ? 'Saving...' : 'Add Source'}
             </button>
           </form>
 
@@ -1772,7 +1875,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                   );
                 } catch (err) {
                   setErrorMsg(
-                    err instanceof Error ? err.message : 'Failed to sync Jellyfin source.'
+                    extractReadableError(err, 'Failed to sync Jellyfin source.')
                   );
                 } finally {
                   setBusy(false);
@@ -1869,11 +1972,23 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                     )}
                     <button
                       type="button"
+                      disabled={busy}
                       onClick={async () => {
-                        await saveExternalSource({ ...src, enabled: !src.enabled });
-                        await onRefreshData();
+                        setBusy(true);
+                        setErrorMsg(null);
+                        try {
+                          await saveExternalSource({ ...src, enabled: !src.enabled });
+                          await onRefreshData();
+                          setStatusMsg(
+                            `${!src.enabled ? 'Enabled' : 'Disabled'} source "${src.name}".`
+                          );
+                        } catch (err) {
+                          setErrorMsg(extractReadableError(err, 'Failed to update source.'));
+                        } finally {
+                          setBusy(false);
+                        }
                       }}
-                      className={`h-8 px-3 rounded-full border text-xs ${
+                      className={`h-8 px-3 rounded-full border text-xs disabled:opacity-40 ${
                         src.enabled
                           ? 'bg-white text-black border-white'
                           : 'border-neutral-800 text-neutral-400'
@@ -1883,11 +1998,21 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                     </button>
                     <button
                       type="button"
+                      disabled={busy}
                       onClick={async () => {
-                        await deleteExternalSource(src.id);
-                        await onRefreshData();
+                        setBusy(true);
+                        setErrorMsg(null);
+                        try {
+                          await deleteExternalSource(src.id);
+                          await onRefreshData();
+                          setStatusMsg(`Deleted source "${src.name}".`);
+                        } catch (err) {
+                          setErrorMsg(extractReadableError(err, 'Failed to delete source.'));
+                        } finally {
+                          setBusy(false);
+                        }
                       }}
-                      className="p-2 text-neutral-400 hover:text-white"
+                      className="p-2 text-neutral-400 hover:text-white disabled:opacity-40"
                       aria-label="Delete source"
                     >
                       <Trash2 className="w-4 h-4" />
@@ -1961,6 +2086,36 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
       {/* AIT PREMIUM MANAGER */}
       {section === 'premium' && (
         <AdminPremiumManager catalog={catalog} />
+      )}
+
+      {/* Floating Save Feedback Toast */}
+      {(statusMsg || errorMsg) && (
+        <div className="fixed bottom-20 md:bottom-6 right-4 z-50 max-w-sm space-y-2 pointer-events-auto">
+          {statusMsg && (
+            <div className="border border-emerald-500/40 bg-neutral-950/95 backdrop-blur-md text-emerald-200 px-4 py-3 rounded-xl text-xs shadow-2xl flex items-center justify-between gap-3">
+              <span>{statusMsg}</span>
+              <button
+                type="button"
+                onClick={() => setStatusMsg(null)}
+                className="text-neutral-400 hover:text-white shrink-0"
+              >
+                ×
+              </button>
+            </div>
+          )}
+          {errorMsg && (
+            <div className="border border-red-500/40 bg-neutral-950/95 backdrop-blur-md text-red-200 px-4 py-3 rounded-xl text-xs shadow-2xl flex items-center justify-between gap-3">
+              <span>{errorMsg}</span>
+              <button
+                type="button"
+                onClick={() => setErrorMsg(null)}
+                className="text-neutral-400 hover:text-white shrink-0"
+              >
+                ×
+              </button>
+            </div>
+          )}
+        </div>
       )}
     </div>
   );

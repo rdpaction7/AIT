@@ -255,6 +255,7 @@ export interface StreamProbeResult {
   totalBytes?: number | null;
   hasSubtitle?: boolean;
   embedUrl?: string;
+  playbackTicket?: string;
   error?: string;
   requiresPremium?: boolean;
   requiredTierId?: string;

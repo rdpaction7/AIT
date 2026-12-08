@@ -33,7 +33,9 @@ service cloud.firestore {
     }
 
     function isAdmin() {
-      return isVerified() && request.auth.token.email in ['sapnalalwani0000@gmail.com', 'tanishqlalwani202@gmail.com'];
+      return isVerified()
+        && request.auth.token.email is string
+        && request.auth.token.email.lower() in ['sapnalalwani0000@gmail.com', 'tanishqlalwani202@gmail.com'];
     }
 
     function isValidString(val, minLen, maxLen) {
@@ -74,7 +76,7 @@ service cloud.firestore {
       && (!('releaseYear' in data) || data.releaseYear == null || (data.releaseYear is number && data.releaseYear >= 1888 && data.releaseYear <= 2100))
       && isValidString(data.thumbnailUrl, 0, 2048)
       && data.sourceType in ['direct', 'embed', 'pdf', 'jellyfin']
-      && isValidString(data.streamRef, 0, 4096)
+      && isValidString(data.streamRef, 0, 12288)
       && data.hasSubtitle is bool
       && (!('durationSeconds' in data) || data.durationSeconds == null || (data.durationSeconds is number && data.durationSeconds >= 0 && data.durationSeconds <= 864000))
       && (!('tmdbId' in data) || data.tmdbId == null || (data.tmdbId is number && data.tmdbId >= 1 && data.tmdbId <= 999999999))
@@ -91,9 +93,9 @@ service cloud.firestore {
     function isValidMediaSourceSecret(data) {
       return data.keys().hasAll(['mediaUrl', 'embedUrl', 'subtitleUrl', 'externalSourceId', 'updatedAt'])
       && data.keys().hasOnly(['mediaUrl', 'embedUrl', 'subtitleUrl', 'externalSourceId', 'updatedAt'])
-      && isValidString(data.mediaUrl, 0, 2048)
-      && isValidString(data.embedUrl, 0, 2048)
-      && isValidString(data.subtitleUrl, 0, 2048)
+      && isValidString(data.mediaUrl, 0, 8192)
+      && isValidString(data.embedUrl, 0, 8192)
+      && isValidString(data.subtitleUrl, 0, 8192)
       && isValidString(data.externalSourceId, 0, 128)
       && data.updatedAt is timestamp;
     }
@@ -113,7 +115,7 @@ service cloud.firestore {
       && data.seasonNumber is number && data.seasonNumber >= 1 && data.seasonNumber <= 500
       && isValidString(data.description, 0, 1500)
       && data.sourceType in ['direct', 'embed', 'pdf', 'jellyfin']
-      && isValidString(data.streamRef, 0, 4096)
+      && isValidString(data.streamRef, 0, 12288)
       && data.hasSubtitle is bool
       && (!('durationSeconds' in data) || data.durationSeconds == null || (data.durationSeconds is number && data.durationSeconds >= 0 && data.durationSeconds <= 864000))
       && data.createdAt is timestamp
@@ -145,8 +147,8 @@ service cloud.firestore {
     function isValidHomepageConfig(data) {
       return data.keys().hasAll(['featuredIds', 'enabledSections', 'updatedAt'])
       && data.keys().hasOnly(['featuredIds', 'enabledSections', 'updatedAt'])
-      && isValidStringList(data.featuredIds, 20, 128)
-      && isValidStringList(data.enabledSections, 15, 60)
+      && isValidStringList(data.featuredIds, 100, 128)
+      && isValidStringList(data.enabledSections, 30, 60)
       && data.updatedAt is timestamp;
     }
 

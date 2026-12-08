@@ -13,7 +13,7 @@ import {
   deleteUserProfile,
   fetchUserProfiles,
 } from '../services/premiumService';
-import { categoryLabel } from '../lib/validators';
+import { categoryLabel, extractReadableError } from '../lib/validators';
 import type {
   JellyfinConfig,
   JellyfinSession,
@@ -412,7 +412,8 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
 
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <input
-                type="url"
+                type="text"
+                inputMode="url"
                 required
                 placeholder="https://jellyfin.yourdomain.com"
                 value={serverUrl}
@@ -530,6 +531,14 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   );
   const [saving, setSaving] = useState(false);
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
+  const [prefError, setPrefError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setDisplayName(profile?.displayName || user?.displayName || '');
+    if (profile?.preferences) {
+      setPrefs(profile.preferences);
+    }
+  }, [profile, user]);
 
   // Multi-Profile State bounded by tier limit
   const [subProfiles, setSubProfiles] = useState<SubProfile[]>([]);
@@ -832,6 +841,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
           e.preventDefault();
           setSaving(true);
           setSavedMsg(null);
+          setPrefError(null);
           try {
             await updateUserProfileSelf(user.uid, {
               displayName,
@@ -839,6 +849,8 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             });
             await onProfileUpdated();
             setSavedMsg('Preferences saved.');
+          } catch (err) {
+            setPrefError(extractReadableError(err, 'Failed to save preferences.'));
           } finally {
             setSaving(false);
           }
@@ -848,8 +860,13 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         <h2 className="text-base font-semibold text-white">Account & Playback Preferences</h2>
 
         {savedMsg && (
-          <div className="border border-neutral-700 rounded-xl px-3.5 py-2.5 text-xs text-white bg-neutral-950">
+          <div className="border border-emerald-500/40 rounded-xl px-3.5 py-2.5 text-xs text-emerald-200 bg-emerald-950/30">
             {savedMsg}
+          </div>
+        )}
+        {prefError && (
+          <div className="border border-red-500/40 rounded-xl px-3.5 py-2.5 text-xs text-red-200 bg-red-950/30">
+            {prefError}
           </div>
         )}
 

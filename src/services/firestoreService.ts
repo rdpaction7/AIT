@@ -60,7 +60,13 @@ export const DEFAULT_PREFERENCES: UserPreferences = {
 };
 
 export function isVerifiedAdminEmail(user: User | null): boolean {
-  return Boolean(user && user.emailVerified && user.email && ADMIN_EMAILS.includes(user.email));
+  const emailLower = (user?.email || '').trim().toLowerCase();
+  return Boolean(
+    user &&
+      user.emailVerified &&
+      emailLower &&
+      ADMIN_EMAILS.some((adminEmail) => adminEmail.toLowerCase() === emailLower)
+  );
 }
 
 // --- Server-Side Source Sealing (Opaque streamRef tokens) ---
@@ -197,9 +203,23 @@ export async function saveMediaItem(
       ? Math.round(input.durationSeconds)
       : null;
 
-  const cleanMediaUrl = sanitizeUrlOrEmpty(input.mediaUrl, 2048);
-  const cleanEmbedUrl = sanitizeUrlOrEmpty(input.embedUrl, 2048);
-  const cleanSubtitleUrl = sanitizeUrlOrEmpty(input.subtitleUrl, 2048);
+  const cleanMediaUrl = sanitizeUrlOrEmpty(input.mediaUrl, 8192);
+  if (input.mediaUrl.trim() && !cleanMediaUrl) {
+    throw new Error('Direct stream URL must be a valid http:// or https:// URL.');
+  }
+  const cleanEmbedUrl = sanitizeUrlOrEmpty(input.embedUrl, 8192);
+  if (input.embedUrl.trim() && !cleanEmbedUrl) {
+    throw new Error('Embed URL must be a valid http:// or https:// URL.');
+  }
+  const cleanSubtitleUrl = sanitizeUrlOrEmpty(input.subtitleUrl, 8192);
+  if (input.subtitleUrl.trim() && !cleanSubtitleUrl) {
+    throw new Error('Subtitle URL must be a valid http:// or https:// URL.');
+  }
+  const rawThumb = input.thumbnailUrl.trim();
+  const cleanThumbUrl = rawThumb.startsWith('/') ? clampString(rawThumb, 2048) : sanitizeUrlOrEmpty(rawThumb, 2048);
+  if (rawThumb && !cleanThumbUrl) {
+    throw new Error('Poster / Thumbnail URL must be a valid http:// or https:// image URL.');
+  }
   const cleanImdbId =
     typeof input.imdbId === 'string' && /^tt\d{1,15}$/i.test(input.imdbId.trim())
       ? input.imdbId.trim()
@@ -234,7 +254,7 @@ export async function saveMediaItem(
         category: input.category,
         genres: cleanGenres,
         releaseYear: cleanYear,
-        thumbnailUrl: sanitizeUrlOrEmpty(input.thumbnailUrl, 2048),
+        thumbnailUrl: cleanThumbUrl,
         sourceType: input.sourceType,
         streamRef: sealed.streamRef,
         hasSubtitle: sealed.hasSubtitle,
@@ -256,7 +276,7 @@ export async function saveMediaItem(
         category: input.category,
         genres: cleanGenres,
         releaseYear: cleanYear,
-        thumbnailUrl: sanitizeUrlOrEmpty(input.thumbnailUrl, 2048),
+        thumbnailUrl: cleanThumbUrl,
         sourceType: input.sourceType,
         streamRef: sealed.streamRef,
         hasSubtitle: sealed.hasSubtitle,
@@ -344,9 +364,18 @@ export async function saveEpisodeItem(
       ? Math.round(input.durationSeconds)
       : null;
 
-  const cleanMediaUrl = sanitizeUrlOrEmpty(input.mediaUrl, 2048);
-  const cleanEmbedUrl = sanitizeUrlOrEmpty(input.embedUrl, 2048);
-  const cleanSubtitleUrl = sanitizeUrlOrEmpty(input.subtitleUrl, 2048);
+  const cleanMediaUrl = sanitizeUrlOrEmpty(input.mediaUrl, 8192);
+  if (input.mediaUrl.trim() && !cleanMediaUrl) {
+    throw new Error('Episode stream URL must be a valid http:// or https:// URL.');
+  }
+  const cleanEmbedUrl = sanitizeUrlOrEmpty(input.embedUrl, 8192);
+  if (input.embedUrl.trim() && !cleanEmbedUrl) {
+    throw new Error('Episode embed URL must be a valid http:// or https:// URL.');
+  }
+  const cleanSubtitleUrl = sanitizeUrlOrEmpty(input.subtitleUrl, 8192);
+  if (input.subtitleUrl.trim() && !cleanSubtitleUrl) {
+    throw new Error('Episode subtitle URL must be a valid http:// or https:// URL.');
+  }
 
   const sealed = await sealSourceOnServer({
     mediaUrl: cleanMediaUrl,
@@ -636,8 +665,8 @@ export async function saveHomepageConfig(
   const path = 'homepage_config/main';
   try {
     await setDoc(doc(db, 'homepage_config', 'main'), {
-      featuredIds: featuredIds.slice(0, 20),
-      enabledSections: enabledSections.slice(0, 15),
+      featuredIds: featuredIds.filter(Boolean).slice(0, 100),
+      enabledSections: enabledSections.filter(Boolean).slice(0, 30),
       updatedAt: serverTimestamp(),
     });
   } catch (error) {

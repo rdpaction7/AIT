@@ -87,6 +87,10 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
   const [isNativeFullscreen, setIsNativeFullscreen] = useState(false);
   const [simulatedFullscreen, setSimulatedFullscreen] = useState(false);
   const isFullscreen = isNativeFullscreen || simulatedFullscreen;
+  const [isPortraitViewport, setIsPortraitViewport] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerHeight > window.innerWidth : false
+  );
+  const landscapeRotated = isFullscreen && isPortraitViewport;
   const [controlsVisible, setControlsVisible] = useState(true);
   const [speedMenuOpen, setSpeedMenuOpen] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
@@ -133,10 +137,20 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
   }, [item.id]);
 
   useEffect(() => {
+    const syncViewport = () => {
+      setIsPortraitViewport(window.innerHeight > window.innerWidth);
+    };
     const onFsChange = () => {
       const active = Boolean(document.fullscreenElement);
       setIsNativeFullscreen(active);
-      if (!active) {
+      syncViewport();
+      if (active) {
+        try {
+          (screen.orientation as { lock?: (o: string) => Promise<void> })
+            ?.lock?.('landscape')
+            .catch(() => {});
+        } catch {}
+      } else {
         try {
           (screen.orientation as { unlock?: () => void })?.unlock?.();
         } catch {}
@@ -147,23 +161,28 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
         setSimulatedFullscreen(false);
       }
     };
+    syncViewport();
     document.addEventListener('fullscreenchange', onFsChange);
     window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('resize', syncViewport);
+    window.addEventListener('orientationchange', syncViewport);
     return () => {
       document.removeEventListener('fullscreenchange', onFsChange);
       window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('resize', syncViewport);
+      window.removeEventListener('orientationchange', syncViewport);
       if (seekNoticeTimerRef.current) clearTimeout(seekNoticeTimerRef.current);
     };
   }, []);
 
   useEffect(() => {
-    if (!simulatedFullscreen) return;
+    if (!isFullscreen) return;
     const prevOverflow = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
     return () => {
       document.body.style.overflow = prevOverflow;
     };
-  }, [simulatedFullscreen]);
+  }, [isFullscreen]);
 
   const activeEpisode = useMemo(
     () => episodes.find((ep) => ep.id === activeEpisodeId) || null,
@@ -191,16 +210,19 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
 
   const streamPlayUrl = useMemo(() => {
     if (isJellyfin) return item.jellyfinStreamUrl || '';
-    if (!effectiveStreamRef) return '';
+    if (!effectiveStreamRef || !probe || probe.status !== 'ready' || !probe.playbackTicket) {
+      return '';
+    }
     const params = new URLSearchParams({
       ref: effectiveStreamRef,
       mediaId: item.id,
       category: item.category,
+      pt: probe.playbackTicket,
     });
     if (activeEpisode?.id) params.set('episodeId', activeEpisode.id);
     if (authToken) params.set('token', authToken);
-    if (probe?.transcoded) params.set('transcode', '1');
-    if (probe?.transcoded && streamOffsetSeconds > 0) {
+    if (probe.transcoded) params.set('transcode', '1');
+    if (probe.transcoded && streamOffsetSeconds > 0) {
       params.set('start', String(Math.floor(streamOffsetSeconds)));
     }
     return `/api/stream/play?${params.toString()}`;
@@ -212,14 +234,16 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
     effectiveStreamRef,
     activeEpisode?.id,
     authToken,
+    probe?.status,
+    probe?.playbackTicket,
     probe?.transcoded,
     streamOffsetSeconds,
   ]);
 
   const subtitleProxyUrl = useMemo(() => {
-    if (!effectiveHasSubtitle || !effectiveStreamRef) return '';
-    return `/api/stream/sub?ref=${encodeURIComponent(effectiveStreamRef)}`;
-  }, [effectiveHasSubtitle, effectiveStreamRef]);
+    if (!effectiveHasSubtitle || !effectiveStreamRef || !probe?.playbackTicket) return '';
+    return `/api/stream/sub?ref=${encodeURIComponent(effectiveStreamRef)}&pt=${encodeURIComponent(probe.playbackTicket)}`;
+  }, [effectiveHasSubtitle, effectiveStreamRef, probe?.playbackTicket]);
 
   // Probe stream format, premium entitlement, and HTTP Range support before playback
   useEffect(() => {
@@ -647,12 +671,22 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
     commitSeek(baseTime + delta);
   };
 
-  const getSeekTimeFromClientX = (clientX: number): number => {
+  const getSeekTimeFromClientPos = (clientX: number, clientY: number): number => {
     const track = scrubTrackRef.current;
     if (!track || !effectiveDuration) return displayTime;
     const rect = track.getBoundingClientRect();
-    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    const ratio = landscapeRotated
+      ? Math.max(0, Math.min(1, (clientY - rect.top) / (rect.height || 1)))
+      : Math.max(0, Math.min(1, (clientX - rect.left) / (rect.width || 1)));
     return ratio * effectiveDuration;
+  };
+
+  const lockLandscapeOrientation = () => {
+    try {
+      (screen.orientation as { lock?: (o: string) => Promise<void> })
+        ?.lock?.('landscape')
+        .catch(() => {});
+    } catch {}
   };
 
   const toggleFullscreen = () => {
@@ -671,17 +705,15 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
     if (el?.requestFullscreen) {
       el.requestFullscreen()
         .then(() => {
-          try {
-            (screen.orientation as { lock?: (o: string) => Promise<void> })
-              ?.lock?.('landscape')
-              .catch(() => {});
-          } catch {}
+          lockLandscapeOrientation();
         })
         .catch(() => {
           setSimulatedFullscreen(true);
+          lockLandscapeOrientation();
         });
     } else {
       setSimulatedFullscreen(true);
+      lockLandscapeOrientation();
     }
   };
 
@@ -757,12 +789,21 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
           ref={pdfContainerRef}
           className={
             simulatedFullscreen
-              ? 'fixed inset-0 z-[9999] bg-black w-screen h-[100dvh] flex flex-col overflow-hidden'
+              ? 'fixed inset-0 z-[9999] bg-black flex items-center justify-center overflow-hidden'
               : isNativeFullscreen
-              ? 'w-full h-full bg-black flex flex-col overflow-hidden'
-              : 'border border-neutral-900 rounded-2xl overflow-hidden bg-black flex flex-col'
+              ? 'w-full h-full bg-black flex items-center justify-center overflow-hidden'
+              : 'border border-neutral-900 rounded-2xl overflow-hidden bg-black'
           }
         >
+          <div
+            className={
+              landscapeRotated
+                ? 'relative shrink-0 w-[100dvh] h-[100vw] rotate-90 origin-center flex flex-col bg-black'
+                : isFullscreen
+                ? 'w-full h-full flex flex-col bg-black'
+                : 'w-full flex flex-col bg-black'
+            }
+          >
           <div className="flex items-center justify-between gap-2 px-3 py-2.5 border-b border-neutral-900 bg-black shrink-0">
             <div className="flex items-center gap-1.5">
               <button
@@ -862,6 +903,7 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
               )}
             </div>
           )}
+          </div>
         </div>
       ) : isMusic ? (
         <div className="border border-neutral-900 rounded-2xl p-6 bg-black space-y-4">
@@ -903,37 +945,48 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
           ref={containerRef}
           className={
             simulatedFullscreen
-              ? 'fixed inset-0 z-[9999] bg-black w-screen h-[100dvh] flex flex-col overflow-hidden'
+              ? 'fixed inset-0 z-[9999] bg-black flex items-center justify-center overflow-hidden'
               : isNativeFullscreen
-              ? 'w-full h-full bg-black flex flex-col overflow-hidden'
+              ? 'w-full h-full bg-black flex items-center justify-center overflow-hidden'
               : 'border border-neutral-900 rounded-2xl overflow-hidden bg-black'
           }
         >
           <div
             className={
-              isFullscreen
-                ? 'relative flex-1 w-full bg-black'
-                : 'relative aspect-video w-full bg-black'
+              landscapeRotated
+                ? 'relative shrink-0 w-[100dvh] h-[100vw] rotate-90 origin-center flex flex-col bg-black'
+                : isFullscreen
+                ? 'w-full h-full flex flex-col bg-black'
+                : 'w-full flex flex-col bg-black'
             }
           >
-            <iframe
-              src={probe.embedUrl}
-              title={effectiveTitle}
-              allow="autoplay; fullscreen; picture-in-picture; encrypted-media"
-              allowFullScreen
-              className="w-full h-full border-0"
-            />
-          </div>
-          <div className="flex items-center justify-between px-4 py-2.5 border-t border-neutral-900 bg-black shrink-0">
-            <span className="text-xs text-neutral-500">External Embed Player</span>
-            <button
-              type="button"
-              onClick={toggleFullscreen}
-              className="h-8 px-3 rounded-lg text-xs text-neutral-300 hover:text-white hover:bg-neutral-900 inline-flex items-center gap-1.5"
+            <div
+              className={
+                isFullscreen
+                  ? 'relative flex-1 w-full bg-black'
+                  : 'relative aspect-video w-full bg-black'
+              }
             >
-              {isFullscreen ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
-              <span>{isFullscreen ? 'Exit' : 'Fullscreen'}</span>
-            </button>
+              <iframe
+                src={probe.embedUrl}
+                title={effectiveTitle}
+                allow="autoplay; fullscreen; picture-in-picture; encrypted-media"
+                allowFullScreen
+                onContextMenu={(e) => e.preventDefault()}
+                className="w-full h-full border-0"
+              />
+            </div>
+            <div className="flex items-center justify-between px-4 py-2.5 border-t border-neutral-900 bg-black shrink-0">
+              <span className="text-xs text-neutral-500">External Embed Player</span>
+              <button
+                type="button"
+                onClick={toggleFullscreen}
+                className="h-8 px-3 rounded-lg text-xs text-neutral-300 hover:text-white hover:bg-neutral-900 inline-flex items-center gap-1.5"
+              >
+                {isFullscreen ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+                <span>{isFullscreen ? 'Exit' : 'Fullscreen'}</span>
+              </button>
+            </div>
           </div>
         </div>
       ) : (
@@ -942,15 +995,17 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
           onMouseMove={scheduleHideControls}
           className={
             simulatedFullscreen
-              ? 'fixed inset-0 z-[9999] bg-black w-screen h-[100dvh] flex flex-col justify-center overflow-hidden'
+              ? 'fixed inset-0 z-[9999] bg-black flex items-center justify-center overflow-hidden'
               : isNativeFullscreen
-              ? 'relative w-full h-full bg-black flex flex-col justify-center overflow-hidden'
+              ? 'relative w-full h-full bg-black flex items-center justify-center overflow-hidden'
               : 'relative rounded-2xl overflow-hidden bg-black border border-neutral-900'
           }
         >
           <div
             className={
-              isFullscreen
+              landscapeRotated
+                ? 'relative shrink-0 w-[100dvh] h-[100vw] rotate-90 origin-center flex items-center justify-center bg-black'
+                : isFullscreen
                 ? 'relative w-full h-full flex items-center justify-center bg-black'
                 : 'relative aspect-video w-full bg-black'
             }
@@ -966,8 +1021,11 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
                   ref={videoRef}
                   playsInline
                   preload={probe?.transcoded ? 'auto' : 'metadata'}
-                  controlsList="nodownload noplaybackrate"
+                  controlsList="nodownload noplaybackrate noremoteplayback"
                   disablePictureInPicture
+                  disableRemotePlayback
+                  draggable={false}
+                  onDragStart={(e) => e.preventDefault()}
                   onContextMenu={(e) => e.preventDefault()}
                   onClick={() => {
                     if (speedMenuOpen) {
@@ -1140,10 +1198,10 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
                     onPointerDown={(e) => {
                       e.preventDefault();
                       setIsScrubbing(true);
-                      let latestTime = getSeekTimeFromClientX(e.clientX);
+                      let latestTime = getSeekTimeFromClientPos(e.clientX, e.clientY);
                       setScrubPreviewTime(latestTime);
                       const onMove = (ev: PointerEvent) => {
-                        latestTime = getSeekTimeFromClientX(ev.clientX);
+                        latestTime = getSeekTimeFromClientPos(ev.clientX, ev.clientY);
                         setScrubPreviewTime(latestTime);
                       };
                       const onUp = () => {
@@ -1219,8 +1277,10 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
                         aria-valuenow={muted ? 0 : volume}
                         onPointerDown={(e) => {
                           const rect = e.currentTarget.getBoundingClientRect();
-                          const updateVol = (clientX: number) => {
-                            const vol = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+                          const updateVol = (clientX: number, clientY: number) => {
+                            const vol = landscapeRotated
+                              ? Math.max(0, Math.min(1, (clientY - rect.top) / (rect.height || 1)))
+                              : Math.max(0, Math.min(1, (clientX - rect.left) / (rect.width || 1)));
                             setVolume(vol);
                             setMuted(vol === 0);
                             if (videoRef.current) {
@@ -1228,8 +1288,8 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
                               videoRef.current.muted = vol === 0;
                             }
                           };
-                          updateVol(e.clientX);
-                          const onMove = (ev: PointerEvent) => updateVol(ev.clientX);
+                          updateVol(e.clientX, e.clientY);
+                          const onMove = (ev: PointerEvent) => updateVol(ev.clientX, ev.clientY);
                           const onUp = () => {
                             window.removeEventListener('pointermove', onMove);
                             window.removeEventListener('pointerup', onUp);
