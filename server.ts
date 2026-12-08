@@ -137,6 +137,59 @@ function validatePublicUrl(rawUrl: string, requireHttps = false): URL {
   return parsed;
 }
 
+/**
+ * Unwraps wrapper web-player links such as `https://hbplay.pages.dev/?u=<base64-url>`
+ * into the underlying direct cloud storage / presigned media URL while enforcing SSRF checks.
+ */
+function unwrapWrapperPlayerUrl(rawUrl: string, depth = 0): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed || depth >= 2) return trimmed;
+  try {
+    const parsed = validatePublicUrl(trimmed, false);
+    const candidateKeys = ['u', 'url', 'file', 'src', 'link', 'video'];
+    for (const key of candidateKeys) {
+      const val = parsed.searchParams.get(key)?.trim();
+      if (!val) continue;
+
+      let candidate = '';
+      if (/^https?:\/\//i.test(val)) {
+        candidate = val;
+      } else if (/^https?%3A%2F%2F/i.test(val)) {
+        try {
+          candidate = decodeURIComponent(val);
+        } catch {
+          candidate = '';
+        }
+      } else if (/^[A-Za-z0-9+/_-]{16,}={0,2}$/.test(val)) {
+        try {
+          const normalized = val.replace(/-/g, '+').replace(/_/g, '/');
+          const padded = normalized + '='.repeat((4 - (normalized.length % 4)) % 4);
+          const decoded = Buffer.from(padded, 'base64').toString('utf8').trim();
+          if (/^https?:\/\//i.test(decoded)) {
+            candidate = decoded;
+          } else if (/^https?%3A%2F%2F/i.test(decoded)) {
+            candidate = decodeURIComponent(decoded);
+          }
+        } catch {
+          candidate = '';
+        }
+      }
+
+      if (candidate) {
+        try {
+          const safeInner = validatePublicUrl(candidate, false).toString();
+          return unwrapWrapperPlayerUrl(safeInner, depth + 1);
+        } catch {
+          // Ignore invalid/blocked candidate URLs
+        }
+      }
+    }
+    return parsed.toString();
+  } catch {
+    return trimmed;
+  }
+}
+
 async function verifyAdminFirebaseToken(idToken: string): Promise<{ uid: string; email: string }> {
   if (!FIREBASE_API_KEY) {
     throw new Error('Firebase configuration missing on server.');
@@ -156,10 +209,11 @@ async function verifyAdminFirebaseToken(idToken: string): Promise<{ uid: string;
     users?: Array<{ localId?: string; email?: string; emailVerified?: boolean }>;
   };
   const user = data.users?.[0];
-  if (!user || !user.emailVerified || !user.email || !ADMIN_EMAILS.has(user.email) || !user.localId) {
+  const emailLower = (user?.email || '').toLowerCase();
+  if (!user || !user.emailVerified || !emailLower || !ADMIN_EMAILS.has(emailLower) || !user.localId) {
     throw new Error('Admin authorization required.');
   }
-  return { uid: user.localId, email: user.email };
+  return { uid: user.localId, email: user.email! };
 }
 
 async function verifyFirebaseUserToken(idToken: string): Promise<{ uid: string; email: string; isAdmin: boolean }> {
@@ -185,7 +239,7 @@ async function verifyFirebaseUserToken(idToken: string): Promise<{ uid: string; 
     throw new Error('User not found.');
   }
   const email = user.email || '';
-  const isAdmin = Boolean(user.emailVerified && ADMIN_EMAILS.has(email));
+  const isAdmin = Boolean(user.emailVerified && ADMIN_EMAILS.has(email.toLowerCase()));
   return { uid: user.localId, email, isAdmin };
 }
 
@@ -497,7 +551,8 @@ async function startServer() {
       const { mediaUrl = '', embedUrl = '', subtitleUrl = '', sourceType = 'direct' } =
         (req.body ?? {}) as Record<string, string>;
 
-      const cleanMedia = typeof mediaUrl === 'string' && mediaUrl.trim() ? validatePublicUrl(mediaUrl).toString() : '';
+      const cleanMediaRaw = typeof mediaUrl === 'string' && mediaUrl.trim() ? validatePublicUrl(mediaUrl).toString() : '';
+      const cleanMedia = cleanMediaRaw ? unwrapWrapperPlayerUrl(cleanMediaRaw) : '';
       const cleanEmbed = typeof embedUrl === 'string' && embedUrl.trim() ? validatePublicUrl(embedUrl).toString() : '';
       const cleanSub = typeof subtitleUrl === 'string' && subtitleUrl.trim() ? validatePublicUrl(subtitleUrl).toString() : '';
 
@@ -906,7 +961,15 @@ async function startServer() {
       return;
     }
 
-    if (sealed.sourceType === 'embed' && !sealed.mediaUrl && sealed.embedUrl) {
+    const unwrappedEmbed =
+      sealed.sourceType === 'embed' && !sealed.mediaUrl && sealed.embedUrl
+        ? unwrapWrapperPlayerUrl(sealed.embedUrl)
+        : '';
+    const isUnwrappedEmbedStream = Boolean(
+      sealed.embedUrl && unwrappedEmbed && unwrappedEmbed !== sealed.embedUrl
+    );
+
+    if (sealed.sourceType === 'embed' && !sealed.mediaUrl && sealed.embedUrl && !isUnwrappedEmbedStream) {
       if (mediaId && userUid && !isUserAdmin) {
         const quota = premiumManager.recordMediaPlayback(userUid, mediaId, category);
         if (!quota.allowed) {
@@ -927,7 +990,8 @@ async function startServer() {
       return;
     }
 
-    const targetUrl = sealed.mediaUrl || sealed.embedUrl;
+    const rawTargetUrl = isUnwrappedEmbedStream ? unwrappedEmbed : sealed.mediaUrl || sealed.embedUrl;
+    const targetUrl = rawTargetUrl ? unwrapWrapperPlayerUrl(rawTargetUrl) : '';
     if (!targetUrl) {
       res.status(404).json({ status: 'error', error: 'No playable URL configured.' });
       return;
@@ -945,7 +1009,7 @@ async function startServer() {
         targetUrl,
         {
           method: 'HEAD',
-          headers: { 'User-Agent': BROWSER_UA },
+          headers: { 'User-Agent': BROWSER_UA, Accept: '*/*' },
           signal: controller.signal,
         }
       );
@@ -964,11 +1028,34 @@ async function startServer() {
           headers: {
             Range: 'bytes=0-1',
             'User-Agent': BROWSER_UA,
+            Accept: '*/*',
           },
           signal: controller.signal,
         });
         upstream = getAttempt.response;
         finalUrl = getAttempt.finalUrl;
+      }
+
+      // Some CDNs/workers reject Range: bytes=0-1 with 403/416 even though plain GET works
+      let forcedNoRange = false;
+      if (upstream.status === 403 || upstream.status === 416) {
+        await upstream.body?.cancel().catch(() => {});
+        const plainAttempt = await safeFetchWithRedirects(finalUrl, {
+          method: 'GET',
+          headers: {
+            'User-Agent': BROWSER_UA,
+            Accept: '*/*',
+          },
+          signal: controller.signal,
+        });
+        if (plainAttempt.response.ok) {
+          upstream = plainAttempt.response;
+          finalUrl = plainAttempt.finalUrl;
+          forcedNoRange = true;
+        } else {
+          upstream = plainAttempt.response;
+          finalUrl = plainAttempt.finalUrl;
+        }
       }
 
       if (!upstream.ok && upstream.status !== 206) {
@@ -991,7 +1078,7 @@ async function startServer() {
         await upstream.body?.cancel().catch(() => {});
         const defaultMsg =
           upstream.status === 401 || upstream.status === 403
-            ? 'External source denied access or exceeded its download quota.'
+            ? 'External stream URL returned HTTP 403 (link expired, access denied, or host download quota exceeded).'
             : `External source returned HTTP ${upstream.status}.`;
         res.status(upstream.status === 401 || upstream.status === 403 ? 403 : 502).json({
           status: 'error',
@@ -1019,10 +1106,10 @@ async function startServer() {
       }
 
       const detectedFormat = detectFormatFromHints(finalUrl, ct, cd);
-      let rangeSupported = upstream.status === 206 || acceptRanges.includes('bytes');
+      let rangeSupported = !forcedNoRange && (upstream.status === 206 || acceptRanges.includes('bytes'));
 
       // If HEAD succeeded without advertising Accept-Ranges, verify Range support via a fast 2.5s GET bytes=0-1 check
-      if (!rangeSupported && upstream.status === 200) {
+      if (!forcedNoRange && !rangeSupported && upstream.status === 200) {
         const rangeCtrl = new AbortController();
         const rangeTimer = setTimeout(() => rangeCtrl.abort(), 2500);
         try {
@@ -1160,7 +1247,7 @@ async function startServer() {
       return;
     }
 
-    const targetUrl = sealed.mediaUrl || sealed.embedUrl;
+    const targetUrl = unwrapWrapperPlayerUrl(sealed.mediaUrl || sealed.embedUrl);
     const wantTranscode = req.query.transcode === '1';
     const startSec = Math.max(0, Number(req.query.start) || 0);
 
@@ -1177,6 +1264,10 @@ async function startServer() {
           'error',
           '-user_agent',
           BROWSER_UA,
+          '-probesize',
+          '1000000',
+          '-analyzeduration',
+          '1000000',
         ];
         if (startSec > 0) {
           ffArgs.push('-ss', String(startSec));
@@ -1188,17 +1279,25 @@ async function startServer() {
         } else {
           ffArgs.push(
             '-vf',
-            "scale='min(1280,iw)':-2",
+            "scale='min(720,iw)':-2",
             '-c:v',
             'libx264',
             '-preset',
             'ultrafast',
             '-tune',
             'zerolatency',
+            '-profile:v',
+            'main',
             '-crf',
             '24',
             '-pix_fmt',
-            'yuv420p'
+            'yuv420p',
+            '-g',
+            '48',
+            '-keyint_min',
+            '24',
+            '-sc_threshold',
+            '0'
           );
         }
 
@@ -1213,6 +1312,8 @@ async function startServer() {
           'mp4',
           '-movflags',
           'frag_keyframe+empty_moov+default_base_moof',
+          '-frag_duration',
+          '1000000',
           'pipe:1'
         );
 
@@ -1270,16 +1371,32 @@ async function startServer() {
     try {
       const upstreamHeaders: Record<string, string> = {
         'User-Agent': BROWSER_UA,
+        Accept: '*/*',
       };
       if (typeof req.headers.range === 'string') {
         upstreamHeaders.Range = req.headers.range;
       }
 
-      const { response: upstream, finalUrl } = await safeFetchWithRedirects(targetUrl, {
+      let { response: upstream, finalUrl } = await safeFetchWithRedirects(targetUrl, {
         method: 'GET',
         headers: upstreamHeaders,
         signal: controller.signal,
       });
+
+      // Retry without Range header if upstream rejects ranged requests with 403/416
+      if ((upstream.status === 403 || upstream.status === 416) && upstreamHeaders.Range) {
+        await upstream.body?.cancel().catch(() => {});
+        const retry = await safeFetchWithRedirects(finalUrl, {
+          method: 'GET',
+          headers: {
+            'User-Agent': BROWSER_UA,
+            Accept: '*/*',
+          },
+          signal: controller.signal,
+        });
+        upstream = retry.response;
+        finalUrl = retry.finalUrl;
+      }
 
       clearTimeout(timeoutId);
 

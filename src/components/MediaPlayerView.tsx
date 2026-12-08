@@ -107,6 +107,7 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
 
   const lastSavedRef = useRef<number>(0);
   const shouldAutoPlayOnLoadRef = useRef<boolean>(false);
+  const initialResumeDoneRef = useRef<boolean>(false);
   const seekNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
@@ -231,6 +232,7 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
     setCurrentTime(0);
     setBufferedEnd(0);
     setDuration(0);
+    initialResumeDoneRef.current = false;
 
     if (isJellyfin) {
       setProbe({
@@ -449,28 +451,43 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
 
     if (shouldAutoPlayOnLoadRef.current) {
       shouldAutoPlayOnLoadRef.current = false;
+      initialResumeDoneRef.current = true;
       void v.play().catch(() => {});
       return;
     }
 
     if (
+      streamOffsetSeconds === 0 &&
+      !initialResumeDoneRef.current &&
       libraryEntry &&
       !libraryEntry.completed &&
       libraryEntry.progressSeconds > 3 &&
       (!activeEpisode || libraryEntry.lastEpisodeId === activeEpisode.id)
     ) {
-      const canSeekSaved =
-        probe?.rangeSupported ||
-        (v.seekable.length > 0 && libraryEntry.progressSeconds <= v.seekable.end(v.seekable.length - 1));
-      if (
-        canSeekSaved &&
-        Number.isFinite(v.duration) &&
-        v.duration > 0 &&
-        libraryEntry.progressSeconds < v.duration - 5
-      ) {
-        v.currentTime = libraryEntry.progressSeconds;
-        setCurrentTime(libraryEntry.progressSeconds);
+      initialResumeDoneRef.current = true;
+      const totalDur = effectiveDuration;
+      if (totalDur <= 0 || libraryEntry.progressSeconds < totalDur - 5) {
+        if (probe?.transcoded && probe.seekSupported && libraryEntry.progressSeconds > 8) {
+          setBuffering(true);
+          setStreamOffsetSeconds(Math.floor(libraryEntry.progressSeconds));
+          setCurrentTime(0);
+          return;
+        }
+        const canSeekSaved =
+          probe?.rangeSupported ||
+          (v.seekable.length > 0 && libraryEntry.progressSeconds <= v.seekable.end(v.seekable.length - 1));
+        if (
+          canSeekSaved &&
+          Number.isFinite(v.duration) &&
+          v.duration > 0 &&
+          libraryEntry.progressSeconds < v.duration - 5
+        ) {
+          v.currentTime = libraryEntry.progressSeconds;
+          setCurrentTime(libraryEntry.progressSeconds);
+        }
       }
+    } else {
+      initialResumeDoneRef.current = true;
     }
   };
 
@@ -523,7 +540,32 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
     if (!v) return;
     scheduleHideControls();
     if (v.paused) {
-      void v.play().catch(() => setMediaError('Playback blocked or source unavailable.'));
+      if (v.readyState < 2) {
+        setBuffering(true);
+      }
+      void v.play().catch((err: unknown) => {
+        const errName = err instanceof DOMException ? err.name : '';
+        if (errName === 'AbortError') {
+          return;
+        }
+        if (errName === 'NotAllowedError') {
+          v.muted = true;
+          setMuted(true);
+          void v.play().catch(() => {
+            setBuffering(false);
+            showSeekNotice('Tap Play again to start audio.');
+          });
+          return;
+        }
+        if (errName === 'NotSupportedError' && !v.error) {
+          shouldAutoPlayOnLoadRef.current = true;
+          setBuffering(true);
+          v.load();
+          return;
+        }
+        setBuffering(false);
+        setMediaError('Playback blocked or source unavailable.');
+      });
     } else {
       v.pause();
       persistProgress(true);
@@ -923,7 +965,7 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
                 <video
                   ref={videoRef}
                   playsInline
-                  preload="metadata"
+                  preload={probe?.transcoded ? 'auto' : 'metadata'}
                   controlsList="nodownload noplaybackrate"
                   disablePictureInPicture
                   onContextMenu={(e) => e.preventDefault()}
