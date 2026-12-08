@@ -192,6 +192,8 @@ function applyStreamSecurityHeaders(res: express.Response): void {
   res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
 }
 
+
+
 function isBlockedHost(hostname: string): boolean {
   const host = hostname.toLowerCase().replace(/^\[|\]$/g, '');
   if (

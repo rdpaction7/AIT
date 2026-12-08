@@ -507,6 +507,7 @@ interface ProfileViewProps {
   onOpenPrivacy?: () => void;
   onOpenTerms?: () => void;
   onOpenPremium?: () => void;
+  onAdminSignIn?: (email: string, pass: string) => Promise<void>;
 }
 
 export const ProfileView: React.FC<ProfileViewProps> = ({
@@ -520,8 +521,13 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   onOpenPrivacy,
   onOpenTerms,
   onOpenPremium,
+  onAdminSignIn,
 }) => {
   const [displayName, setDisplayName] = useState(profile?.displayName || user?.displayName || '');
+  const [adminEmailInput, setAdminEmailInput] = useState('');
+  const [adminPassInput, setAdminPassInput] = useState('');
+  const [adminAuthErr, setAdminAuthErr] = useState<string | null>(null);
+  const [adminAuthBusy, setAdminAuthBusy] = useState(false);
   const [prefs, setPrefs] = useState<UserPreferences>(
     profile?.preferences || {
       defaultPlaybackSpeed: 1,
@@ -539,6 +545,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       setPrefs(profile.preferences);
     }
   }, [profile, user]);
+
 
   // Multi-Profile State bounded by tier limit
   const [subProfiles, setSubProfiles] = useState<SubProfile[]>([]);
@@ -613,21 +620,74 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
 
   if (!user) {
     return (
-      <div className="space-y-6">
-        <h1 className="text-2xl font-semibold tracking-tight text-white">Profile</h1>
-        <div className="border border-neutral-800 rounded-2xl p-8 text-center space-y-4">
-          <h2 className="text-base font-medium text-white">Sign in to AIT</h2>
-          <p className="text-sm text-neutral-400 max-w-md mx-auto">
-            Create an account or sign in with Google to save bookmarks, favorites, watch history, playback preferences, and Jellyfin connections.
+      <div className="space-y-6 max-w-md mx-auto">
+        <h1 className="text-2xl font-semibold tracking-tight text-white text-center">Profile</h1>
+        <div className="border border-neutral-800 rounded-2xl p-6 sm:p-8 space-y-5 bg-black">
+          <h2 className="text-base font-medium text-white text-center">Sign in to AIT</h2>
+          <p className="text-xs text-neutral-400 text-center">
+            Google sign-in or authorized admin email/password access. Other accounts are disabled by admin.
           </p>
+
           <button
             type="button"
             disabled={authLoading}
             onClick={onSignIn}
-            className="h-11 px-6 rounded-full bg-white text-black text-sm font-medium hover:bg-neutral-200 disabled:opacity-50 transition-colors"
+            className="w-full h-11 px-6 rounded-full bg-white text-black text-sm font-medium hover:bg-neutral-200 disabled:opacity-50 transition-colors"
           >
             {authLoading ? 'Signing in...' : 'Continue with Google'}
           </button>
+
+          <div className="relative flex py-2 items-center">
+            <div className="flex-grow border-t border-neutral-800" />
+            <span className="flex-shrink mx-4 text-[11px] text-neutral-500 uppercase">or admin sign-in</span>
+            <div className="flex-grow border-t border-neutral-800" />
+          </div>
+
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              if (!onAdminSignIn) return;
+              setAdminAuthBusy(true);
+              setAdminAuthErr(null);
+              try {
+                await onAdminSignIn(adminEmailInput, adminPassInput);
+              } catch (err) {
+                setAdminAuthErr(err instanceof Error ? err.message : 'Sign-in disabled or incorrect credentials.');
+              } finally {
+                setAdminAuthBusy(false);
+              }
+            }}
+            className="space-y-3"
+          >
+            {adminAuthErr && (
+              <div className="border border-red-500/40 rounded-xl px-3.5 py-2.5 text-xs text-red-200 bg-red-950/30">
+                {adminAuthErr}
+              </div>
+            )}
+            <input
+              type="email"
+              required
+              placeholder="Admin Email"
+              value={adminEmailInput}
+              onChange={(e) => setAdminEmailInput(e.target.value)}
+              className="w-full h-11 px-3.5 rounded-xl bg-neutral-900 border border-neutral-800 text-sm text-white focus:outline-none focus:border-neutral-500"
+            />
+            <input
+              type="password"
+              required
+              placeholder="Password"
+              value={adminPassInput}
+              onChange={(e) => setAdminPassInput(e.target.value)}
+              className="w-full h-11 px-3.5 rounded-xl bg-neutral-900 border border-neutral-800 text-sm text-white focus:outline-none focus:border-neutral-500"
+            />
+            <button
+              type="submit"
+              disabled={adminAuthBusy}
+              className="w-full h-11 px-6 rounded-full border border-neutral-700 text-white text-sm font-medium hover:bg-neutral-900 disabled:opacity-50 transition-colors"
+            >
+              {adminAuthBusy ? 'Signing in...' : 'Sign In with Email & Password'}
+            </button>
+          </form>
         </div>
 
         {/* Legal card for unauthenticated users as well */}

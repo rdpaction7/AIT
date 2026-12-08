@@ -1476,6 +1476,26 @@ export const AdminPremiumManager: React.FC<AdminPremiumManagerProps> = ({ catalo
           </div>
         </div>
       )}
+
+      {/* Floating Feedback Toast */}
+      {feedback && (
+        <div className="fixed bottom-20 md:bottom-6 right-4 z-50 max-w-sm">
+          <div
+            className={`p-4 rounded-2xl flex items-center gap-3 text-xs font-medium shadow-2xl backdrop-blur-md ${
+              feedback.type === 'success'
+                ? 'bg-neutral-950/95 border border-emerald-500/40 text-emerald-300'
+                : 'bg-neutral-950/95 border border-red-500/40 text-red-300'
+            }`}
+          >
+            {feedback.type === 'success' ? (
+              <Check className="w-4 h-4 text-emerald-400 shrink-0" />
+            ) : (
+              <AlertCircle className="w-4 h-4 text-red-400 shrink-0" />
+            )}
+            <span>{feedback.message}</span>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

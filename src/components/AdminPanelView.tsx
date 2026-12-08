@@ -1259,6 +1259,28 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
               </div>
             )}
 
+            {statusMsg && (
+              <div className="border border-emerald-500/40 rounded-xl px-3.5 py-2.5 text-xs text-emerald-200 bg-emerald-950/30">
+                {statusMsg}
+              </div>
+            )}
+            {errorMsg && (
+              <div className="border border-red-500/40 rounded-xl px-3.5 py-2.5 text-xs text-red-200 bg-red-950/30">
+                {errorMsg}
+              </div>
+            )}
+
+            {statusMsg && (
+              <div className="border border-emerald-500/40 rounded-xl px-3.5 py-2.5 text-xs text-emerald-200 bg-emerald-950/30">
+                {statusMsg}
+              </div>
+            )}
+            {errorMsg && (
+              <div className="border border-red-500/40 rounded-xl px-3.5 py-2.5 text-xs text-red-200 bg-red-950/30">
+                {errorMsg}
+              </div>
+            )}
+
             <div className="flex items-center gap-3">
               <button
                 type="submit"

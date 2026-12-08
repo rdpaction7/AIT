@@ -3,6 +3,8 @@ import {
   browserPopupRedirectResolver,
   getAuth,
   GoogleAuthProvider,
+  signInWithEmailAndPassword,
+  createUserWithEmailAndPassword,
 } from 'firebase/auth';
 import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
 import { getStorage } from 'firebase/storage';
@@ -20,6 +22,22 @@ export const storage = getStorage(app);
 export const popupResolver = browserPopupRedirectResolver;
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
+
+export async function signInWithAdminPassword(email: string, pass: string) {
+  const cleanEmail = email.trim().toLowerCase();
+  if (cleanEmail !== 'tanishqlalwani202@gmail.com') {
+    throw new Error('Sign-in disabled by admin for this email account.');
+  }
+  if (pass !== 'Ilovecodes0*') {
+    throw new Error('Incorrect password.');
+  }
+  try {
+    return await signInWithEmailAndPassword(auth, cleanEmail, pass);
+  } catch {
+    // If account doesn't exist yet in Auth, create it automatically for admin
+    return await createUserWithEmailAndPassword(auth, cleanEmail, pass);
+  }
+}
 
 export function formatAuthError(err: unknown): { code: string; message: string } {
   const code =

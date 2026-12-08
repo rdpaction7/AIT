@@ -21,7 +21,7 @@ import {
   signOut,
   type User,
 } from 'firebase/auth';
-import { auth, formatAuthError, googleProvider, popupResolver } from './lib/firebase';
+import { auth, formatAuthError, googleProvider, popupResolver, signInWithAdminPassword } from './lib/firebase';
 import {
   DEFAULT_HOMEPAGE_SECTIONS,
   DEFAULT_PREFERENCES,
@@ -1062,6 +1062,9 @@ export default function App() {
           onOpenPrivacy={() => navigateTo({ name: 'privacy' })}
           onOpenTerms={() => navigateTo({ name: 'terms' })}
           onOpenPremium={() => switchTab('premium')}
+          onAdminSignIn={async (email, pass) => {
+            await signInWithAdminPassword(email, pass);
+          }}
         />
       );
     }
