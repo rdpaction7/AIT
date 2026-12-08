@@ -3451,7 +3451,10 @@ async function startServer() {
       }
       await verifyAdminFirebaseToken(idToken);
 
-      const { targetUrl = '' } = (req.body ?? {}) as { targetUrl?: string };
+      const { targetUrl = '', force = false } = (req.body ?? {}) as {
+        targetUrl?: string;
+        force?: boolean;
+      };
       const cleanUrl = String(targetUrl).trim();
       if (!cleanUrl) {
         res.status(400).json({ error: 'Target extraction URL is required.' });
@@ -3460,6 +3463,10 @@ async function startServer() {
 
       const parsed = validatePublicUrl(cleanUrl, false).toString();
       const tmdbHints = parseTmdbHintsFromUniversalUrl(parsed);
+
+      if (force) {
+        universalStreamCache.delete(parsed);
+      }
 
       // 1) Fast static/JSON/iframe pass
       let ranked = (await extractStreamsWithStaticPass(parsed)).sort((a, b) => b.score - a.score);

@@ -9,6 +9,7 @@ import {
   RefreshCw,
   Star,
   Trash2,
+  Zap,
 } from 'lucide-react';
 import type { User } from 'firebase/auth';
 import {
@@ -230,6 +231,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
     Record<string, { streamUrl: string; updatedAt: number }>
   >({});
   const [copiedStreamId, setCopiedStreamId] = useState<string | null>(null);
+  const [forceExtractingItemId, setForceExtractingItemId] = useState<string | null>(null);
 
   const handleCopyUid = async (uid: string) => {
     try {
@@ -440,21 +442,25 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
     setFeatured(false);
   };
 
-  const triggerBackgroundExtraction = (targetUrl: string): Promise<string | null> => {
+  const triggerBackgroundExtraction = (targetUrl: string, force = false): Promise<string | null> => {
     const cleanUrl = targetUrl.trim();
     if (!cleanUrl || !isValidHttpUrl(cleanUrl) || isDirectStreamFileUrl(cleanUrl)) {
       return Promise.resolve(null);
     }
-    const cached = extractedUrlCacheRef.current.get(cleanUrl);
-    if (cached) {
-      setBgExtractNote('Stream extracted in background.');
-      return Promise.resolve(cached);
+    if (force) {
+      extractedUrlCacheRef.current.delete(cleanUrl);
+    } else {
+      const cached = extractedUrlCacheRef.current.get(cleanUrl);
+      if (cached) {
+        setBgExtractNote('Stream extracted in background.');
+        return Promise.resolve(cached);
+      }
     }
     const inFlight = bgExtractPromisesRef.current.get(cleanUrl);
-    if (inFlight) return inFlight;
+    if (inFlight && !force) return inFlight;
 
     setBgExtractingUrl(cleanUrl);
-    setBgExtractNote('Extracting stream in background...');
+    setBgExtractNote(force ? 'Force extracting stream...' : 'Extracting stream in background...');
 
     const job = (async (): Promise<string | null> => {
       try {
@@ -468,7 +474,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
             'Content-Type': 'application/json',
             ...(token ? { Authorization: `Bearer ${token}` } : {}),
           },
-          body: JSON.stringify({ targetUrl: cleanUrl }),
+          body: JSON.stringify({ targetUrl: cleanUrl, force }),
         });
         const data = await safeParseJsonResponse<{
           streamUrl?: string;
@@ -489,17 +495,19 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                   : String(data.detectedTmdbId)
               );
             }
-            setBgExtractNote('Stream extracted & cached in background.');
+            setBgExtractNote(
+              force ? 'Stream force-extracted successfully!' : 'Stream extracted & cached in background.'
+            );
           }
           return data.streamUrl;
         }
         if (stillCurrent) {
-          setBgExtractNote('Auto-resolves on playback.');
+          setBgExtractNote(force ? 'Force extract failed to find stream.' : 'Auto-resolves on playback.');
         }
         return null;
       } catch {
         if (sourceUrlInputRef.current.trim() === cleanUrl) {
-          setBgExtractNote('Auto-resolves on playback.');
+          setBgExtractNote(force ? 'Force extraction error.' : 'Auto-resolves on playback.');
         }
         return null;
       } finally {
@@ -510,6 +518,102 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
 
     bgExtractPromisesRef.current.set(cleanUrl, job);
     return job;
+  };
+
+  const handleForceExtractFormUrl = async () => {
+    const clean = sourceUrlInput.trim();
+    if (!clean || !isValidHttpUrl(clean)) {
+      setErrorMsg('Please enter a valid URL to force extract.');
+      return;
+    }
+    setErrorMsg(null);
+    setStatusMsg('Force extracting stream from web source...');
+    const stream = await triggerBackgroundExtraction(clean, true);
+    if (stream) {
+      setStatusMsg('Stream force-extracted successfully!');
+    } else {
+      setErrorMsg('No stream (.m3u8 or video file) could be extracted from this URL.');
+    }
+  };
+
+  const handleForceExtractCatalogItem = async (item: MediaItem) => {
+    if (forceExtractingItemId) return;
+    setErrorMsg(null);
+    setStatusMsg(null);
+
+    let secret: MediaSourceSecret | undefined = sourceSecretsMap[item.id];
+    if (!secret) {
+      try {
+        const fetched = await fetchMediaSourceSecret(item.id);
+        if (fetched) secret = fetched;
+      } catch {}
+    }
+    const targetUrl = (secret?.universalUrl || secret?.mediaUrl || secret?.embedUrl || '').trim();
+    if (!targetUrl || !isValidHttpUrl(targetUrl)) {
+      setErrorMsg(`No extractable URL configured for "${item.title}".`);
+      return;
+    }
+
+    setForceExtractingItemId(item.id);
+    setStatusMsg(`Force extracting stream for "${item.title}"...`);
+    try {
+      let token = '';
+      if (auth.currentUser) {
+        token = await auth.currentUser.getIdToken();
+      }
+      const res = await fetchWith429Retry('/api/admin/extract-hls', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({ targetUrl, force: true }),
+      });
+      const data = await safeParseJsonResponse<{
+        streamUrl?: string;
+        detectedTmdbId?: number | null;
+        detectedTmdbType?: 'movie' | 'tv' | '';
+      }>(res, 'Failed to extract stream.').catch(() => null);
+
+      if (res.ok && data?.streamUrl) {
+        extractedUrlCacheRef.current.set(targetUrl, data.streamUrl);
+
+        await saveMediaItem(
+          {
+            id: item.id,
+            title: item.title,
+            description: item.description,
+            category: item.category,
+            genres: item.genres,
+            releaseYear: item.releaseYear,
+            thumbnailUrl: item.thumbnailUrl,
+            sourceType: item.sourceType,
+            mediaUrl: data.streamUrl,
+            embedUrl: secret?.embedUrl || '',
+            universalUrl: secret?.universalUrl || (targetUrl !== data.streamUrl ? targetUrl : ''),
+            subtitleUrl: secret?.subtitleUrl || '',
+            durationSeconds: item.durationSeconds,
+            authorOrCreator: item.authorOrCreator,
+            featured: item.featured,
+            externalSourceId: secret?.externalSourceId,
+            imdbId: item.imdbId,
+            tmdbId: item.tmdbId,
+            tmdbMediaType: item.tmdbMediaType,
+          },
+          user.uid
+        );
+
+        await onRefreshData();
+        await refreshStreamStatuses(true);
+        setStatusMsg(`"${item.title}" fresh HLS stream extracted & saved!`);
+      } else {
+        setErrorMsg(`Could not extract playable stream for "${item.title}".`);
+      }
+    } catch (err) {
+      setErrorMsg(extractReadableError(err, `Force extract failed for "${item.title}".`));
+    } finally {
+      setForceExtractingItemId(null);
+    }
   };
 
   const runTmdbFetch = async (rawInput: string, force = false) => {
@@ -1068,31 +1172,47 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                   </span>
                 )}
               </div>
-              <input
-                type="text"
-                inputMode="url"
-                value={sourceUrlInput}
-                onChange={(e) => {
-                  const next = e.target.value;
-                  setSourceUrlInput(next);
-                  if (sourceType !== 'embed' && !tmdbInput.trim()) {
-                    const detected = parseUniversalUrlTmdb(next);
-                    if (detected?.tmdbId) {
-                      setTmdbInput(
-                        detected.mediaType
-                          ? `${detected.mediaType}/${detected.tmdbId}`
-                          : String(detected.tmdbId)
-                      );
+              <div className="flex flex-col sm:flex-row gap-2">
+                <input
+                  type="text"
+                  inputMode="url"
+                  value={sourceUrlInput}
+                  onChange={(e) => {
+                    const next = e.target.value;
+                    setSourceUrlInput(next);
+                    if (sourceType !== 'embed' && !tmdbInput.trim()) {
+                      const detected = parseUniversalUrlTmdb(next);
+                      if (detected?.tmdbId) {
+                        setTmdbInput(
+                          detected.mediaType
+                            ? `${detected.mediaType}/${detected.tmdbId}`
+                            : String(detected.tmdbId)
+                        );
+                      }
                     }
+                  }}
+                  placeholder={
+                    sourceType === 'embed'
+                      ? 'https://...'
+                      : 'https://sleepy.lat/m/3-idiots-20453/w'
                   }
-                }}
-                placeholder={
-                  sourceType === 'embed'
-                    ? 'https://...'
-                    : 'https://sleepy.lat/m/3-idiots-20453/w'
-                }
-                className="w-full h-11 px-3.5 rounded-xl bg-black border border-neutral-800 text-sm text-white focus:outline-none focus:border-neutral-500"
-              />
+                  className="flex-1 min-w-0 h-11 px-3.5 rounded-xl bg-black border border-neutral-800 text-sm text-white focus:outline-none focus:border-neutral-500"
+                />
+                <button
+                  type="button"
+                  disabled={!sourceUrlInput.trim() || Boolean(bgExtractingUrl)}
+                  onClick={handleForceExtractFormUrl}
+                  className="h-11 px-4 rounded-xl border border-neutral-700 bg-neutral-900 hover:bg-neutral-800 text-xs font-medium text-amber-400 hover:text-amber-300 flex items-center justify-center gap-1.5 disabled:opacity-40 transition-colors shrink-0"
+                  title="Force a fresh stream extraction immediately"
+                >
+                  {bgExtractingUrl ? (
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Zap className="w-3.5 h-3.5" />
+                  )}
+                  <span>{bgExtractingUrl ? 'Extracting...' : 'Force Extract'}</span>
+                </button>
+              </div>
             </div>
 
             {/* 3. TMDB ID (Auto-Fetches Metadata & Auto-Publishes) */}
@@ -1392,6 +1512,21 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                         <div className="flex items-center gap-1.5 shrink-0">
                           <button
                             type="button"
+                            disabled={Boolean(forceExtractingItemId)}
+                            onClick={() => void handleForceExtractCatalogItem(item)}
+                            className="h-8 px-2.5 rounded-full border border-neutral-800 text-xs text-amber-400 hover:text-amber-300 hover:border-amber-500/50 flex items-center gap-1 transition-colors disabled:opacity-40"
+                            title="Force extract fresh HLS stream from web source"
+                          >
+                            {forceExtractingItemId === item.id ? (
+                              <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <Zap className="w-3.5 h-3.5" />
+                            )}
+                            <span className="hidden sm:inline">Force Extract</span>
+                            <span className="sm:hidden">Extract</span>
+                          </button>
+                          <button
+                            type="button"
                             onClick={() => openEpisodesManager(item)}
                             className="h-8 px-3 rounded-full border border-neutral-800 text-xs text-neutral-300 hover:text-white"
                           >
@@ -1443,19 +1578,35 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                               {currentHlsUrl}
                             </span>
                           </div>
-                          <button
-                            type="button"
-                            onClick={() => void handleCopyStreamUrl(item.id, currentHlsUrl)}
-                            className="p-1.5 rounded-md text-neutral-400 hover:text-white hover:bg-neutral-900 shrink-0"
-                            aria-label="Copy current HLS URL"
-                            title="Copy URL"
-                          >
-                            {copiedStreamId === item.id ? (
-                              <Check className="w-3.5 h-3.5 text-emerald-400" />
-                            ) : (
-                              <Copy className="w-3.5 h-3.5" />
-                            )}
-                          </button>
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              disabled={Boolean(forceExtractingItemId)}
+                              onClick={() => void handleForceExtractCatalogItem(item)}
+                              className="p-1.5 rounded-md text-amber-400 hover:text-amber-300 hover:bg-neutral-900 transition-colors disabled:opacity-40"
+                              aria-label="Force re-extract HLS stream"
+                              title="Force Re-extract stream"
+                            >
+                              <RefreshCw
+                                className={`w-3.5 h-3.5 ${
+                                  forceExtractingItemId === item.id ? 'animate-spin' : ''
+                                }`}
+                              />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleCopyStreamUrl(item.id, currentHlsUrl)}
+                              className="p-1.5 rounded-md text-neutral-400 hover:text-white hover:bg-neutral-900 shrink-0"
+                              aria-label="Copy current HLS URL"
+                              title="Copy URL"
+                            >
+                              {copiedStreamId === item.id ? (
+                                <Check className="w-3.5 h-3.5 text-emerald-400" />
+                              ) : (
+                                <Copy className="w-3.5 h-3.5" />
+                              )}
+                            </button>
+                          </div>
                         </div>
                       ) : isExtractingNow ? (
                         <div className="bg-neutral-950 border border-neutral-900 rounded-lg px-2.5 py-1.5 flex items-center gap-2 text-[11px] text-neutral-400">
@@ -1475,19 +1626,35 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                               {displayUrl}
                             </span>
                           </div>
-                          <button
-                            type="button"
-                            onClick={() => void handleCopyStreamUrl(item.id, displayUrl)}
-                            className="p-1.5 rounded-md text-neutral-400 hover:text-white hover:bg-neutral-900 shrink-0"
-                            aria-label="Copy stream URL"
-                            title="Copy URL"
-                          >
-                            {copiedStreamId === item.id ? (
-                              <Check className="w-3.5 h-3.5 text-emerald-400" />
-                            ) : (
-                              <Copy className="w-3.5 h-3.5" />
-                            )}
-                          </button>
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              disabled={Boolean(forceExtractingItemId)}
+                              onClick={() => void handleForceExtractCatalogItem(item)}
+                              className="p-1.5 rounded-md text-amber-400 hover:text-amber-300 hover:bg-neutral-900 transition-colors disabled:opacity-40"
+                              aria-label="Force extract stream"
+                              title="Force extract stream now"
+                            >
+                              <Zap
+                                className={`w-3.5 h-3.5 ${
+                                  forceExtractingItemId === item.id ? 'animate-pulse' : ''
+                                }`}
+                              />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleCopyStreamUrl(item.id, displayUrl)}
+                              className="p-1.5 rounded-md text-neutral-400 hover:text-white hover:bg-neutral-900 shrink-0"
+                              aria-label="Copy stream URL"
+                              title="Copy URL"
+                            >
+                              {copiedStreamId === item.id ? (
+                                <Check className="w-3.5 h-3.5 text-emerald-400" />
+                              ) : (
+                                <Copy className="w-3.5 h-3.5" />
+                              )}
+                            </button>
+                          </div>
                         </div>
                       ) : null}
                     </div>
