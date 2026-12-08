@@ -1,4 +1,5 @@
 import { auth } from '../lib/firebase';
+import { fetchWith429Retry, safeParseJsonResponse } from '../lib/safeJson';
 import type {
   TmdbApiConfig,
   TmdbEpisodePreview,
@@ -53,13 +54,38 @@ export function parseTmdbCodeInput(raw: string): {
   return null;
 }
 
+/**
+ * Extracts a TMDB ID and mediaType from Universal URLs such as
+ * "https://sleepy.lat/m/3-idiots-20453/w" or "https://sleepy.lat/s/show-1399/w".
+ */
+export function parseUniversalUrlTmdb(raw: string): {
+  tmdbId: number;
+  mediaType?: 'movie' | 'tv';
+} | null {
+  try {
+    const u = new URL(raw.trim());
+    const mMatch = u.pathname.match(/\/m\/(?:[^/]*-)?(\d{1,10})(?:\/|$)/i);
+    if (mMatch) return { tmdbId: Number(mMatch[1]), mediaType: 'movie' };
+    const sMatch = u.pathname.match(/\/(?:s|tv)\/(?:[^/]*-)?(\d{1,10})(?:\/|$)/i);
+    if (sMatch) return { tmdbId: Number(sMatch[1]), mediaType: 'tv' };
+  } catch {}
+  return null;
+}
+
+export function resolveTmdbPosterUrl(posterPath: string, imageBaseUrl = 'https://image.tmdb.org/t/p/w780'): string {
+  const clean = (posterPath || '').trim();
+  if (!clean) return '';
+  if (/^https?:\/\//i.test(clean)) return clean;
+  return `${imageBaseUrl.replace(/\/+$/, '')}${clean.startsWith('/') ? '' : '/'}${clean}`;
+}
+
 export async function searchTmdb(
   config: TmdbApiConfig,
   query: string,
   mediaType: 'multi' | 'movie' | 'tv' = 'multi'
 ): Promise<TmdbSearchResult[]> {
   const headers = await getAdminAuthHeaders();
-  const res = await fetch('/api/tmdb/search', {
+  const res = await fetchWith429Retry('/api/tmdb/search', {
     method: 'POST',
     headers,
     body: JSON.stringify({
@@ -69,7 +95,10 @@ export async function searchTmdb(
       apiKey: config.apiKey,
     }),
   });
-  const data = (await res.json()) as { results?: TmdbSearchResult[]; error?: string };
+  const data = await safeParseJsonResponse<{ results?: TmdbSearchResult[]; error?: string }>(
+    res,
+    'TMDB search failed.'
+  );
   if (!res.ok) {
     throw new Error(data.error || 'TMDB search failed.');
   }
@@ -82,7 +111,7 @@ export async function fetchTmdbDetails(
   mediaType: 'auto' | 'movie' | 'tv' = 'auto'
 ): Promise<TmdbMediaDetails> {
   const headers = await getAdminAuthHeaders();
-  const res = await fetch('/api/tmdb/details', {
+  const res = await fetchWith429Retry('/api/tmdb/details', {
     method: 'POST',
     headers,
     body: JSON.stringify({
@@ -92,7 +121,10 @@ export async function fetchTmdbDetails(
       apiKey: config.apiKey,
     }),
   });
-  const data = (await res.json()) as TmdbMediaDetails & { error?: string };
+  const data = await safeParseJsonResponse<TmdbMediaDetails & { error?: string }>(
+    res,
+    'Failed to fetch TMDB item details.'
+  );
   if (!res.ok) {
     throw new Error(data.error || 'Failed to fetch TMDB item details.');
   }
@@ -105,7 +137,7 @@ export async function fetchTmdbSeasonEpisodes(
   seasonNumber: number
 ): Promise<TmdbEpisodePreview[]> {
   const headers = await getAdminAuthHeaders();
-  const res = await fetch('/api/tmdb/season', {
+  const res = await fetchWith429Retry('/api/tmdb/season', {
     method: 'POST',
     headers,
     body: JSON.stringify({
@@ -115,7 +147,10 @@ export async function fetchTmdbSeasonEpisodes(
       apiKey: config.apiKey,
     }),
   });
-  const data = (await res.json()) as { episodes?: TmdbEpisodePreview[]; error?: string };
+  const data = await safeParseJsonResponse<{ episodes?: TmdbEpisodePreview[]; error?: string }>(
+    res,
+    'Failed to fetch TMDB season episodes.'
+  );
   if (!res.ok) {
     throw new Error(data.error || 'Failed to fetch TMDB season episodes.');
   }

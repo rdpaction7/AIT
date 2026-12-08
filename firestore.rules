@@ -92,9 +92,10 @@ service cloud.firestore {
 
     function isValidMediaSourceSecret(data) {
       return data.keys().hasAll(['mediaUrl', 'embedUrl', 'subtitleUrl', 'externalSourceId', 'updatedAt'])
-      && data.keys().hasOnly(['mediaUrl', 'embedUrl', 'subtitleUrl', 'externalSourceId', 'updatedAt'])
+      && data.keys().hasOnly(['mediaUrl', 'embedUrl', 'universalUrl', 'subtitleUrl', 'externalSourceId', 'updatedAt'])
       && isValidString(data.mediaUrl, 0, 8192)
       && isValidString(data.embedUrl, 0, 8192)
+      && (!('universalUrl' in data) || isValidString(data.universalUrl, 0, 8192))
       && isValidString(data.subtitleUrl, 0, 8192)
       && isValidString(data.externalSourceId, 0, 128)
       && data.updatedAt is timestamp;

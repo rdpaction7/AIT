@@ -34,6 +34,7 @@ export interface MediaItem {
 export interface MediaSourceSecret {
   mediaUrl: string;
   embedUrl: string;
+  universalUrl?: string;
   subtitleUrl: string;
   externalSourceId: string;
   updatedAt?: unknown;

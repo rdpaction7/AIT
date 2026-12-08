@@ -1,3 +1,4 @@
+import { safeParseJsonResponse } from '../lib/safeJson';
 import type { JellyfinSession, MediaCategory, MediaItem } from '../types';
 
 function buildEmbyAuthHeader(token?: string): string {
@@ -46,7 +47,10 @@ async function jellyfinRequest<T>(
         body,
       }),
     });
-    const data = await proxyRes.json();
+    const data = await safeParseJsonResponse<T & { error?: string }>(
+      proxyRes,
+      'Unable to reach Jellyfin server.'
+    );
     if (!proxyRes.ok) {
       const msg =
         data?.error ||

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Bookmark,
   BookOpen,
@@ -49,6 +49,10 @@ import {
   fetchUserEntitlement,
 } from './services/premiumService';
 import { categoryPluralLabel, matchesTopPill } from './lib/validators';
+import {
+  ensureRequestedUniversalMovies,
+  REQUESTED_UNIVERSAL_MOVIES,
+} from './services/universalSeed';
 import type {
   ActiveTab,
   AppView,
@@ -122,6 +126,32 @@ const TOP_PILLS: { key: TopFilterPill; label: string }[] = [
   { key: 'pdfs', label: 'PDFs' },
 ];
 
+const ADMIN_SUBSECTIONS = new Set([
+  'overview',
+  'content',
+  'premium',
+  'categories',
+  'homepage',
+  'sources',
+  'users',
+]);
+
+function parsePathnameToView(pathname: string): AppView | null {
+  const p = pathname.toLowerCase().replace(/\/+$/, '');
+  if (p === '/privacy') return { name: 'privacy' };
+  if (p === '/terms') return { name: 'terms' };
+  if (p === '/premium') return { name: 'tab', tab: 'premium' };
+  if (p === '/admin') return { name: 'admin', subSection: 'overview' };
+  if (p.startsWith('/admin/')) {
+    const sub = p.slice('/admin/'.length);
+    if (ADMIN_SUBSECTIONS.has(sub)) {
+      return { name: 'admin', subSection: sub };
+    }
+    return { name: 'admin', subSection: 'overview' };
+  }
+  return null;
+}
+
 export default function App() {
   // Auth & User state
   const [authReady, setAuthReady] = useState(false);
@@ -133,10 +163,8 @@ export default function App() {
   // Navigation
   const [view, setView] = useState<AppView>(() => {
     if (typeof window !== 'undefined') {
-      const p = window.location.pathname.toLowerCase().replace(/\/+$/, '');
-      if (p === '/privacy') return { name: 'privacy' };
-      if (p === '/terms') return { name: 'terms' };
-      if (p === '/premium') return { name: 'tab', tab: 'premium' };
+      const matched = parsePathnameToView(window.location.pathname);
+      if (matched) return matched;
     }
     return { name: 'tab', tab: 'home' };
   });
@@ -189,6 +217,7 @@ export default function App() {
   const [audioStartSeconds, setAudioStartSeconds] = useState(0);
 
   const isAdmin = isVerifiedAdminEmail(user);
+  const universalSeedAttemptedRef = useRef(false);
 
   const refreshPremiumState = useCallback(async () => {
     try {
@@ -341,23 +370,35 @@ export default function App() {
   }, [loadUserData, refreshPremiumState]);
 
   useEffect(() => {
-    void refreshPremiumState();
-  }, [refreshPremiumState]);
+    if (!authReady || loadingCatalog || !user || !isVerifiedAdminEmail(user)) return;
+    if (universalSeedAttemptedRef.current) return;
+
+    const missingAny = REQUESTED_UNIVERSAL_MOVIES.some(
+      (req) => !catalog.some((item) => item.tmdbId === req.tmdbId)
+    );
+    if (!missingAny) {
+      universalSeedAttemptedRef.current = true;
+      return;
+    }
+
+    universalSeedAttemptedRef.current = true;
+    void ensureRequestedUniversalMovies(catalog, user.uid, TMDB_API_CONFIG).catch((err) => {
+      console.error('Failed to ensure requested universal movies:', err);
+      universalSeedAttemptedRef.current = false;
+    });
+  }, [authReady, loadingCatalog, user, catalog]);
 
   useEffect(() => {
     const handlePopState = () => {
       if (typeof window === 'undefined') return;
-      const p = window.location.pathname.toLowerCase().replace(/\/+$/, '');
-      if (p === '/privacy') {
-        setView({ name: 'privacy' });
-      } else if (p === '/terms') {
-        setView({ name: 'terms' });
-      } else if (p === '/premium') {
-        setView({ name: 'tab', tab: 'premium' });
+      const matched = parsePathnameToView(window.location.pathname);
+      if (matched) {
+        setView(matched);
       } else {
         setView((prev) =>
           prev.name === 'privacy' ||
           prev.name === 'terms' ||
+          prev.name === 'admin' ||
           (prev.name === 'tab' && prev.tab === 'premium')
             ? { name: 'tab', tab: 'home' }
             : prev
@@ -382,10 +423,20 @@ export default function App() {
       if (window.location.pathname !== '/premium') {
         window.history.pushState({ view: 'premium' }, '', '/premium');
       }
+    } else if (targetView.name === 'admin') {
+      const sub = targetView.subSection && ADMIN_SUBSECTIONS.has(targetView.subSection)
+        ? targetView.subSection
+        : 'overview';
+      const targetPath = sub === 'overview' ? '/admin' : `/admin/${sub}`;
+      if (window.location.pathname !== targetPath) {
+        window.history.pushState({ view: 'admin', subSection: sub }, '', targetPath);
+      }
     } else if (
       window.location.pathname === '/privacy' ||
       window.location.pathname === '/terms' ||
-      window.location.pathname === '/premium'
+      window.location.pathname === '/premium' ||
+      window.location.pathname === '/admin' ||
+      window.location.pathname.startsWith('/admin/')
     ) {
       window.history.pushState(null, '', '/');
     }
@@ -752,6 +803,7 @@ export default function App() {
           aiConfig={NVIDIA_AI_CONFIG}
           omdbConfig={OMDB_API_CONFIG}
           tmdbConfig={TMDB_API_CONFIG}
+          initialSection={view.subSection}
           onBack={navigateBack}
           onRefreshData={loadCatalogData}
         />

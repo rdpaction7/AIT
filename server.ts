@@ -60,6 +60,7 @@ interface SealedSourcePayload {
   mediaUrl: string;
   embedUrl: string;
   subtitleUrl: string;
+  universalUrl?: string;
   sourceType: string;
   iat: number;
 }
@@ -312,7 +313,7 @@ async function verifyAdminFirebaseToken(idToken: string): Promise<{ uid: string;
   if (!resp.ok) {
     throw new Error('Invalid authentication token.');
   }
-  const data = (await resp.json()) as {
+  const data = (await resp.json().catch(() => ({}))) as {
     users?: Array<{ localId?: string; email?: string; emailVerified?: boolean }>;
   };
   const user = data.users?.[0];
@@ -338,7 +339,7 @@ async function verifyFirebaseUserToken(idToken: string): Promise<{ uid: string; 
   if (!resp.ok) {
     throw new Error('Invalid authentication token.');
   }
-  const data = (await resp.json()) as {
+  const data = (await resp.json().catch(() => ({}))) as {
     users?: Array<{ localId?: string; email?: string; emailVerified?: boolean }>;
   };
   const user = data.users?.[0];
@@ -657,15 +658,24 @@ async function startServer() {
       }
       await verifyAdminFirebaseToken(idToken);
 
-      const { mediaUrl = '', embedUrl = '', subtitleUrl = '', sourceType = 'direct' } =
-        (req.body ?? {}) as Record<string, string>;
+      const {
+        mediaUrl = '',
+        embedUrl = '',
+        subtitleUrl = '',
+        universalUrl = '',
+        sourceType = 'direct',
+      } = (req.body ?? {}) as Record<string, string>;
 
       const cleanMediaRaw = typeof mediaUrl === 'string' && mediaUrl.trim() ? validatePublicUrl(mediaUrl).toString() : '';
       const cleanMedia = cleanMediaRaw ? unwrapWrapperPlayerUrl(cleanMediaRaw) : '';
       const cleanEmbed = typeof embedUrl === 'string' && embedUrl.trim() ? validatePublicUrl(embedUrl).toString() : '';
       const cleanSub = typeof subtitleUrl === 'string' && subtitleUrl.trim() ? validatePublicUrl(subtitleUrl).toString() : '';
+      const cleanUniversal =
+        typeof universalUrl === 'string' && universalUrl.trim()
+          ? validatePublicUrl(universalUrl).toString()
+          : '';
 
-      if (!cleanMedia && !cleanEmbed) {
+      if (!cleanMedia && !cleanEmbed && !cleanUniversal) {
         res.json({ streamRef: '', hasSubtitle: Boolean(cleanSub) });
         return;
       }
@@ -674,6 +684,7 @@ async function startServer() {
         mediaUrl: cleanMedia,
         embedUrl: cleanEmbed,
         subtitleUrl: cleanSub,
+        ...(cleanUniversal ? { universalUrl: cleanUniversal } : {}),
         sourceType: typeof sourceType === 'string' ? sourceType : 'direct',
         iat: Date.now(),
       };
@@ -1017,6 +1028,190 @@ async function startServer() {
     }
   });
 
+  // --- Universal URL Live Stream Cache & Auto-Re-Extraction ---
+  const universalStreamCache = new Map<string, { streamUrl: string; updatedAt: number }>();
+  const universalExtractInFlight = new Map<string, Promise<string | null>>();
+  const hlsMasterManifestCache = new Map<
+    string,
+    { text: string; finalUrl: string; contentType: string | null; cachedAt: number }
+  >();
+  const HLS_MANIFEST_CACHE_TTL_MS = 30 * 1000;
+
+  function parseTmdbHintsFromUniversalUrl(rawUrl: string): {
+    tmdbId: number | null;
+    mediaType: 'movie' | 'tv' | '';
+  } {
+    try {
+      const parsed = new URL(rawUrl.trim());
+      const pathStr = parsed.pathname;
+      const movieSlugMatch = pathStr.match(/\/m\/(?:[^/]*-)?(\d{1,10})(?:\/|$)/i);
+      if (movieSlugMatch) {
+        return { tmdbId: Number(movieSlugMatch[1]), mediaType: 'movie' };
+      }
+      const tvSlugMatch = pathStr.match(/\/(?:s|tv)\/(?:[^/]*-)?(\d{1,10})(?:\/|$)/i);
+      if (tvSlugMatch) {
+        return { tmdbId: Number(tvSlugMatch[1]), mediaType: 'tv' };
+      }
+      const tmdbPathMatch = pathStr.match(/\/(movie|tv)\/(\d{1,10})(?:[-/]|$)/i);
+      if (tmdbPathMatch) {
+        return {
+          tmdbId: Number(tmdbPathMatch[2]),
+          mediaType: tmdbPathMatch[1].toLowerCase() === 'tv' ? 'tv' : 'movie',
+        };
+      }
+    } catch {}
+    return { tmdbId: null, mediaType: '' };
+  }
+
+  async function resolveFreshUniversalStream(
+    universalUrl: string,
+    forceRefresh = false
+  ): Promise<string | null> {
+    const cleanUrl = universalUrl.trim();
+    if (!cleanUrl) return null;
+
+    if (!forceRefresh) {
+      const cached = universalStreamCache.get(cleanUrl);
+      if (cached && cached.streamUrl) {
+        return cached.streamUrl;
+      }
+    }
+
+    const existingPromise = universalExtractInFlight.get(cleanUrl);
+    if (existingPromise) {
+      return existingPromise;
+    }
+
+    const job = (async (): Promise<string | null> => {
+      try {
+        const safeUrl = validatePublicUrl(cleanUrl, false).toString();
+        let ranked = (await extractStreamsWithStaticPass(safeUrl)).sort((a, b) => b.score - a.score);
+        if (ranked.length === 0) {
+          ranked = await extractStreamsWithHeadlessBrowser(safeUrl);
+        }
+        const bestUrl = ranked[0]?.url || '';
+        if (bestUrl) {
+          universalStreamCache.set(cleanUrl, {
+            streamUrl: bestUrl,
+            updatedAt: Date.now(),
+          });
+          return bestUrl;
+        }
+        return null;
+      } catch {
+        return null;
+      } finally {
+        universalExtractInFlight.delete(cleanUrl);
+      }
+    })();
+
+    universalExtractInFlight.set(cleanUrl, job);
+    return job;
+  }
+
+  async function probeUpstreamCandidate(
+    candidateUrl: string,
+    signal: AbortSignal
+  ): Promise<{
+    upstream: Response;
+    finalUrl: string;
+    forcedNoRange: boolean;
+    invalidHlsManifest?: boolean;
+  }> {
+    const isPresignedS3 = /X-Amz-|r2\.cloudflarestorage\.com|amazonaws\.com/i.test(candidateUrl);
+    const baseHeaders: Record<string, string> = isPresignedS3
+      ? {}
+      : { 'User-Agent': BROWSER_UA, Accept: '*/*' };
+
+    // Fast path for HLS manifests: single GET validates #EXTM3U and caches master playlist for instant /play
+    if (detectFormatFromHints(candidateUrl, null) === 'hls') {
+      const { response: upstream, finalUrl } = await safeFetchWithRedirects(candidateUrl, {
+        method: 'GET',
+        headers: baseHeaders,
+        signal,
+      });
+
+      const ct = upstream.headers.get('content-type');
+      if (upstream.ok && !(ct || '').toLowerCase().includes('text/html')) {
+        const text = await upstream.text().catch(() => '');
+        if (text.trimStart().startsWith('#EXTM3U') && text.length <= 2 * 1024 * 1024) {
+          const entry = {
+            text,
+            finalUrl,
+            contentType: ct,
+            cachedAt: Date.now(),
+          };
+          hlsMasterManifestCache.set(candidateUrl, entry);
+          hlsMasterManifestCache.set(finalUrl, entry);
+          return { upstream, finalUrl, forcedNoRange: true };
+        }
+        return { upstream, finalUrl, forcedNoRange: true, invalidHlsManifest: true };
+      }
+
+      return { upstream, finalUrl, forcedNoRange: true };
+    }
+
+    let { response: upstream, finalUrl } = await safeFetchWithRedirects(candidateUrl, {
+      method: 'HEAD',
+      headers: baseHeaders,
+      signal,
+    });
+
+    if (
+      upstream.status === 405 ||
+      upstream.status === 501 ||
+      upstream.status === 400 ||
+      upstream.status === 403 ||
+      (upstream.ok && !upstream.headers.get('content-type'))
+    ) {
+      await upstream.body?.cancel().catch(() => {});
+      const getAttempt = await safeFetchWithRedirects(candidateUrl, {
+        method: 'GET',
+        headers: isPresignedS3
+          ? {}
+          : {
+              Range: 'bytes=0-1',
+              'User-Agent': BROWSER_UA,
+              Accept: '*/*',
+            },
+        signal,
+      });
+      upstream = getAttempt.response;
+      finalUrl = getAttempt.finalUrl;
+    }
+
+    let forcedNoRange = false;
+    if (!isPresignedS3 && (upstream.status === 403 || upstream.status === 416)) {
+      await upstream.body?.cancel().catch(() => {});
+      const plainAttempt = await safeFetchWithRedirects(finalUrl, {
+        method: 'GET',
+        headers: {
+          'User-Agent': BROWSER_UA,
+          Accept: '*/*',
+        },
+        signal,
+      });
+      upstream = plainAttempt.response;
+      finalUrl = plainAttempt.finalUrl;
+      if (plainAttempt.response.ok) {
+        forcedNoRange = true;
+      }
+    }
+
+    return { upstream, finalUrl, forcedNoRange };
+  }
+
+  function isUpstreamFailureOrHtml(
+    upstream: Response,
+    _finalUrl: string,
+    invalidHlsManifest = false
+  ): boolean {
+    if (invalidHlsManifest) return true;
+    if (!upstream.ok && upstream.status !== 206) return true;
+    const ct = (upstream.headers.get('content-type') || '').toLowerCase();
+    return ct.includes('text/html');
+  }
+
   // --- Universal Streaming Engine: Probe Format & HTTP Range Support ---
   app.get('/api/stream/probe', async (req, res) => {
     if (isBlockedExtractionRequest(req)) {
@@ -1028,6 +1223,7 @@ async function startServer() {
     const mediaId = typeof req.query.mediaId === 'string' ? req.query.mediaId : '';
     const category = typeof req.query.category === 'string' ? req.query.category : '';
     const episodeId = typeof req.query.episodeId === 'string' ? req.query.episodeId : undefined;
+    const forceRefresh = req.query.refresh === '1';
 
     let userUid = '';
     let isUserAdmin = false;
@@ -1085,7 +1281,13 @@ async function startServer() {
       sealed.embedUrl && unwrappedEmbed && unwrappedEmbed !== sealed.embedUrl
     );
 
-    if (sealed.sourceType === 'embed' && !sealed.mediaUrl && sealed.embedUrl && !isUnwrappedEmbedStream) {
+    if (
+      sealed.sourceType === 'embed' &&
+      !sealed.mediaUrl &&
+      !sealed.universalUrl &&
+      sealed.embedUrl &&
+      !isUnwrappedEmbedStream
+    ) {
       if (mediaId && userUid && !isUserAdmin) {
         const quota = premiumManager.recordMediaPlayback(userUid, mediaId, category);
         if (!quota.allowed) {
@@ -1107,10 +1309,36 @@ async function startServer() {
       return;
     }
 
-    const rawTargetUrl = isUnwrappedEmbedStream ? unwrappedEmbed : sealed.mediaUrl || sealed.embedUrl;
-    const targetUrl = rawTargetUrl ? unwrapWrapperPlayerUrl(rawTargetUrl) : '';
+    let didRefreshUniversal = false;
+    let targetUrl = '';
+
+    if (sealed.universalUrl && sealed.sourceType !== 'embed') {
+      if (forceRefresh) {
+        didRefreshUniversal = true;
+        targetUrl = (await resolveFreshUniversalStream(sealed.universalUrl, true)) || '';
+      } else {
+        const cached = universalStreamCache.get(sealed.universalUrl);
+        if (cached?.streamUrl) {
+          targetUrl = cached.streamUrl;
+        } else if (sealed.mediaUrl) {
+          targetUrl = unwrapWrapperPlayerUrl(sealed.mediaUrl);
+        } else {
+          didRefreshUniversal = true;
+          targetUrl = (await resolveFreshUniversalStream(sealed.universalUrl, false)) || '';
+        }
+      }
+    } else {
+      const rawTargetUrl = isUnwrappedEmbedStream ? unwrappedEmbed : sealed.mediaUrl || sealed.embedUrl;
+      targetUrl = rawTargetUrl ? unwrapWrapperPlayerUrl(rawTargetUrl) : '';
+    }
+
     if (!targetUrl) {
-      res.status(404).json({ status: 'error', error: 'No playable URL configured.' });
+      res.status(404).json({
+        status: 'error',
+        error: sealed.universalUrl
+          ? 'Could not extract an active stream from the Universal URL right now. Please retry.'
+          : 'No playable URL configured.',
+      });
       return;
     }
 
@@ -1121,59 +1349,56 @@ async function startServer() {
     });
 
     try {
-      // Try HEAD first so direct download hosts without Range support don't begin pushing multi-GB bodies
-      let { response: upstream, finalUrl } = await safeFetchWithRedirects(
-        targetUrl,
-        {
-          method: 'HEAD',
-          headers: { 'User-Agent': BROWSER_UA, Accept: '*/*' },
-          signal: controller.signal,
-        }
-      );
+      let probeAttempt: {
+        upstream: Response;
+        finalUrl: string;
+        forcedNoRange: boolean;
+        invalidHlsManifest?: boolean;
+      } | null = null;
+      let probeErr: unknown = null;
+      try {
+        probeAttempt = await probeUpstreamCandidate(targetUrl, controller.signal);
+      } catch (err) {
+        probeErr = err;
+      }
 
-      // Fall back to tiny ranged GET if HEAD is unsupported/rejected or missing content-type
+      // Auto-re-extract when an extracted stream URL expires or returns HTML/error
       if (
-        upstream.status === 405 ||
-        upstream.status === 501 ||
-        upstream.status === 400 ||
-        upstream.status === 403 ||
-        (upstream.ok && !upstream.headers.get('content-type'))
+        sealed.universalUrl &&
+        sealed.sourceType !== 'embed' &&
+        !didRefreshUniversal &&
+        (!probeAttempt ||
+          isUpstreamFailureOrHtml(
+            probeAttempt.upstream,
+            probeAttempt.finalUrl,
+            probeAttempt.invalidHlsManifest
+          ))
       ) {
-        await upstream.body?.cancel().catch(() => {});
-        const getAttempt = await safeFetchWithRedirects(targetUrl, {
-          method: 'GET',
-          headers: {
-            Range: 'bytes=0-1',
-            'User-Agent': BROWSER_UA,
-            Accept: '*/*',
-          },
-          signal: controller.signal,
-        });
-        upstream = getAttempt.response;
-        finalUrl = getAttempt.finalUrl;
-      }
-
-      // Some CDNs/workers reject Range: bytes=0-1 with 403/416 even though plain GET works
-      let forcedNoRange = false;
-      if (upstream.status === 403 || upstream.status === 416) {
-        await upstream.body?.cancel().catch(() => {});
-        const plainAttempt = await safeFetchWithRedirects(finalUrl, {
-          method: 'GET',
-          headers: {
-            'User-Agent': BROWSER_UA,
-            Accept: '*/*',
-          },
-          signal: controller.signal,
-        });
-        if (plainAttempt.response.ok) {
-          upstream = plainAttempt.response;
-          finalUrl = plainAttempt.finalUrl;
-          forcedNoRange = true;
-        } else {
-          upstream = plainAttempt.response;
-          finalUrl = plainAttempt.finalUrl;
+        clearTimeout(timeoutId);
+        if (probeAttempt) {
+          await probeAttempt.upstream.body?.cancel().catch(() => {});
+        }
+        didRefreshUniversal = true;
+        const refreshedUrl = await resolveFreshUniversalStream(sealed.universalUrl, true);
+        if (refreshedUrl) {
+          targetUrl = refreshedUrl;
+          probeErr = null;
+          const retryController = new AbortController();
+          const retryTimer = setTimeout(() => retryController.abort(), 15000);
+          try {
+            probeAttempt = await probeUpstreamCandidate(refreshedUrl, retryController.signal);
+          } finally {
+            clearTimeout(retryTimer);
+          }
         }
       }
+
+      if (!probeAttempt) {
+        throw probeErr || new Error('Failed to probe external media source.');
+      }
+
+      let { upstream, finalUrl } = probeAttempt;
+      const { forcedNoRange } = probeAttempt;
 
       if (!upstream.ok && upstream.status !== 206) {
         let upstreamMessage = '';
@@ -1225,8 +1450,14 @@ async function startServer() {
       const detectedFormat = detectFormatFromHints(finalUrl, ct, cd);
       let rangeSupported = !forcedNoRange && (upstream.status === 206 || acceptRanges.includes('bytes'));
 
-      // If HEAD succeeded without advertising Accept-Ranges, verify Range support via a fast 2.5s GET bytes=0-1 check
-      if (!forcedNoRange && !rangeSupported && upstream.status === 200) {
+      // Skip unnecessary Range GET check on HLS playlists and PDFs to eliminate startup delay
+      if (
+        detectedFormat !== 'hls' &&
+        detectedFormat !== 'pdf' &&
+        !forcedNoRange &&
+        !rangeSupported &&
+        upstream.status === 200
+      ) {
         const rangeCtrl = new AbortController();
         const rangeTimer = setTimeout(() => rangeCtrl.abort(), 2500);
         try {
@@ -1374,7 +1605,7 @@ async function startServer() {
     }
 
     const sealed = unsealToken<SealedSourcePayload>(refToken);
-    if (!sealed || (!sealed.mediaUrl && !sealed.embedUrl)) {
+    if (!sealed || (!sealed.mediaUrl && !sealed.embedUrl && !sealed.universalUrl)) {
       res.status(400).json({ error: 'Invalid or expired stream token.' });
       return;
     }
@@ -1384,7 +1615,24 @@ async function startServer() {
       return;
     }
 
-    const targetUrl = unwrapWrapperPlayerUrl(sealed.mediaUrl || sealed.embedUrl);
+    let targetUrl = '';
+    if (sealed.universalUrl && sealed.sourceType !== 'embed') {
+      const cached = universalStreamCache.get(sealed.universalUrl);
+      if (cached?.streamUrl) {
+        targetUrl = cached.streamUrl;
+      } else if (sealed.mediaUrl) {
+        targetUrl = unwrapWrapperPlayerUrl(sealed.mediaUrl);
+      } else {
+        targetUrl = (await resolveFreshUniversalStream(sealed.universalUrl, false)) || '';
+      }
+    } else {
+      targetUrl = unwrapWrapperPlayerUrl(sealed.mediaUrl || sealed.embedUrl);
+    }
+    if (!targetUrl) {
+      res.status(404).json({ error: 'No active playable stream URL could be resolved.' });
+      return;
+    }
+
     const wantTranscode = req.query.transcode === '1';
     const startSec = Math.max(0, Number(req.query.start) || 0);
 
@@ -1497,6 +1745,19 @@ async function startServer() {
       }
     }
 
+    // Fast serve HLS master playlist cached during /api/stream/probe (0ms extra upstream latency)
+    if (!wantTranscode) {
+      const cachedHls = hlsMasterManifestCache.get(targetUrl);
+      if (cachedHls && Date.now() - cachedHls.cachedAt < HLS_MANIFEST_CACHE_TTL_MS) {
+        const rewritten = rewriteHlsPlaylist(cachedHls.text, cachedHls.finalUrl, ua);
+        res.status(200);
+        res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
+        applyStreamSecurityHeaders(res);
+        res.send(rewritten);
+        return;
+      }
+    }
+
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 30000);
     res.on('close', () => {
@@ -1504,25 +1765,24 @@ async function startServer() {
     });
 
     try {
-      const isPresignedS3 = /X-Amz-|r2\.cloudflarestorage\.com|amazonaws\.com/i.test(targetUrl);
-      const upstreamHeaders: Record<string, string> = isPresignedS3
-        ? {}
-        : {
-            'User-Agent': BROWSER_UA,
-            Accept: '*/*',
-          };
-      if (!isPresignedS3 && typeof req.headers.range === 'string') {
-        upstreamHeaders.Range = req.headers.range;
-      }
+      let isPresignedS3 = /X-Amz-|r2\.cloudflarestorage\.com|amazonaws\.com/i.test(targetUrl);
+      const buildPlayHeaders = (presigned: boolean, rangeHeader?: string): Record<string, string> => {
+        const hdrs: Record<string, string> = presigned
+          ? {}
+          : { 'User-Agent': BROWSER_UA, Accept: '*/*' };
+        if (!presigned && rangeHeader) hdrs.Range = rangeHeader;
+        return hdrs;
+      };
 
+      const reqRange = typeof req.headers.range === 'string' ? req.headers.range : undefined;
       let { response: upstream, finalUrl } = await safeFetchWithRedirects(targetUrl, {
         method: 'GET',
-        headers: upstreamHeaders,
+        headers: buildPlayHeaders(isPresignedS3, reqRange),
         signal: controller.signal,
       });
 
       // Retry without Range header if upstream rejects ranged requests with 403/416
-      if (!isPresignedS3 && (upstream.status === 403 || upstream.status === 416) && upstreamHeaders.Range) {
+      if (!isPresignedS3 && (upstream.status === 403 || upstream.status === 416) && reqRange) {
         await upstream.body?.cancel().catch(() => {});
         const retry = await safeFetchWithRedirects(finalUrl, {
           method: 'GET',
@@ -1534,6 +1794,23 @@ async function startServer() {
         });
         upstream = retry.response;
         finalUrl = retry.finalUrl;
+      }
+
+      // If cached/sealed stream expired during playback start, automatically re-extract from Universal URL
+      if (sealed.universalUrl && sealed.sourceType !== 'embed' && isUpstreamFailureOrHtml(upstream, finalUrl)) {
+        await upstream.body?.cancel().catch(() => {});
+        const refreshedUrl = await resolveFreshUniversalStream(sealed.universalUrl, true);
+        if (refreshedUrl) {
+          targetUrl = refreshedUrl;
+          isPresignedS3 = /X-Amz-|r2\.cloudflarestorage\.com|amazonaws\.com/i.test(refreshedUrl);
+          const refreshedResp = await safeFetchWithRedirects(refreshedUrl, {
+            method: 'GET',
+            headers: buildPlayHeaders(isPresignedS3, reqRange),
+            signal: controller.signal,
+          });
+          upstream = refreshedResp.response;
+          finalUrl = refreshedResp.finalUrl;
+        }
       }
 
       clearTimeout(timeoutId);
@@ -1558,10 +1835,35 @@ async function startServer() {
 
       // HLS Manifest Rewriting (keeps segment URLs completely hidden from browser)
       if (format === 'hls') {
-        const text = await upstream.text();
+        let text = await upstream.text();
+        if (!text.trimStart().startsWith('#EXTM3U') && sealed.universalUrl && sealed.sourceType !== 'embed') {
+          const refreshedUrl = await resolveFreshUniversalStream(sealed.universalUrl, true);
+          if (refreshedUrl) {
+            const refreshedPresigned = /X-Amz-|r2\.cloudflarestorage\.com|amazonaws\.com/i.test(refreshedUrl);
+            const refreshedResp = await safeFetchWithRedirects(refreshedUrl, {
+              method: 'GET',
+              headers: buildPlayHeaders(refreshedPresigned),
+              signal: AbortSignal.timeout(15000),
+            });
+            if (refreshedResp.response.ok) {
+              const refreshedText = await refreshedResp.response.text();
+              if (refreshedText.trimStart().startsWith('#EXTM3U')) {
+                text = refreshedText;
+                finalUrl = refreshedResp.finalUrl;
+              }
+            } else {
+              await refreshedResp.response.body?.cancel().catch(() => {});
+            }
+          }
+        }
         if (text.length > 2 * 1024 * 1024) {
           res.status(413).json({ error: 'HLS manifest exceeded maximum allowed size.' });
           return;
+        }
+        if (text.trimStart().startsWith('#EXTM3U')) {
+          const entry = { text, finalUrl, contentType: ct, cachedAt: Date.now() };
+          hlsMasterManifestCache.set(targetUrl, entry);
+          hlsMasterManifestCache.set(finalUrl, entry);
         }
         const rewritten = rewriteHlsPlaylist(text, finalUrl, ua);
         res.status(200);
@@ -1655,16 +1957,28 @@ async function startServer() {
         headers.Range = req.headers.range;
       }
 
-      const { response: upstream, finalUrl } = await safeFetchWithRedirects(sealed.url, {
+      let { response: upstream, finalUrl } = await safeFetchWithRedirects(sealed.url, {
         method: 'GET',
         headers,
         signal: controller.signal,
       });
 
+      if ((upstream.status === 429 || upstream.status === 502 || upstream.status === 503) && !controller.signal.aborted) {
+        await upstream.body?.cancel().catch(() => {});
+        await new Promise((r) => setTimeout(r, 350));
+        const retry = await safeFetchWithRedirects(sealed.url, {
+          method: 'GET',
+          headers,
+          signal: controller.signal,
+        });
+        upstream = retry.response;
+        finalUrl = retry.finalUrl;
+      }
+
       clearTimeout(timeoutId);
       if (!upstream.ok && upstream.status !== 206) {
         await upstream.body?.cancel().catch(() => {});
-        res.status(502).end();
+        res.status(upstream.status === 429 ? 429 : 502).end();
         return;
       }
 
@@ -1870,6 +2184,219 @@ async function startServer() {
     }
   });
 
+  async function resolveTmdbFallbackViaWikidataAndOmdb(
+    numId: number,
+    mediaType: string
+  ): Promise<{
+    tmdbId: number;
+    tmdbMediaType: 'movie' | 'tv';
+    title: string;
+    description: string;
+    releaseYear: number | null;
+    posterPath: string;
+    backdropPath: string;
+    durationSeconds: number | null;
+    authorOrCreator: string;
+    category: 'movie' | 'tv_show' | 'anime';
+    genres: string[];
+    seasons: Array<{ seasonNumber: number; name: string; episodeCount: number }>;
+  } | null> {
+    let resolvedType: 'movie' | 'tv' = mediaType === 'tv' ? 'tv' : 'movie';
+    let imdbId = '';
+    let wdLabel = '';
+
+    // 1) Fast Wikidata REST search via haswbstatement (usually <1s)
+    const searchProps: Array<{ prop: 'P4947' | 'P4983'; kind: 'movie' | 'tv' }> =
+      mediaType === 'tv'
+        ? [{ prop: 'P4983', kind: 'tv' }]
+        : mediaType === 'movie'
+        ? [{ prop: 'P4947', kind: 'movie' }]
+        : [
+            { prop: 'P4947', kind: 'movie' },
+            { prop: 'P4983', kind: 'tv' },
+          ];
+
+    for (const sp of searchProps) {
+      const srResp = await fetch(
+        `https://www.wikidata.org/w/api.php?action=query&list=search&srsearch=haswbstatement:${sp.prop}=${numId}&format=json`,
+        {
+          headers: { 'User-Agent': 'AIT-Media-App/1.0' },
+          signal: AbortSignal.timeout(4500),
+        }
+      ).catch(() => null);
+      const srJson = srResp?.ok
+        ? ((await srResp.json().catch(() => null)) as {
+            query?: { search?: Array<{ title?: string }> };
+          } | null)
+        : null;
+      const qid = srJson?.query?.search?.[0]?.title?.trim();
+      if (qid) {
+        const entResp = await fetch(
+          `https://www.wikidata.org/w/api.php?action=wbgetentities&ids=${encodeURIComponent(
+            qid
+          )}&props=claims|labels&languages=en&format=json`,
+          {
+            headers: { 'User-Agent': 'AIT-Media-App/1.0' },
+            signal: AbortSignal.timeout(4500),
+          }
+        ).catch(() => null);
+        const entJson = entResp?.ok
+          ? ((await entResp.json().catch(() => null)) as {
+              entities?: Record<
+                string,
+                {
+                  claims?: { P345?: Array<{ mainsnak?: { datavalue?: { value?: string } } }> };
+                  labels?: { en?: { value?: string } };
+                }
+              >;
+            } | null)
+          : null;
+        const entity = entJson?.entities?.[qid];
+        imdbId = entity?.claims?.P345?.[0]?.mainsnak?.datavalue?.value?.trim() || '';
+        wdLabel = entity?.labels?.en?.value?.trim() || '';
+        resolvedType = sp.kind;
+        if (imdbId || wdLabel) break;
+      }
+    }
+
+    // 2) SPARQL fallback if REST search missed
+    if (!imdbId && !wdLabel) {
+      const propClause =
+        mediaType === 'tv'
+          ? `?item wdt:P4983 "${numId}".`
+          : mediaType === 'movie'
+          ? `?item wdt:P4947 "${numId}".`
+          : `{ ?item wdt:P4947 "${numId}". BIND("movie" AS ?kind) } UNION { ?item wdt:P4983 "${numId}". BIND("tv" AS ?kind) }`;
+
+      const sparql = `SELECT ?imdb ?label ?kind WHERE { ${propClause} OPTIONAL { ?item wdt:P345 ?imdb. } SERVICE wikibase:label { bd:serviceParam wikibase:language "en". ?item rdfs:label ?label. } } LIMIT 5`;
+      const wdResp = await fetch(
+        `https://query.wikidata.org/sparql?format=json&query=${encodeURIComponent(sparql)}`,
+        {
+          headers: {
+            'User-Agent': 'AIT-Media-App/1.0',
+            Accept: 'application/sparql-results+json',
+          },
+          signal: AbortSignal.timeout(5000),
+        }
+      ).catch(() => null);
+
+      const wdJson = wdResp?.ok
+        ? ((await wdResp.json().catch(() => null)) as {
+            results?: {
+              bindings?: Array<{
+                imdb?: { value?: string };
+                label?: { value?: string };
+                kind?: { value?: string };
+              }>;
+            };
+          } | null)
+        : null;
+
+      const firstRow = wdJson?.results?.bindings?.[0];
+      if (!firstRow) return null;
+      if (mediaType === 'tv' || firstRow.kind?.value === 'tv') resolvedType = 'tv';
+      imdbId = firstRow.imdb?.value?.trim() || '';
+      wdLabel = firstRow.label?.value?.trim() || '';
+    }
+
+    if (!imdbId && !wdLabel) return null;
+
+    const cineType = resolvedType === 'tv' ? 'series' : 'movie';
+    const [omdbResp, cineResp] = await Promise.all([
+      imdbId
+        ? omdbFetchJson({ i: imdbId, plot: 'full' }).catch(() => null)
+        : wdLabel
+        ? omdbFetchJson({ t: wdLabel, type: cineType, plot: 'full' }).catch(() => null)
+        : Promise.resolve(null),
+      imdbId
+        ? fetch(`https://v3-cinemeta.strem.io/meta/${cineType}/${imdbId}.json`, {
+            signal: AbortSignal.timeout(5000),
+          }).catch(() => null)
+        : Promise.resolve(null),
+    ]);
+
+    const omdbData: Record<string, unknown> =
+      omdbResp?.ok && omdbResp.data?.Response !== 'False' ? omdbResp.data : {};
+    let cineMeta: Record<string, unknown> = {};
+    if (cineResp?.ok) {
+      const cineJson = (await cineResp.json().catch(() => ({}))) as {
+        meta?: Record<string, unknown>;
+      };
+      cineMeta = cineJson.meta || {};
+    }
+
+    const title = String(omdbData.Title || cineMeta.name || wdLabel || '').trim();
+    if (!title) return null;
+
+    const rawPlot = String(omdbData.Plot || cineMeta.description || '').trim();
+    const description = rawPlot && rawPlot !== 'N/A' ? rawPlot : '';
+    const releaseYear =
+      parseOmdbYear(String(omdbData.Year || cineMeta.releaseInfo || '')) || null;
+    const omdbPoster =
+      typeof omdbData.Poster === 'string' && omdbData.Poster !== 'N/A' ? omdbData.Poster : '';
+    const cinePoster = typeof cineMeta.poster === 'string' ? cineMeta.poster : '';
+    const posterPath = omdbPoster || cinePoster;
+    const backdropPath = typeof cineMeta.background === 'string' ? cineMeta.background : '';
+    const durationSeconds = parseOmdbDuration(String(omdbData.Runtime || cineMeta.runtime || ''));
+
+    const rawDirector = String(
+      omdbData.Director ||
+        (Array.isArray(cineMeta.director) ? (cineMeta.director as string[]).join(', ') : '') ||
+        omdbData.Writer ||
+        ''
+    ).trim();
+    const authorOrCreator = rawDirector && rawDirector !== 'N/A' ? rawDirector : '';
+
+    const rawGenreStr =
+      typeof omdbData.Genre === 'string' && omdbData.Genre !== 'N/A'
+        ? omdbData.Genre
+        : Array.isArray(cineMeta.genres)
+        ? (cineMeta.genres as string[]).join(', ')
+        : '';
+    const genres = rawGenreStr
+      .split(',')
+      .map((g) => g.trim())
+      .filter((g) => g && g !== 'N/A')
+      .map((g) => (g === 'Science Fiction' ? 'Sci-Fi' : g))
+      .slice(0, 8);
+
+    const category = classifyOmdbCategory(
+      resolvedType === 'tv' ? 'series' : 'movie',
+      rawGenreStr,
+      typeof omdbData.Language === 'string' ? omdbData.Language : '',
+      typeof omdbData.Country === 'string' ? omdbData.Country : ''
+    );
+
+    const totalSeasons = Number(omdbData.totalSeasons) || 0;
+    const seasons =
+      resolvedType === 'tv' && totalSeasons > 0
+        ? Array.from({ length: Math.min(totalSeasons, 40) }, (_, idx) => ({
+            seasonNumber: idx + 1,
+            name: `Season ${idx + 1}`,
+            episodeCount: 0,
+          }))
+        : [];
+
+    return {
+      tmdbId: numId,
+      tmdbMediaType: resolvedType,
+      title,
+      description,
+      releaseYear,
+      posterPath,
+      backdropPath,
+      durationSeconds,
+      authorOrCreator,
+      category,
+      genres,
+      seasons,
+    };
+  }
+
+  const tmdbDetailsCache = new Map<string, { payload: Record<string, unknown>; cachedAt: number }>();
+  const tmdbDetailsInFlight = new Map<string, Promise<Record<string, unknown> | null>>();
+  const TMDB_CACHE_TTL_MS = 15 * 60 * 1000;
+
   app.post('/api/tmdb/details', async (req, res) => {
     try {
       const authHeader = req.headers.authorization || '';
@@ -1890,6 +2417,37 @@ async function startServer() {
       const numId = Number(tmdbId);
       if (!Number.isInteger(numId) || numId <= 0) {
         res.status(400).json({ error: 'Valid numeric TMDB ID code is required.' });
+        return;
+      }
+
+      const keyFromClient =
+        typeof apiKey === 'string' && apiKey !== 'YOUR_TMDB_API_KEY_HERE' ? apiKey.trim() : '';
+      const hasTmdbKey = Boolean(keyFromClient || (process.env.TMDB_API_KEY || '').trim());
+
+      const cacheKey = `${mediaType}:${numId}:${hasTmdbKey ? 'tmdb' : 'fallback'}`;
+      const cachedTmdb = tmdbDetailsCache.get(cacheKey);
+      if (cachedTmdb && Date.now() - cachedTmdb.cachedAt < TMDB_CACHE_TTL_MS) {
+        res.json(cachedTmdb.payload);
+        return;
+      }
+
+      if (!hasTmdbKey) {
+        let pending = tmdbDetailsInFlight.get(cacheKey);
+        if (!pending) {
+          pending = resolveTmdbFallbackViaWikidataAndOmdb(numId, mediaType).finally(() => {
+            tmdbDetailsInFlight.delete(cacheKey);
+          });
+          tmdbDetailsInFlight.set(cacheKey, pending);
+        }
+        const fallback = await pending;
+        if (fallback) {
+          tmdbDetailsCache.set(cacheKey, { payload: fallback, cachedAt: Date.now() });
+          res.json(fallback);
+          return;
+        }
+        res.status(404).json({
+          error: `Could not resolve TMDB ID ${numId} without a TMDB_API_KEY configured.`,
+        });
         return;
       }
 
@@ -2868,6 +3426,7 @@ async function startServer() {
       }
 
       const parsed = validatePublicUrl(cleanUrl, false).toString();
+      const tmdbHints = parseTmdbHintsFromUniversalUrl(parsed);
 
       // 1) Fast static/JSON/iframe pass
       let ranked = (await extractStreamsWithStaticPass(parsed)).sort((a, b) => b.score - a.score);
@@ -2879,9 +3438,15 @@ async function startServer() {
 
       if (ranked.length > 0) {
         const best = ranked[0];
+        universalStreamCache.set(parsed, {
+          streamUrl: best.url,
+          updatedAt: Date.now(),
+        });
         res.json({
           streamUrl: best.url,
           format: best.format,
+          detectedTmdbId: tmdbHints.tmdbId,
+          detectedTmdbType: tmdbHints.mediaType,
           candidates: ranked.slice(0, 6).map((c) => ({
             url: c.url,
             format: c.format,
@@ -2898,6 +3463,29 @@ async function startServer() {
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Stream extraction failed.';
       res.status(msg.includes('Admin') ? 403 : 502).json({ error: msg });
+    }
+  });
+
+  // Admin: Return live server-cached extracted HLS URLs keyed by Universal URL
+  app.get('/api/admin/universal-cache', async (req, res) => {
+    try {
+      const idToken = extractBearerToken(req);
+      if (!idToken) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      await verifyAdminFirebaseToken(idToken);
+
+      const streams: Record<string, { streamUrl: string; updatedAt: number }> = {};
+      for (const [key, val] of universalStreamCache.entries()) {
+        if (val?.streamUrl) {
+          streams[key] = { streamUrl: val.streamUrl, updatedAt: val.updatedAt };
+        }
+      }
+      res.json({ streams });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to load stream cache.';
+      res.status(msg.includes('Admin') ? 403 : 401).json({ error: msg });
     }
   });
 

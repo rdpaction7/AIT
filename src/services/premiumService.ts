@@ -1,4 +1,5 @@
 import { auth } from '../lib/firebase';
+import { fetchWith429Retry, safeParseJsonResponse } from '../lib/safeJson';
 import type {
   PremiumTier,
   PremiumGlobalSettings,
@@ -24,11 +25,14 @@ export async function fetchPremiumTiers(all = false): Promise<PremiumTier[]> {
   try {
     const authHeaders = await getAuthHeader();
     const query = all ? '?all=true' : '';
-    const res = await fetch(`/api/premium/tiers${query}`, {
+    const res = await fetchWith429Retry(`/api/premium/tiers${query}`, {
       headers: { ...authHeaders },
     });
     if (!res.ok) throw new Error('Failed to load premium tiers.');
-    const data = (await res.json()) as { tiers: PremiumTier[] };
+    const data = await safeParseJsonResponse<{ tiers: PremiumTier[] }>(
+      res,
+      'Failed to load premium tiers.'
+    );
     return data.tiers || [];
   } catch (err) {
     console.error('Error fetching tiers:', err);
@@ -38,9 +42,12 @@ export async function fetchPremiumTiers(all = false): Promise<PremiumTier[]> {
 
 export async function fetchPremiumSettings(): Promise<PremiumGlobalSettings | null> {
   try {
-    const res = await fetch('/api/premium/settings');
+    const res = await fetchWith429Retry('/api/premium/settings');
     if (!res.ok) throw new Error('Failed to load premium settings.');
-    return (await res.json()) as PremiumGlobalSettings;
+    return await safeParseJsonResponse<PremiumGlobalSettings>(
+      res,
+      'Failed to load premium settings.'
+    );
   } catch (err) {
     console.error('Error fetching settings:', err);
     return null;
@@ -68,11 +75,14 @@ export async function fetchUserEntitlement(): Promise<UserEntitlementData | null
   if (!authHeaders.Authorization) return null;
 
   try {
-    const res = await fetch('/api/premium/entitlement', {
+    const res = await fetchWith429Retry('/api/premium/entitlement', {
       headers: { ...authHeaders },
     });
     if (!res.ok) return null;
-    return (await res.json()) as UserEntitlementData;
+    return await safeParseJsonResponse<UserEntitlementData>(
+      res,
+      'Failed to fetch user entitlement.'
+    );
   } catch (err) {
     console.error('Error fetching user entitlement:', err);
     return null;
@@ -93,7 +103,7 @@ export async function initiateAdSession(tierId: string): Promise<AdInitiateRespo
     throw new Error('Please sign in to watch verified ads and unlock premium tiers.');
   }
 
-  const res = await fetch('/api/premium/ad/initiate', {
+  const res = await fetchWith429Retry('/api/premium/ad/initiate', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -102,7 +112,10 @@ export async function initiateAdSession(tierId: string): Promise<AdInitiateRespo
     body: JSON.stringify({ tierId }),
   });
 
-  const data = (await res.json()) as { error?: string } & AdInitiateResponse;
+  const data = await safeParseJsonResponse<{ error?: string } & AdInitiateResponse>(
+    res,
+    'Ad network currently unavailable.'
+  );
   if (!res.ok) {
     throw new Error(data.error || 'Ad network currently unavailable.');
   }
@@ -125,7 +138,7 @@ export async function verifyAdSession(sessionToken: string, elapsedSeconds: numb
     throw new Error('Authentication required.');
   }
 
-  const res = await fetch('/api/premium/ad/verify', {
+  const res = await fetchWith429Retry('/api/premium/ad/verify', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -134,7 +147,10 @@ export async function verifyAdSession(sessionToken: string, elapsedSeconds: numb
     body: JSON.stringify({ sessionToken, elapsedSeconds }),
   });
 
-  const data = (await res.json()) as AdVerifyResponse;
+  const data = await safeParseJsonResponse<AdVerifyResponse>(
+    res,
+    'Failed to verify ad session.'
+  );
   if (!res.ok) {
     throw new Error(data.error || 'Failed to verify ad session.');
   }
@@ -149,11 +165,14 @@ export async function fetchUserProfiles(): Promise<{ profiles: SubProfile[]; max
   }
 
   try {
-    const res = await fetch('/api/premium/profiles', {
+    const res = await fetchWith429Retry('/api/premium/profiles', {
       headers: { ...authHeaders },
     });
     if (!res.ok) return { profiles: [], maxProfiles: 1 };
-    return (await res.json()) as { profiles: SubProfile[]; maxProfiles: number };
+    return await safeParseJsonResponse<{ profiles: SubProfile[]; maxProfiles: number }>(
+      res,
+      'Failed to load profiles.'
+    );
   } catch {
     return { profiles: [], maxProfiles: 1 };
   }
@@ -174,7 +193,10 @@ export async function addUserProfile(
     body: JSON.stringify({ name, avatar, isKids }),
   });
 
-  const data = (await res.json()) as { error?: string } & SubProfile;
+  const data = await safeParseJsonResponse<{ error?: string } & SubProfile>(
+    res,
+    'Failed to add profile.'
+  );
   if (!res.ok) throw new Error(data.error || 'Failed to add profile.');
   return data;
 }
@@ -186,7 +208,10 @@ export async function deleteUserProfile(profileId: string): Promise<void> {
     headers: { ...authHeaders },
   });
   if (!res.ok) {
-    const data = (await res.json()) as { error?: string };
+    const data = await safeParseJsonResponse<{ error?: string }>(
+      res,
+      'Failed to delete profile.'
+    );
     throw new Error(data.error || 'Failed to delete profile.');
   }
 }
@@ -207,7 +232,10 @@ export async function adminSaveTier(tier: Partial<PremiumTier>): Promise<Premium
     body: JSON.stringify(tier),
   });
 
-  const data = (await res.json()) as { error?: string } & PremiumTier;
+  const data = await safeParseJsonResponse<{ error?: string } & PremiumTier>(
+    res,
+    'Failed to save tier.'
+  );
   if (!res.ok) throw new Error(data.error || 'Failed to save tier.');
   return data;
 }
@@ -219,7 +247,10 @@ export async function adminDeleteTier(tierId: string): Promise<void> {
     headers: { ...authHeaders },
   });
   if (!res.ok) {
-    const data = (await res.json()) as { error?: string };
+    const data = await safeParseJsonResponse<{ error?: string }>(
+      res,
+      'Failed to delete tier.'
+    );
     throw new Error(data.error || 'Failed to delete tier.');
   }
 }
@@ -235,7 +266,10 @@ export async function adminUpdateSettings(settings: Partial<PremiumGlobalSetting
     body: JSON.stringify(settings),
   });
 
-  const data = (await res.json()) as { error?: string } & PremiumGlobalSettings;
+  const data = await safeParseJsonResponse<{ error?: string } & PremiumGlobalSettings>(
+    res,
+    'Failed to update settings.'
+  );
   if (!res.ok) throw new Error(data.error || 'Failed to update settings.');
   return data;
 }
@@ -255,7 +289,10 @@ export async function adminGrantEntitlement(
     body: JSON.stringify({ userId, tierId, durationHours }),
   });
 
-  const data = (await res.json()) as { error?: string } & UserEntitlement;
+  const data = await safeParseJsonResponse<{ error?: string } & UserEntitlement>(
+    res,
+    'Failed to grant entitlement.'
+  );
   if (!res.ok) throw new Error(data.error || 'Failed to grant entitlement.');
   return data;
 }
@@ -272,27 +309,39 @@ export async function adminRevokeEntitlement(userId: string): Promise<void> {
   });
 
   if (!res.ok) {
-    const data = (await res.json()) as { error?: string };
+    const data = await safeParseJsonResponse<{ error?: string }>(
+      res,
+      'Failed to revoke entitlement.'
+    );
     throw new Error(data.error || 'Failed to revoke entitlement.');
   }
 }
 
-export async function adminFetchStats() {
+export async function adminFetchStats(): Promise<{
+  totalTiers: number;
+  activeTiers: number;
+  totalAdsWatched: number;
+  activeEntitlementsCount: number;
+  totalUsersWithProfiles: number;
+}> {
   const authHeaders = await getAuthHeader();
-  const res = await fetch('/api/premium/admin/stats', {
+  const res = await fetchWith429Retry('/api/premium/admin/stats', {
     headers: { ...authHeaders },
   });
   if (!res.ok) throw new Error('Failed to fetch admin stats.');
-  return res.json();
+  return safeParseJsonResponse(res, 'Failed to fetch admin stats.');
 }
 
 export async function adminFetchUsers(): Promise<UserEntitlement[]> {
   const authHeaders = await getAuthHeader();
-  const res = await fetch('/api/premium/admin/users', {
+  const res = await fetchWith429Retry('/api/premium/admin/users', {
     headers: { ...authHeaders },
   });
   if (!res.ok) throw new Error('Failed to fetch premium users.');
-  const data = (await res.json()) as { entitlements: UserEntitlement[] };
+  const data = await safeParseJsonResponse<{ entitlements: UserEntitlement[] }>(
+    res,
+    'Failed to fetch premium users.'
+  );
   return data.entitlements || [];
 }
 

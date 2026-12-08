@@ -33,11 +33,12 @@
     },
     "MediaSourceSecret": {
       "title": "MediaSourceSecret",
-      "description": "Admin-only private document storing raw provider media, embed, and subtitle URLs.",
+      "description": "Admin-only private document storing raw provider media, embed, universal, and subtitle URLs.",
       "type": "object",
       "properties": {
         "mediaUrl": { "type": "string", "maxLength": 8192 },
         "embedUrl": { "type": "string", "maxLength": 8192 },
+        "universalUrl": { "type": "string", "maxLength": 8192 },
         "subtitleUrl": { "type": "string", "maxLength": 8192 },
         "externalSourceId": { "type": "string", "maxLength": 128 },
         "updatedAt": { "type": "string", "format": "date-time" }

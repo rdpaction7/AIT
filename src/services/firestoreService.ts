@@ -24,6 +24,7 @@ import {
   storage,
 } from '../lib/firebase';
 import { clampString, generateSafeId, sanitizeUrlOrEmpty, slugify } from '../lib/validators';
+import { fetchWith429Retry, safeParseJsonResponse } from '../lib/safeJson';
 import type {
   CategoryItem,
   EpisodeItem,
@@ -75,6 +76,7 @@ export async function sealSourceOnServer(payload: {
   mediaUrl: string;
   embedUrl: string;
   subtitleUrl: string;
+  universalUrl?: string;
   sourceType: string;
 }): Promise<{ streamRef: string; hasSubtitle: boolean }> {
   const currentUser = auth.currentUser;
@@ -82,7 +84,7 @@ export async function sealSourceOnServer(payload: {
     throw new Error('Admin authentication required to seal media streams.');
   }
   const idToken = await currentUser.getIdToken();
-  const res = await fetch('/api/admin/seal-source', {
+  const res = await fetchWith429Retry('/api/admin/seal-source', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -90,11 +92,11 @@ export async function sealSourceOnServer(payload: {
     },
     body: JSON.stringify(payload),
   });
-  const data = (await res.json().catch(() => ({}))) as {
+  const data = await safeParseJsonResponse<{
     streamRef?: string;
     hasSubtitle?: boolean;
     error?: string;
-  };
+  }>(res, 'Failed to seal media stream source.');
   if (!res.ok) {
     throw new Error(data.error || 'Failed to seal media stream source.');
   }
@@ -159,6 +161,22 @@ export async function fetchMediaSourceSecret(
   }
 }
 
+export async function fetchAllMediaSourcesAdmin(
+  maxItems = 200
+): Promise<Record<string, MediaSourceSecret>> {
+  const path = 'media_sources';
+  try {
+    const snap = await getDocs(query(collection(db, 'media_sources'), limit(maxItems)));
+    const result: Record<string, MediaSourceSecret> = {};
+    for (const d of snap.docs) {
+      result[d.id] = d.data() as MediaSourceSecret;
+    }
+    return result;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
 export interface MediaDraftInput {
   id?: string;
   title: string;
@@ -170,6 +188,7 @@ export interface MediaDraftInput {
   sourceType: MediaItem['sourceType'];
   mediaUrl: string;
   embedUrl: string;
+  universalUrl?: string;
   subtitleUrl: string;
   durationSeconds: number | null;
   authorOrCreator: string;
@@ -211,6 +230,10 @@ export async function saveMediaItem(
   if (input.embedUrl.trim() && !cleanEmbedUrl) {
     throw new Error('Embed URL must be a valid http:// or https:// URL.');
   }
+  const cleanUniversalUrl = sanitizeUrlOrEmpty(input.universalUrl || '', 8192);
+  if ((input.universalUrl || '').trim() && !cleanUniversalUrl) {
+    throw new Error('Universal URL must be a valid http:// or https:// URL.');
+  }
   const cleanSubtitleUrl = sanitizeUrlOrEmpty(input.subtitleUrl, 8192);
   if (input.subtitleUrl.trim() && !cleanSubtitleUrl) {
     throw new Error('Subtitle URL must be a valid http:// or https:// URL.');
@@ -234,6 +257,7 @@ export async function saveMediaItem(
   const sealed = await sealSourceOnServer({
     mediaUrl: cleanMediaUrl,
     embedUrl: cleanEmbedUrl,
+    universalUrl: cleanUniversalUrl,
     subtitleUrl: cleanSubtitleUrl,
     sourceType: input.sourceType,
   });
@@ -242,6 +266,7 @@ export async function saveMediaItem(
     await setDoc(doc(db, 'media_sources', mediaId), {
       mediaUrl: cleanMediaUrl,
       embedUrl: cleanEmbedUrl,
+      universalUrl: cleanUniversalUrl,
       subtitleUrl: cleanSubtitleUrl,
       externalSourceId: clampString(input.externalSourceId || '', 128),
       updatedAt: serverTimestamp(),
@@ -440,10 +465,11 @@ export async function reSealAllAdminSources(catalog: MediaItem[]): Promise<numbe
   for (const item of catalog) {
     if (item.isJellyfin || item.id.startsWith('jf_')) continue;
     const secret = await fetchMediaSourceSecret(item.id);
-    if (secret && (secret.mediaUrl || secret.embedUrl)) {
+    if (secret && (secret.mediaUrl || secret.embedUrl || secret.universalUrl)) {
       const sealed = await sealSourceOnServer({
         mediaUrl: secret.mediaUrl || '',
         embedUrl: secret.embedUrl || '',
+        universalUrl: secret.universalUrl || '',
         subtitleUrl: secret.subtitleUrl || '',
         sourceType: item.sourceType,
       });

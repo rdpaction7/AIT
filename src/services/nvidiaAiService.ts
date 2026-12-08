@@ -1,3 +1,4 @@
+import { safeParseJsonResponse } from '../lib/safeJson';
 import type { MediaCategory, MediaItem, NvidiaAiConfig } from '../types';
 
 interface ChatMessage {
@@ -50,7 +51,11 @@ async function callNvidiaChat(
     });
   }
 
-  const data = await res.json();
+  const data = await safeParseJsonResponse<{
+    error?: string;
+    details?: { detail?: string; error?: { message?: string } };
+    choices?: Array<{ message?: { content?: string } }>;
+  }>(res, `NVIDIA API request failed (${res.status})`);
   if (!res.ok) {
     const detail =
       data?.error ||

@@ -93,6 +93,12 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
   const landscapeRotated = isFullscreen && isPortraitViewport;
   const [controlsVisible, setControlsVisible] = useState(true);
   const [speedMenuOpen, setSpeedMenuOpen] = useState(false);
+  const [qualityMenuOpen, setQualityMenuOpen] = useState(false);
+  const [qualityLevels, setQualityLevels] = useState<
+    Array<{ index: number; height: number; bitrate: number; label: string }>
+  >([]);
+  const [selectedQuality, setSelectedQuality] = useState<number>(-1);
+  const [activeAutoHeight, setActiveAutoHeight] = useState<number | null>(null);
   const [currentTime, setCurrentTime] = useState(0);
   const [bufferedEnd, setBufferedEnd] = useState(0);
   const [duration, setDuration] = useState(0);
@@ -113,6 +119,10 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
   const shouldAutoPlayOnLoadRef = useRef<boolean>(false);
   const initialResumeDoneRef = useRef<boolean>(false);
   const seekNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const hlsAutoRecoveryRef = useRef<number>(0);
+  const hlsTransientRecoveryRef = useRef<number>(0);
+  const forceRefreshOnProbeRef = useRef<boolean>(false);
+  const recoverySeekRef = useRef<number>(0);
 
   useEffect(() => {
     setActiveEpisodeId(initialEpisodeId || '');
@@ -256,6 +266,10 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
     setCurrentTime(0);
     setBufferedEnd(0);
     setDuration(0);
+    setQualityLevels([]);
+    setSelectedQuality(-1);
+    setActiveAutoHeight(null);
+    setQualityMenuOpen(false);
     initialResumeDoneRef.current = false;
 
     if (isJellyfin) {
@@ -297,6 +311,10 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
         category: item.category,
       });
       if (activeEpisode?.id) params.set('episodeId', activeEpisode.id);
+      if (forceRefreshOnProbeRef.current) {
+        params.set('refresh', '1');
+        forceRefreshOnProbeRef.current = false;
+      }
 
       const headers: Record<string, string> = {};
       if (token) headers.Authorization = `Bearer ${token}`;
@@ -326,11 +344,15 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
       }
 
       if (!data) {
-        if (res.status >= 502 && attempt < 1 && !cancelled) {
-          await new Promise((r) => setTimeout(r, 700));
+        const isRateLimited =
+          res.status === 429 || /rate\s*exceeded|too\s*many\s*requests/i.test(rawText);
+        if ((isRateLimited || res.status >= 502) && attempt < 1 && !cancelled) {
+          await new Promise((r) => setTimeout(r, isRateLimited ? 1100 : 700));
           return runProbeAttempt(attempt + 1);
         }
-        const msg = `Streaming proxy returned an unexpected response (HTTP ${res.status}).`;
+        const msg = isRateLimited
+          ? 'Server rate limit reached. Wait a few seconds and click Retry.'
+          : `Streaming proxy returned an unexpected response (HTTP ${res.status}).`;
         setProbe({ status: 'error', error: msg });
         setMediaError(msg);
         return;
@@ -405,16 +427,131 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
 
     if (probe.format === 'hls') {
       if (Hls.isSupported()) {
+        hlsTransientRecoveryRef.current = 0;
         const hls = new Hls({
           enableWorker: true,
           lowLatencyMode: false,
-          backBufferLength: 60,
+          startFragPrefetch: true,
+          capLevelToPlayerSize: true,
+          abrEwmaDefaultEstimate: 800_000,
+          maxBufferLength: 16,
+          maxMaxBufferLength: 35,
+          maxBufferSize: 25 * 1000 * 1000,
+          backBufferLength: 25,
+          fragLoadPolicy: {
+            default: {
+              maxTimeToFirstByteMs: 12000,
+              maxLoadTimeMs: 30000,
+              timeoutRetry: { maxNumRetry: 3, retryDelayMs: 600, maxRetryDelayMs: 3000 },
+              errorRetry: {
+                maxNumRetry: 3,
+                retryDelayMs: 800,
+                maxRetryDelayMs: 4000,
+                backoff: 'exponential',
+              },
+            },
+          },
+          manifestLoadPolicy: {
+            default: {
+              maxTimeToFirstByteMs: 12000,
+              maxLoadTimeMs: 20000,
+              timeoutRetry: { maxNumRetry: 2, retryDelayMs: 700, maxRetryDelayMs: 3000 },
+              errorRetry: {
+                maxNumRetry: 2,
+                retryDelayMs: 900,
+                maxRetryDelayMs: 4000,
+                backoff: 'exponential',
+              },
+            },
+          },
         });
         hlsRef.current = hls;
         hls.loadSource(streamPlayUrl);
         hls.attachMedia(video);
+        hls.on(Hls.Events.MANIFEST_PARSED, (_event, data) => {
+          hlsAutoRecoveryRef.current = 0;
+          hlsTransientRecoveryRef.current = 0;
+          const seenLabels = new Set<string>();
+          const parsedLevels = data.levels
+            .map((lvl, index) => {
+              const h = Number(lvl.height || 0);
+              const br = Number(lvl.bitrate || 0);
+              const label = h > 0 ? `${h}p` : br > 0 ? `${Math.round(br / 1000)}k` : `Q${index + 1}`;
+              return { index, height: h, bitrate: br, label };
+            })
+            .sort((a, b) => b.height - a.height || b.bitrate - a.bitrate)
+            .filter((lvl) => {
+              if (seenLabels.has(lvl.label)) return false;
+              seenLabels.add(lvl.label);
+              return true;
+            });
+          setQualityLevels(parsedLevels);
+
+          const prefQ = (preferences.preferredQuality || 'auto').toLowerCase();
+          if (prefQ && prefQ !== 'auto') {
+            const matched = parsedLevels.find((l) => l.label.toLowerCase() === prefQ);
+            if (matched) {
+              hls.currentLevel = matched.index;
+              setSelectedQuality(matched.index);
+              return;
+            }
+          }
+          hls.currentLevel = -1;
+          setSelectedQuality(-1);
+        });
+        hls.on(Hls.Events.FRAG_BUFFERED, () => {
+          hlsTransientRecoveryRef.current = 0;
+          if (video.readyState >= 2) {
+            setBuffering(false);
+          }
+        });
+        hls.on(Hls.Events.LEVEL_SWITCHED, (_event, data) => {
+          const lvl = hls.levels?.[data.level];
+          setActiveAutoHeight(lvl?.height ? Number(lvl.height) : null);
+        });
         hls.on(Hls.Events.ERROR, (_event, data) => {
           if (data.fatal) {
+            if (data.type === Hls.ErrorTypes.MEDIA_ERROR && hlsTransientRecoveryRef.current < 1) {
+              hlsTransientRecoveryRef.current += 1;
+              hls.recoverMediaError();
+              return;
+            }
+
+            const httpCode = Number(data.response?.code || 0);
+            const isExpiredOrManifestError =
+              httpCode === 401 ||
+              httpCode === 403 ||
+              httpCode === 404 ||
+              httpCode === 415 ||
+              data.details === Hls.ErrorDetails.MANIFEST_PARSING_ERROR ||
+              data.details === Hls.ErrorDetails.MANIFEST_LOAD_ERROR ||
+              data.details === Hls.ErrorDetails.LEVEL_LOAD_ERROR;
+
+            if (
+              data.type === Hls.ErrorTypes.NETWORK_ERROR &&
+              !isExpiredOrManifestError &&
+              hlsTransientRecoveryRef.current < 2
+            ) {
+              hlsTransientRecoveryRef.current += 1;
+              setTimeout(() => {
+                hlsRef.current?.startLoad();
+              }, 900);
+              return;
+            }
+
+            const shouldRefresh =
+              data.type === Hls.ErrorTypes.NETWORK_ERROR || isExpiredOrManifestError;
+            if (shouldRefresh && hlsAutoRecoveryRef.current < 2) {
+              hlsAutoRecoveryRef.current += 1;
+              recoverySeekRef.current = video.currentTime || 0;
+              shouldAutoPlayOnLoadRef.current = !video.paused || isPlaying;
+              forceRefreshOnProbeRef.current = true;
+              setSeekNotice('Refreshing expired stream...');
+              hls.destroy();
+              hlsRef.current = null;
+              setProbeNonce((n) => n + 1);
+              return;
+            }
             setMediaError('HLS stream failed or is incompatible.');
             hls.destroy();
           }
@@ -442,15 +579,15 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
       hideControlsTimerRef.current = null;
     }
     setControlsVisible(true);
-    if (isPlaying && !speedMenuOpen && !isScrubbing) {
+    if (isPlaying && !speedMenuOpen && !qualityMenuOpen && !isScrubbing) {
       hideControlsTimerRef.current = setTimeout(() => {
         setControlsVisible(false);
       }, 2800);
     }
-  }, [isPlaying, speedMenuOpen, isScrubbing]);
+  }, [isPlaying, speedMenuOpen, qualityMenuOpen, isScrubbing]);
 
   useEffect(() => {
-    if (!isPlaying || speedMenuOpen || isScrubbing) {
+    if (!isPlaying || speedMenuOpen || qualityMenuOpen || isScrubbing) {
       if (hideControlsTimerRef.current) {
         clearTimeout(hideControlsTimerRef.current);
         hideControlsTimerRef.current = null;
@@ -462,7 +599,7 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
     return () => {
       if (hideControlsTimerRef.current) clearTimeout(hideControlsTimerRef.current);
     };
-  }, [isPlaying, speedMenuOpen, isScrubbing, scheduleHideControls]);
+  }, [isPlaying, speedMenuOpen, qualityMenuOpen, isScrubbing, scheduleHideControls]);
 
   const handleLoadedMetadata = () => {
     const v = videoRef.current;
@@ -472,6 +609,13 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
     }
     v.playbackRate = playbackRate;
     setBuffering(false);
+
+    if (recoverySeekRef.current > 2 && Number.isFinite(v.duration) && recoverySeekRef.current < v.duration) {
+      v.currentTime = recoverySeekRef.current;
+      setCurrentTime(recoverySeekRef.current);
+      recoverySeekRef.current = 0;
+      setSeekNotice(null);
+    }
 
     if (shouldAutoPlayOnLoadRef.current) {
       shouldAutoPlayOnLoadRef.current = false;
@@ -1028,8 +1172,9 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
                   onDragStart={(e) => e.preventDefault()}
                   onContextMenu={(e) => e.preventDefault()}
                   onClick={() => {
-                    if (speedMenuOpen) {
+                    if (speedMenuOpen || qualityMenuOpen) {
                       setSpeedMenuOpen(false);
+                      setQualityMenuOpen(false);
                       return;
                     }
                     if (!controlsVisible) {
@@ -1039,6 +1184,7 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
                     }
                   }}
                   onLoadedMetadata={handleLoadedMetadata}
+                  onLoadedData={() => setBuffering(false)}
                   onDurationChange={() => {
                     const v = videoRef.current;
                     if (v && Number.isFinite(v.duration) && v.duration > 0) {
@@ -1090,6 +1236,15 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
                   }}
                   onError={() => {
                     setBuffering(false);
+                    if (hlsAutoRecoveryRef.current < 1 && probe?.format !== 'embed') {
+                      hlsAutoRecoveryRef.current += 1;
+                      recoverySeekRef.current = videoRef.current?.currentTime || 0;
+                      shouldAutoPlayOnLoadRef.current = isPlaying;
+                      forceRefreshOnProbeRef.current = true;
+                      setSeekNotice('Refreshing expired stream...');
+                      setProbeNonce((n) => n + 1);
+                      return;
+                    }
                     const errCode = videoRef.current?.error?.code;
                     if (probe?.format === 'mkv' && errCode === 4) {
                       setMediaError(
@@ -1182,7 +1337,7 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
                   onClick={(e) => e.stopPropagation()}
                   onPointerDown={scheduleHideControls}
                   className={`absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/90 via-black/55 to-transparent pt-8 pb-2 px-3 sm:px-4 transition-opacity duration-200 ${
-                    controlsVisible || !isPlaying || speedMenuOpen
+                    controlsVisible || !isPlaying || speedMenuOpen || qualityMenuOpen
                       ? 'opacity-100'
                       : 'opacity-0 pointer-events-none'
                   }`}
@@ -1315,9 +1470,70 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
                     </div>
 
                     <div className="flex items-center gap-1 shrink-0 relative">
+                      {probe?.format === 'hls' && qualityLevels.length > 0 && (
+                        <div className="relative">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setQualityMenuOpen((o) => !o);
+                              setSpeedMenuOpen(false);
+                            }}
+                            className="h-8 px-2.5 rounded-lg text-xs font-mono-tabular text-neutral-200 hover:text-white hover:bg-white/10 transition-colors whitespace-nowrap"
+                            aria-label="Video quality"
+                          >
+                            {selectedQuality === -1
+                              ? activeAutoHeight
+                                ? `Auto (${activeAutoHeight}p)`
+                                : 'Auto'
+                              : qualityLevels.find((q) => q.index === selectedQuality)?.label || 'Quality'}
+                          </button>
+
+                          {qualityMenuOpen && (
+                            <div className="absolute right-0 bottom-10 z-30 bg-black border border-neutral-800 rounded-xl py-1 shadow-xl min-w-[116px]">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setSelectedQuality(-1);
+                                  if (hlsRef.current) hlsRef.current.currentLevel = -1;
+                                  setQualityMenuOpen(false);
+                                }}
+                                className={`w-full px-3 py-1.5 text-left text-xs font-mono-tabular transition-colors ${
+                                  selectedQuality === -1
+                                    ? 'bg-white text-black font-medium'
+                                    : 'text-neutral-300 hover:bg-neutral-900 hover:text-white'
+                                }`}
+                              >
+                                Auto{activeAutoHeight ? ` (${activeAutoHeight}p)` : ''}
+                              </button>
+                              {qualityLevels.map((lvl) => (
+                                <button
+                                  key={lvl.index}
+                                  type="button"
+                                  onClick={() => {
+                                    setSelectedQuality(lvl.index);
+                                    if (hlsRef.current) hlsRef.current.currentLevel = lvl.index;
+                                    setQualityMenuOpen(false);
+                                  }}
+                                  className={`w-full px-3 py-1.5 text-left text-xs font-mono-tabular transition-colors ${
+                                    selectedQuality === lvl.index
+                                      ? 'bg-white text-black font-medium'
+                                      : 'text-neutral-300 hover:bg-neutral-900 hover:text-white'
+                                  }`}
+                                >
+                                  {lvl.label}
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      )}
+
                       <button
                         type="button"
-                        onClick={() => setSpeedMenuOpen((o) => !o)}
+                        onClick={() => {
+                          setSpeedMenuOpen((o) => !o);
+                          setQualityMenuOpen(false);
+                        }}
                         className="h-8 px-2.5 rounded-lg text-xs font-mono-tabular text-neutral-200 hover:text-white hover:bg-white/10 transition-colors whitespace-nowrap"
                         aria-label="Playback speed"
                       >

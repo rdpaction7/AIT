@@ -1,4 +1,5 @@
 import { auth } from '../lib/firebase';
+import { fetchWith429Retry, safeParseJsonResponse } from '../lib/safeJson';
 import type {
   OmdbApiConfig,
   OmdbEpisodePreview,
@@ -59,7 +60,7 @@ export async function searchOmdb(
       ? 'movie'
       : '';
 
-  const res = await fetch('/api/omdb/search', {
+  const res = await fetchWith429Retry('/api/omdb/search', {
     method: 'POST',
     headers,
     body: JSON.stringify({
@@ -68,7 +69,10 @@ export async function searchOmdb(
     }),
   });
 
-  const data = (await res.json()) as { results?: OmdbSearchResult[]; error?: string };
+  const data = await safeParseJsonResponse<{ results?: OmdbSearchResult[]; error?: string }>(
+    res,
+    'OMDb search failed.'
+  );
   if (!res.ok) {
     throw new Error(data.error || 'OMDb search failed.');
   }
@@ -91,7 +95,7 @@ export async function fetchOmdbDetails(params: {
       ? 'movie'
       : '';
 
-  const res = await fetch('/api/omdb/details', {
+  const res = await fetchWith429Retry('/api/omdb/details', {
     method: 'POST',
     headers,
     body: JSON.stringify({
@@ -101,7 +105,10 @@ export async function fetchOmdbDetails(params: {
     }),
   });
 
-  const data = (await res.json()) as OmdbMediaDetails & { error?: string };
+  const data = await safeParseJsonResponse<OmdbMediaDetails & { error?: string }>(
+    res,
+    'Failed to fetch OMDb details.'
+  );
   if (!res.ok) {
     throw new Error(data.error || 'Failed to fetch OMDb details.');
   }
@@ -116,7 +123,7 @@ export async function fetchOmdbSeasonEpisodes(
   seasonNumber: number
 ): Promise<OmdbEpisodePreview[]> {
   const headers = await getAdminAuthHeaders();
-  const res = await fetch('/api/omdb/season', {
+  const res = await fetchWith429Retry('/api/omdb/season', {
     method: 'POST',
     headers,
     body: JSON.stringify({
@@ -125,7 +132,10 @@ export async function fetchOmdbSeasonEpisodes(
     }),
   });
 
-  const data = (await res.json()) as { episodes?: OmdbEpisodePreview[]; error?: string };
+  const data = await safeParseJsonResponse<{ episodes?: OmdbEpisodePreview[]; error?: string }>(
+    res,
+    'Failed to fetch OMDb season episodes.'
+  );
   if (!res.ok) {
     throw new Error(data.error || 'Failed to fetch OMDb season episodes.');
   }
