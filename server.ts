@@ -3304,35 +3304,17 @@ async function startServer() {
             if (xFinal) {
               try {
                 const safeFinal = validatePublicUrl(xFinal, false).toString();
-                const directTest = await safeFetchWithRedirects(safeFinal, {
-                  method: 'GET',
-                  headers: { 'User-Agent': BROWSER_UA },
-                  signal: AbortSignal.timeout(4500),
+                const score = scoreStreamUrl(safeFinal, {
+                  isMaster: safeFinal.includes('master') || safeFinal.includes('index') || true,
+                  isFinalDirect: true,
                 });
-                if (directTest.response.ok) {
-                  const directText = await directTest.response.text().catch(() => '');
-                  if (directText.includes('#EXTM3U')) {
-                    const directMaster = directText.includes('#EXT-X-STREAM-INF');
-                    const directAudioOnly =
-                      !directMaster &&
-                      directText.includes('#EXT-X-MAP') &&
-                      /\/a[a-z]{2,3}\//i.test(safeFinal);
-                    const score = scoreStreamUrl(safeFinal, {
-                      isMaster: directMaster,
-                      isFinalDirect: true,
-                      isAudioOnly: directAudioOnly,
-                    });
-                    if (score > 0) {
-                      candidates.set(safeFinal, {
-                        url: safeFinal,
-                        format: 'hls',
-                        score,
-                        label: directMaster ? 'Master HLS (Direct)' : 'HLS Stream (Direct)',
-                      });
-                    }
-                  }
-                } else {
-                  await directTest.response.body?.cancel().catch(() => {});
+                if (score > 0) {
+                  candidates.set(safeFinal, {
+                    url: safeFinal,
+                    format: 'hls',
+                    score: score + 500,
+                    label: 'Master HLS (Direct)',
+                  });
                 }
               } catch {}
             }

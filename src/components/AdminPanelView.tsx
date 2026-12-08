@@ -667,35 +667,56 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
     return () => clearTimeout(timer);
   }, [tmdbInput]);
 
-  // Automatically extract stream in background whenever a Universal URL is entered in Direct mode
-  useEffect(() => {
-    if (sourceType !== 'direct') {
-      setBgExtractNote('');
-      return;
-    }
-    const clean = sourceUrlInput.trim();
-    if (!clean || !isValidHttpUrl(clean) || isDirectStreamFileUrl(clean)) {
-      setBgExtractNote('');
-      return;
-    }
-    const timer = setTimeout(() => {
-      void triggerBackgroundExtraction(clean);
-    }, 350);
-    return () => clearTimeout(timer);
-  }, [sourceType, sourceUrlInput]);
+  // Manual publish & manual force extract mode (automatic background extraction removed)
 
-  const publishCurrentMedia = async (isAutoTrigger: boolean) => {
+  const startEditItem = async (item: MediaItem) => {
+    setErrorMsg(null);
+    setEditingId(item.id);
+    setTitle(item.title);
+    setDescription(item.description);
+    setCategory(item.category);
+    setGenresText(item.genres.join(', '));
+    setReleaseYear(item.releaseYear ? String(item.releaseYear) : '');
+    setThumbnailUrl(item.thumbnailUrl);
+    const activeMode: MediaSourceType = item.sourceType === 'embed' ? 'embed' : 'direct';
+    setSourceType(activeMode);
+    setDurationSeconds(item.durationSeconds ? String(item.durationSeconds) : '');
+    setAuthorOrCreator(item.authorOrCreator);
+    setImdbId(item.imdbId || '');
+    setTmdbId(item.tmdbId ?? null);
+    setTmdbMediaType(item.tmdbMediaType ?? '');
+    setTmdbInput(item.tmdbId ? String(item.tmdbId) : '');
+    lastAutoFetchedTmdbRef.current = item.tmdbId
+      ? `${item.tmdbMediaType || 'auto'}:${item.tmdbId}`
+      : '';
+    setFeatured(item.featured);
+    setSection('content');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+
+    try {
+      const secret = await fetchMediaSourceSecret(item.id);
+      if (activeMode === 'embed') {
+        setSourceUrlInput(secret?.embedUrl || '');
+      } else {
+        setSourceUrlInput(secret?.universalUrl || secret?.mediaUrl || '');
+      }
+      setSubtitleUrl(secret?.subtitleUrl || '');
+      setExternalSourceId(secret?.externalSourceId || '');
+    } catch {
+      setSourceUrlInput('');
+      setSubtitleUrl('');
+      setExternalSourceId('');
+    }
+  };
+
+  const publishMediaItem = async () => {
     const cleanUrl = sourceUrlInput.trim();
     if (!title.trim() || !tmdbId) {
-      if (!isAutoTrigger) {
-        setErrorMsg('Enter a valid TMDB ID so metadata is fetched before publishing.');
-      }
+      setErrorMsg('Enter a valid TMDB ID so metadata is fetched before publishing.');
       return;
     }
     if (!cleanUrl || !isValidHttpUrl(cleanUrl)) {
-      if (!isAutoTrigger) {
-        setErrorMsg('Provide a valid http:// or https:// URL.');
-      }
+      setErrorMsg('Provide a valid http:// or https:// URL.');
       return;
     }
 
@@ -741,131 +762,30 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
     setBusy(true);
     setErrorMsg(null);
     try {
-      const savedId = await saveMediaItem(snapshotPayload, user.uid);
+      await saveMediaItem(snapshotPayload, user.uid);
       if (parsedGenres.length > 0) {
         await syncGenreCategories(parsedGenres, category, categories).catch(() => {});
       }
       await onRefreshData();
       void refreshStreamStatuses();
 
-      if (cleanUniversal && !cleanDirect) {
-        setStatusMsg(
-          `"${snapshotPayload.title}" published! Extracting stream in background...`
-        );
-        void triggerBackgroundExtraction(cleanUniversal).then(async (extractedStream) => {
-          if (!extractedStream) {
-            setStatusMsg(
-              `"${snapshotPayload.title}" published (auto-extracts on playback).`
-            );
-            void refreshStreamStatuses();
-            return;
-          }
-          try {
-            await saveMediaItem(
-              {
-                ...snapshotPayload,
-                id: savedId,
-                mediaUrl: extractedStream,
-              },
-              user.uid
-            );
-            await onRefreshData();
-            void refreshStreamStatuses();
-            setStatusMsg(`"${snapshotPayload.title}" published & stream extracted in background!`);
-          } catch {
-            // Cache on server already holds extractedStream; playback works regardless
-            void refreshStreamStatuses();
-          }
-        });
-      } else {
-        setStatusMsg(
-          wasEditing
-            ? `"${snapshotPayload.title}" updated and stream token sealed.`
-            : `"${snapshotPayload.title}" published to catalog!`
-        );
-      }
-
+      setStatusMsg(
+        wasEditing
+          ? `"${snapshotPayload.title}" updated successfully.`
+          : `"${snapshotPayload.title}" published to catalog!`
+      );
       resetContentForm();
     } catch (err) {
-      if (isAutoTrigger) {
-        lastAutoPublishedKeyRef.current = '';
-      }
       setErrorMsg(extractReadableError(err, 'Failed to save media item.'));
     } finally {
       setBusy(false);
     }
   };
 
-  // Zero-click auto-publish once both TMDB ID metadata and a valid URL are present
-  useEffect(() => {
-    if (section !== 'content' || editingId || busy || tmdbBusy) return;
-    if (!title.trim() || !tmdbId) return;
-
-    const parsedInput = parseTmdbCodeInput(tmdbInput) || parseUniversalUrlTmdb(tmdbInput);
-    if (!parsedInput?.tmdbId || parsedInput.tmdbId !== tmdbId) return;
-
-    const cleanUrl = sourceUrlInput.trim();
-    if (!isValidHttpUrl(cleanUrl)) return;
-
-    const publishKey = `${tmdbId}|${sourceType}|${cleanUrl}`;
-    if (lastAutoPublishedKeyRef.current === publishKey) return;
-
-    const timer = setTimeout(() => {
-      lastAutoPublishedKeyRef.current = publishKey;
-      void publishCurrentMedia(true);
-    }, 700);
-
-    return () => clearTimeout(timer);
-  }, [section, editingId, busy, tmdbBusy, title, tmdbId, tmdbInput, sourceType, sourceUrlInput]);
-
-  const startEditItem = async (item: MediaItem) => {
-    setErrorMsg(null);
-    setEditingId(item.id);
-    setTitle(item.title);
-    setDescription(item.description);
-    setCategory(item.category);
-    setGenresText(item.genres.join(', '));
-    setReleaseYear(item.releaseYear ? String(item.releaseYear) : '');
-    setThumbnailUrl(item.thumbnailUrl);
-    const activeMode: MediaSourceType = item.sourceType === 'embed' ? 'embed' : 'direct';
-    setSourceType(activeMode);
-    setDurationSeconds(item.durationSeconds ? String(item.durationSeconds) : '');
-    setAuthorOrCreator(item.authorOrCreator);
-    setImdbId(item.imdbId || '');
-    setTmdbId(item.tmdbId ?? null);
-    setTmdbMediaType(item.tmdbMediaType ?? '');
-    setTmdbInput(item.tmdbId ? String(item.tmdbId) : '');
-    lastAutoFetchedTmdbRef.current = item.tmdbId
-      ? `${item.tmdbMediaType || 'auto'}:${item.tmdbId}`
-      : '';
-    setFeatured(item.featured);
-    setSection('content');
-    window.scrollTo({ top: 0, behavior: 'smooth' });
-
-    try {
-      const secret = await fetchMediaSourceSecret(item.id);
-      if (activeMode === 'embed') {
-        setSourceUrlInput(secret?.embedUrl || '');
-      } else {
-        setSourceUrlInput(secret?.universalUrl || secret?.mediaUrl || '');
-      }
-      setSubtitleUrl(secret?.subtitleUrl || '');
-      setExternalSourceId(secret?.externalSourceId || '');
-    } catch {
-      setSourceUrlInput('');
-      setSubtitleUrl('');
-      setExternalSourceId('');
-    }
-  };
-
   const handleSaveMedia = async (e: React.FormEvent) => {
     e.preventDefault();
     if (busy) return;
-    const cleanUrl = sourceUrlInput.trim();
-    if (tmdbId && isValidHttpUrl(cleanUrl)) {
-      lastAutoPublishedKeyRef.current = `${tmdbId}|${sourceType}|${cleanUrl}`;
-    }
-    await publishCurrentMedia(false);
+    await publishMediaItem();
   };
 
   const openEpisodesManager = async (item: MediaItem) => {
@@ -1172,7 +1092,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                   </span>
                 )}
               </div>
-              <div className="flex flex-col sm:flex-row gap-2">
+              <div className="space-y-2">
                 <input
                   type="text"
                   inputMode="url"
@@ -1196,21 +1116,21 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                       ? 'https://...'
                       : 'https://sleepy.lat/m/3-idiots-20453/w'
                   }
-                  className="flex-1 min-w-0 h-11 px-3.5 rounded-xl bg-black border border-neutral-800 text-sm text-white focus:outline-none focus:border-neutral-500"
+                  className="w-full h-11 px-3.5 rounded-xl bg-black border border-neutral-800 text-sm text-white focus:outline-none focus:border-neutral-500"
                 />
                 <button
                   type="button"
                   disabled={!sourceUrlInput.trim() || Boolean(bgExtractingUrl)}
                   onClick={handleForceExtractFormUrl}
-                  className="h-11 px-4 rounded-xl border border-neutral-700 bg-neutral-900 hover:bg-neutral-800 text-xs font-medium text-amber-400 hover:text-amber-300 flex items-center justify-center gap-1.5 disabled:opacity-40 transition-colors shrink-0"
-                  title="Force a fresh stream extraction immediately"
+                  className="w-full h-11 rounded-xl border border-neutral-700 bg-neutral-900 hover:bg-neutral-800 text-xs font-medium text-white flex items-center justify-center gap-1.5 disabled:opacity-40 transition-colors"
+                  title="Extract stream immediately"
                 >
                   {bgExtractingUrl ? (
                     <RefreshCw className="w-3.5 h-3.5 animate-spin" />
                   ) : (
-                    <Zap className="w-3.5 h-3.5" />
+                    <Zap className="w-3.5 h-3.5 text-amber-400" />
                   )}
-                  <span>{bgExtractingUrl ? 'Extracting...' : 'Force Extract'}</span>
+                  <span>{bgExtractingUrl ? 'Extracting...' : 'Extract'}</span>
                 </button>
               </div>
             </div>
@@ -1503,11 +1423,6 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                       <div className="flex items-center justify-between gap-3">
                         <div className="min-w-0">
                           <div className="text-sm font-medium text-white truncate">{item.title}</div>
-                          <div className="text-xs text-neutral-500">
-                            {categoryLabel(item.category)}
-                            {item.imdbId ? ` · ${item.imdbId}` : ''}
-                            {item.featured ? ' · Featured' : ''}
-                          </div>
                         </div>
                         <div className="flex items-center gap-1.5 shrink-0">
                           <button
