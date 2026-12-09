@@ -167,6 +167,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
   const [bgExtractNote, setBgExtractNote] = useState<string>('');
   const [extractedStreamUrl, setExtractedStreamUrl] = useState<string>('');
   const [lastExtractError, setLastExtractError] = useState<string | null>(null);
+  const lastExtractErrorRef = useRef<string | null>(null);
   const sourceUrlInputRef = useRef<string>('');
   sourceUrlInputRef.current = sourceUrlInput;
 
@@ -357,6 +358,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
     const inFlight = bgExtractPromisesRef.current.get(cleanUrl);
     if (inFlight && !force) return inFlight;
 
+    lastExtractErrorRef.current = null;
     setLastExtractError(null);
     setBgExtractingUrl(cleanUrl);
     setBgExtractNote(force ? 'Extracting stream...' : 'Auto-extracting stream in background...');
@@ -400,6 +402,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
               setOmdbInput((prev: string) => (prev.trim() ? prev : derivedTitle));
             }
             setBgExtractNote('Stream extracted & added.');
+            lastExtractErrorRef.current = null;
             setLastExtractError(null);
           }
           return data.streamUrl;
@@ -407,6 +410,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
         const errMessage =
           data?.error ||
           'No stream (.m3u8 or video file) could be extracted from this URL.';
+        lastExtractErrorRef.current = errMessage;
         if (stillCurrent) {
           setLastExtractError(errMessage);
           setBgExtractNote(force ? errMessage : 'Auto-resolves on playback.');
@@ -415,6 +419,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
       } catch (err) {
         const errMessage =
           err instanceof Error ? err.message : 'Stream extraction failed.';
+        lastExtractErrorRef.current = errMessage;
         if (sourceUrlInputRef.current.trim() === cleanUrl) {
           setLastExtractError(errMessage);
           setBgExtractNote(force ? errMessage : 'Auto-resolves on playback.');
@@ -445,7 +450,8 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
     } else {
       setStatusMsg(null);
       setErrorMsg(
-        lastExtractError ||
+        lastExtractErrorRef.current ||
+          lastExtractError ||
           'No stream (.m3u8 or video file) could be extracted from this URL.'
       );
     }
