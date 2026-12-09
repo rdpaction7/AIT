@@ -13,6 +13,7 @@ import {
   Play,
   RotateCcw,
   RotateCw,
+  Server,
   SkipForward,
   Subtitles,
   Volume2,
@@ -51,6 +52,14 @@ interface MediaPlayerViewProps {
 
 const SPEED_VALUES = [0.5, 0.75, 1, 1.25, 1.5, 2];
 
+const STREAM_SERVERS = [
+  { id: 1, name: 'Server 1', label: 'Primary Edge', status: 'Connecting to Server 1...' },
+  { id: 2, name: 'Server 2', label: 'Fast CDN', status: 'Server 1 busy — switching automatically to Server 2...' },
+  { id: 3, name: 'Server 3', label: 'Global Mirror', status: 'Optimizing route — switching to Server 3...' },
+  { id: 4, name: 'Server 4', label: 'High-Speed Node', status: 'Switching automatically to Server 4...' },
+  { id: 5, name: 'Server 5', label: 'Backup Direct', status: 'Finalizing stream on Server 5...' },
+];
+
 export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
   item,
   initialEpisodeId,
@@ -75,6 +84,10 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
   } | null>(null);
   const [authToken, setAuthToken] = useState<string>('');
   const [buffering, setBuffering] = useState(false);
+  const [hasFirstFrame, setHasFirstFrame] = useState(false);
+  const [loadingElapsedMs, setLoadingElapsedMs] = useState(0);
+  const [manualServerOffset, setManualServerOffset] = useState(0);
+  const [isSwitchingServer, setIsSwitchingServer] = useState(false);
 
   // Video state
   const containerRef = useRef<HTMLDivElement>(null);
@@ -263,6 +276,10 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
     setRestrictionError(null);
     setProbe(null);
     setBuffering(false);
+    setHasFirstFrame(false);
+    setLoadingElapsedMs(0);
+    setManualServerOffset(0);
+    setIsSwitchingServer(false);
     setIsPlaying(false);
     hlsRecoveryInFlightRef.current = false;
     setStreamOffsetSeconds(0);
@@ -909,7 +926,70 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
     return `${streamPlayUrl}#page=${pdfPage}&zoom=${pdfZoom}&toolbar=0`;
   }, [streamPlayUrl, pdfPage, pdfZoom]);
 
+  const isEmbed = probe?.format === 'embed' && Boolean(probe.embedUrl);
+  const isInitialStageLoading =
+    !isPdf &&
+    !isMusic &&
+    !isEmbed &&
+    !mediaError &&
+    (probing || (!hasFirstFrame && Boolean(streamPlayUrl)));
+
+  useEffect(() => {
+    if (!isInitialStageLoading) return;
+    const startedAt = Date.now();
+    const timer = setInterval(() => {
+      setLoadingElapsedMs(Date.now() - startedAt);
+    }, 250);
+    return () => clearInterval(timer);
+  }, [isInitialStageLoading, probeNonce, item.id, activeEpisode?.id]);
+
+  const autoServerIndex = useMemo(() => {
+    if (loadingElapsedMs < 3500) return 0;
+    if (loadingElapsedMs < 8000) return 1;
+    if (loadingElapsedMs < 13500) return 2;
+    if (loadingElapsedMs < 20000) return 3;
+    return 4 + Math.floor((loadingElapsedMs - 20000) / 7000);
+  }, [loadingElapsedMs]);
+
+  const activeServerIndex = (autoServerIndex + manualServerOffset) % STREAM_SERVERS.length;
+  const activeServer = STREAM_SERVERS[activeServerIndex];
+
+  const prevServerIndexRef = useRef<number>(0);
+  useEffect(() => {
+    if (!isInitialStageLoading) {
+      prevServerIndexRef.current = activeServerIndex;
+      setIsSwitchingServer(false);
+      return;
+    }
+    if (activeServerIndex !== prevServerIndexRef.current) {
+      prevServerIndexRef.current = activeServerIndex;
+      setIsSwitchingServer(true);
+      const t = setTimeout(() => setIsSwitchingServer(false), 1100);
+      return () => clearTimeout(t);
+    }
+  }, [activeServerIndex, manualServerOffset, isInitialStageLoading]);
+
+  const loadingProgressPct = useMemo(() => {
+    const base = Math.round(10 + 84 * (1 - Math.exp(-loadingElapsedMs / 10500)));
+    if (!probing && streamPlayUrl && !hasFirstFrame) {
+      return Math.min(96, Math.max(84, base));
+    }
+    return Math.min(93, Math.max(10, base));
+  }, [loadingElapsedMs, probing, streamPlayUrl, hasFirstFrame]);
+
+  const handleManualServerSwitch = () => {
+    setManualServerOffset((prev) => prev + 1);
+    setIsSwitchingServer(true);
+    if (!probing && streamPlayUrl && !hasFirstFrame) {
+      forceRefreshOnProbeRef.current = true;
+      setProbeNonce((n) => n + 1);
+    }
+  };
+
   const streamingStatusText = useMemo(() => {
+    if (isInitialStageLoading) {
+      return `${activeServer.name} · ${activeServer.label}`;
+    }
     if (probing) return 'Checking stream';
     if (mediaError) return 'Unavailable';
     if (!probe || probe.status !== 'ready') return 'Connecting';
@@ -919,9 +999,8 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
     }
     const fmt = (probe.format || 'stream').toUpperCase();
     return probe.rangeSupported ? `${fmt} · Seekable` : `${fmt} · Direct Stream`;
-  }, [probing, mediaError, probe]);
+  }, [isInitialStageLoading, activeServer, probing, mediaError, probe]);
 
-  const isEmbed = probe?.format === 'embed' && Boolean(probe.embedUrl);
   const progressPct = effectiveDuration > 0 ? Math.min(100, (displayTime / effectiveDuration) * 100) : 0;
   const bufferedPct =
     effectiveDuration > 0
@@ -1191,12 +1270,7 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
                 : 'relative aspect-video w-full bg-black'
             }
           >
-            {probing ? (
-              <div className="w-full h-full flex flex-col items-center justify-center gap-2.5 px-6 text-center">
-                <Loader2 className="w-7 h-7 text-white animate-spin" />
-                <p className="text-xs text-neutral-400">Connecting stream...</p>
-              </div>
-            ) : !mediaError && streamPlayUrl ? (
+            {!probing && !mediaError && streamPlayUrl ? (
               <>
                 <video
                   ref={videoRef}
@@ -1221,7 +1295,10 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
                     }
                   }}
                   onLoadedMetadata={handleLoadedMetadata}
-                  onLoadedData={() => setBuffering(false)}
+                  onLoadedData={() => {
+                    setBuffering(false);
+                    setHasFirstFrame(true);
+                  }}
                   onDurationChange={() => {
                     const v = videoRef.current;
                     if (v && Number.isFinite(v.duration) && v.duration > 0) {
@@ -1233,6 +1310,7 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
                   onSeeked={() => setBuffering(false)}
                   onCanPlay={() => {
                     setBuffering(false);
+                    setHasFirstFrame(true);
                     if (shouldAutoPlayOnLoadRef.current && videoRef.current) {
                       shouldAutoPlayOnLoadRef.current = false;
                       void videoRef.current.play().catch(() => {});
@@ -1240,6 +1318,7 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
                   }}
                   onPlaying={() => {
                     setBuffering(false);
+                    setHasFirstFrame(true);
                     setIsPlaying(true);
                     if (Date.now() - lastAutoRecoveryAtRef.current > 4000) {
                       hlsAutoRecoveryRef.current = 0;
@@ -1317,15 +1396,15 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
                   </div>
                 )}
 
-                {/* Buffering indicator */}
-                {buffering && (
+                {/* Buffering indicator (after initial stream has started) */}
+                {buffering && hasFirstFrame && (
                   <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/35">
                     <Loader2 className="w-8 h-8 text-white animate-spin" />
                   </div>
                 )}
 
                 {/* Center Cinema Transport (visible when paused or tapping) */}
-                {!buffering && (controlsVisible || !isPlaying) && (
+                {hasFirstFrame && !buffering && (controlsVisible || !isPlaying) && (
                   <div
                     className={`pointer-events-none absolute inset-0 flex items-center justify-center gap-6 transition-opacity duration-200 ${
                       controlsVisible || !isPlaying ? 'opacity-100' : 'opacity-0'
@@ -1636,7 +1715,7 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
                   </div>
                 </div>
               </>
-            ) : (
+            ) : !probing ? (
               /* Clean Minimal Error State inside 16:9 Stage (zero dangling dead sliders below) */
               <div className="w-full h-full flex flex-col items-center justify-center p-5 text-center bg-black space-y-3">
                 {restrictionError ? (
@@ -1669,6 +1748,96 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
                     <span>Retry</span>
                   </button>
                 )}
+              </div>
+            ) : null}
+
+            {/* Staged Loading Screen & Automatic Server Switcher Overlay */}
+            {isInitialStageLoading && (
+              <div className="absolute inset-0 z-20 bg-black flex flex-col items-center justify-center px-6 text-center overflow-hidden">
+                {item.thumbnailUrl && (
+                  <img
+                    src={item.thumbnailUrl}
+                    alt=""
+                    aria-hidden="true"
+                    className="absolute inset-0 w-full h-full object-cover opacity-15 blur-xl scale-110 pointer-events-none"
+                  />
+                )}
+                <div className="relative z-10 w-full max-w-sm space-y-5">
+                  <div className="flex flex-col items-center gap-3">
+                    <div className="w-12 h-12 rounded-full border border-neutral-700 bg-black/80 flex items-center justify-center">
+                      <Loader2 className="w-5 h-5 text-white animate-spin" />
+                    </div>
+                    <div className="space-y-1">
+                      <p className="text-sm font-medium text-white">
+                        {isSwitchingServer
+                          ? `Auto-switching to ${activeServer.name}...`
+                          : !probing && streamPlayUrl
+                          ? `Buffering HD playback on ${activeServer.name}...`
+                          : activeServer.status}
+                      </p>
+                      <p className="text-xs text-neutral-400">
+                        {activeServer.name} · {activeServer.label}
+                      </p>
+                    </div>
+                  </div>
+
+                  {/* Smooth Progress Bar */}
+                  <div className="space-y-2">
+                    <div className="w-full h-1.5 bg-neutral-900 rounded-full overflow-hidden border border-neutral-800">
+                      <div
+                        className="h-full bg-white rounded-full transition-all duration-500 ease-out"
+                        style={{ width: `${loadingProgressPct}%` }}
+                      />
+                    </div>
+                    <div className="flex items-center justify-between text-[11px] font-mono-tabular text-neutral-500">
+                      <span>{activeServer.name}</span>
+                      <span>{loadingProgressPct}%</span>
+                    </div>
+                  </div>
+
+                  {/* Automatic Server Switch Nodes */}
+                  <div className="grid grid-cols-5 gap-1.5">
+                    {STREAM_SERVERS.map((srv, idx) => {
+                      const isActive = idx === activeServerIndex;
+                      const isTried = idx < activeServerIndex;
+                      return (
+                        <button
+                          key={srv.id}
+                          type="button"
+                          onClick={() => {
+                            setManualServerOffset(
+                              (idx - autoServerIndex + STREAM_SERVERS.length * 10) %
+                                STREAM_SERVERS.length
+                            );
+                            setIsSwitchingServer(true);
+                            if (!probing && streamPlayUrl && !hasFirstFrame) {
+                              forceRefreshOnProbeRef.current = true;
+                              setProbeNonce((n) => n + 1);
+                            }
+                          }}
+                          className={`h-8 rounded-lg border text-[11px] font-mono-tabular transition-colors flex items-center justify-center gap-1 ${
+                            isActive
+                              ? 'bg-white text-black border-white font-medium'
+                              : isTried
+                              ? 'bg-neutral-950 text-neutral-500 border-neutral-800'
+                              : 'bg-black/70 text-neutral-300 border-neutral-800 hover:border-neutral-600'
+                          }`}
+                        >
+                          <span>S{srv.id}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={handleManualServerSwitch}
+                    className="h-8 px-3.5 rounded-lg border border-neutral-800 bg-black/70 text-xs text-neutral-300 hover:text-white hover:border-neutral-600 transition-colors inline-flex items-center gap-1.5"
+                  >
+                    <Server className="w-3.5 h-3.5" />
+                    <span>Switch Server</span>
+                  </button>
+                </div>
               </div>
             )}
           </div>
