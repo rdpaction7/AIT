@@ -1,4 +1,4 @@
-import popularCatalog1000 from '../data/popularCatalog1000.json';
+import popularCatalog3000 from '../data/popularCatalog3000.json';
 import {
   batchSaveMediaItems,
   deleteMediaItem,
@@ -13,6 +13,7 @@ export interface RequestedUniversalMovie {
   tmdbId: number;
   universalUrl: string;
   mediaUrl: string;
+  extractedAt?: number;
   fallback: {
     title: string;
     description: string;
@@ -44,14 +45,16 @@ interface RawCatalogMovieEntry {
   genres: string[];
   universalUrl: string;
   mediaUrl?: string;
+  extractedAt?: number;
 }
 
 export const REQUESTED_UNIVERSAL_MOVIES: RequestedUniversalMovie[] = (
-  popularCatalog1000 as RawCatalogMovieEntry[]
+  popularCatalog3000 as RawCatalogMovieEntry[]
 ).map((m) => ({
   tmdbId: m.tmdbId,
   universalUrl: m.universalUrl,
   mediaUrl: m.mediaUrl || '',
+  extractedAt: typeof m.extractedAt === 'number' ? m.extractedAt : undefined,
   fallback: {
     title: m.title,
     description: m.description,
@@ -135,21 +138,59 @@ export async function ensureRequestedUniversalMovies(
   const firestoreItems = catalog.filter((item) => !item.isJellyfin && !item.id.startsWith('jf_'));
   let secretsMap: Record<string, MediaSourceSecret> = {};
   try {
-    secretsMap = await fetchAllMediaSourcesAdmin(1500);
+    secretsMap = await fetchAllMediaSourcesAdmin(4000);
   } catch {
     secretsMap = {};
   }
 
   // 1. Remove duplicate movies in Firestore catalog while keeping the highest-quality canonical doc
   const clusters: MediaItem[][] = [];
+  const clusterByImdb = new Map<string, MediaItem[]>();
+  const clusterByTmdb = new Map<number, MediaItem[]>();
+  const clusterByUniv = new Map<string, MediaItem[]>();
+  const clusterByTitle = new Map<string, MediaItem[][]>();
+
   for (const item of firestoreItems) {
-    const matchedCluster = clusters.find((cluster) =>
-      cluster.some((member) => areLikelyDuplicates(member, item, secretsMap))
-    );
+    if (item.isJellyfin || item.id.startsWith('jf_')) {
+      clusters.push([item]);
+      continue;
+    }
+
+    const imdbKey = (item.imdbId || '').trim().toLowerCase();
+    const tmdbKey = item.tmdbId ?? null;
+    const univKey = normalizeUniversalUrlKey(secretsMap[item.id]?.universalUrl || '');
+    const titleKey = `${item.category}:${normalizeMediaTitleKey(item.title)}`;
+
+    let matchedCluster: MediaItem[] | undefined =
+      (imdbKey ? clusterByImdb.get(imdbKey) : undefined) ||
+      (tmdbKey ? clusterByTmdb.get(tmdbKey) : undefined) ||
+      (univKey ? clusterByUniv.get(univKey) : undefined);
+
+    if (!matchedCluster && titleKey.length > item.category.length + 1) {
+      const sameTitleClusters = clusterByTitle.get(titleKey);
+      if (sameTitleClusters) {
+        matchedCluster = sameTitleClusters.find((cluster) =>
+          cluster.some((member) => areLikelyDuplicates(member, item, secretsMap))
+        );
+      }
+    }
+
     if (matchedCluster) {
       matchedCluster.push(item);
+      if (imdbKey && !clusterByImdb.has(imdbKey)) clusterByImdb.set(imdbKey, matchedCluster);
+      if (tmdbKey && !clusterByTmdb.has(tmdbKey)) clusterByTmdb.set(tmdbKey, matchedCluster);
+      if (univKey && !clusterByUniv.has(univKey)) clusterByUniv.set(univKey, matchedCluster);
     } else {
-      clusters.push([item]);
+      const nextCluster = [item];
+      clusters.push(nextCluster);
+      if (imdbKey) clusterByImdb.set(imdbKey, nextCluster);
+      if (tmdbKey) clusterByTmdb.set(tmdbKey, nextCluster);
+      if (univKey) clusterByUniv.set(univKey, nextCluster);
+      if (titleKey.length > item.category.length + 1) {
+        const list = clusterByTitle.get(titleKey) || [];
+        list.push(nextCluster);
+        clusterByTitle.set(titleKey, list);
+      }
     }
   }
 
@@ -234,7 +275,7 @@ export async function ensureRequestedUniversalMovies(
     }
   }
 
-  // 2. Collect batch updates + all missing movies out of the 1,000-movie catalog
+  // 2. Collect batch updates + all missing movies out of the 3,000-movie catalog
   const batchEntries: Array<{ input: MediaDraftInput; mediaId: string; isNew: boolean }> = [];
   let updatedCount = 0;
   let addedCount = 0;
@@ -256,6 +297,19 @@ export async function ensureRequestedUniversalMovies(
       const sec = secretsMap[existingItem.id];
       const curMediaUrl = (merged?.mediaUrl ?? sec?.mediaUrl ?? '').trim();
       const curUnivUrl = (merged?.universalUrl ?? sec?.universalUrl ?? '').trim();
+      const rawUpdatedAt = sec?.updatedAt as { toMillis?: () => number; seconds?: number } | undefined;
+      const secUpdatedAtMs =
+        typeof rawUpdatedAt?.toMillis === 'function'
+          ? rawUpdatedAt.toMillis()
+          : typeof rawUpdatedAt?.seconds === 'number'
+          ? rawUpdatedAt.seconds * 1000
+          : 0;
+      const hasNewerWorkflowExtract = Boolean(
+        req.mediaUrl &&
+          req.extractedAt &&
+          curMediaUrl !== req.mediaUrl &&
+          req.extractedAt > secUpdatedAtMs
+      );
       const hasLegacySheguToken =
         Boolean(req.mediaUrl) &&
         curMediaUrl.includes('hls.shegu.net') &&
@@ -265,11 +319,15 @@ export async function ensureRequestedUniversalMovies(
         !curUnivUrl ||
         !existingItem.imdbId ||
         !existingItem.tmdbId ||
-        (syncExistingStreams && Boolean(req.mediaUrl) && (!curMediaUrl || hasLegacySheguToken));
+        (syncExistingStreams &&
+          Boolean(req.mediaUrl) &&
+          (!curMediaUrl || hasLegacySheguToken || hasNewerWorkflowExtract));
 
       if (needsSync) {
         const nextMediaUrl =
-          syncExistingStreams && req.mediaUrl && (!curMediaUrl || hasLegacySheguToken)
+          syncExistingStreams &&
+          req.mediaUrl &&
+          (!curMediaUrl || hasLegacySheguToken || hasNewerWorkflowExtract)
             ? req.mediaUrl
             : curMediaUrl || req.mediaUrl;
         const nextUnivUrl = curUnivUrl || req.universalUrl;

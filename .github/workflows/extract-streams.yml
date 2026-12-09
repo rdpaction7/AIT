@@ -1,0 +1,76 @@
+name: Auto Extract Movie Streams
+
+on:
+  workflow_dispatch:
+    inputs:
+      batch_size:
+        description: Number of unextracted or expired movies to extract per run
+        required: true
+        default: '25'
+        type: string
+      check_existing_limit:
+        description: Max existing stream URLs to verify for expiration first (0 to skip)
+        required: true
+        default: '200'
+        type: string
+      priority:
+        description: Extraction priority order
+        required: true
+        default: newest_releases
+        type: choice
+        options:
+          - newest_releases
+          - newly_added_reverse
+          - catalog_order
+      verify_only:
+        description: Only check existing extracted URLs and remove expired ones (no browser extraction)
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  extract-streams:
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install dependencies
+        run: npm install --no-package-lock --no-audit --no-fund
+
+      - name: Install Chromium browser for Playwright
+        run: npx playwright-core install --with-deps chromium
+
+      - name: Verify existing streams & extract new batch
+        env:
+          BATCH_SIZE: ${{ github.event.inputs.batch_size }}
+          CHECK_EXISTING_LIMIT: ${{ github.event.inputs.check_existing_limit }}
+          PRIORITY: ${{ github.event.inputs.priority }}
+          VERIFY_ONLY: ${{ github.event.inputs.verify_only }}
+          MAX_RUN_MINUTES: '42'
+        run: node scripts/extract-catalog-streams.mjs
+
+      - name: Commit and push updated stream catalog
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git diff --quiet src/data/popularCatalog3000.json; then
+            echo "No stream URL updates to commit."
+            exit 0
+          fi
+          git add src/data/popularCatalog3000.json
+          git commit -m "chore: auto-extract and refresh movie HLS stream URLs"
+          git pull --rebase origin "${GITHUB_REF_NAME}" || true
+          git push origin "HEAD:${GITHUB_REF_NAME}"

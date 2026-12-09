@@ -700,8 +700,8 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
               setBatchExtracting(true);
               setErrorMsg(null);
               try {
-                const latestCatalog = await fetchAllMedia(1500).catch(() => catalog);
-                const secretsMap = await fetchAllMediaSourcesAdmin(1500).catch(
+                const latestCatalog = await fetchAllMedia(4000).catch(() => catalog);
+                const secretsMap = await fetchAllMediaSourcesAdmin(4000).catch(
                   (): Record<string, MediaSourceSecret> => ({})
                 );
                 const pending = latestCatalog.filter((item) => {
@@ -803,7 +803,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                   true
                 );
 
-                const latestCatalog = await fetchAllMedia(1500).catch(
+                const latestCatalog = await fetchAllMedia(4000).catch(
                   () => syncSummary.survivingCatalog
                 );
                 const updated = await reSealAllAdminSources(latestCatalog);

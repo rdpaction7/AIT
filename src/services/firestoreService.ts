@@ -142,7 +142,7 @@ export async function sealSourcesBatchOnServer(
 
 // --- Media Catalog ---
 
-export async function fetchAllMedia(maxItems = 1500): Promise<MediaItem[]> {
+export async function fetchAllMedia(maxItems = 4000): Promise<MediaItem[]> {
   const path = 'media';
   try {
     const q = query(collection(db, path), orderBy('createdAt', 'desc'), limit(maxItems));
@@ -156,7 +156,7 @@ export async function fetchAllMedia(maxItems = 1500): Promise<MediaItem[]> {
 export function subscribeToCatalog(
   onData: (items: MediaItem[]) => void,
   onError: (error: Error) => void,
-  maxItems = 1500
+  maxItems = 4000
 ): () => void {
   const path = 'media';
   const q = query(collection(db, path), orderBy('createdAt', 'desc'), limit(maxItems));
@@ -196,7 +196,7 @@ export async function fetchMediaSourceSecret(
 }
 
 export async function fetchAllMediaSourcesAdmin(
-  maxItems = 1500
+  maxItems = 4000
 ): Promise<Record<string, MediaSourceSecret>> {
   const path = 'media_sources';
   try {
@@ -638,7 +638,7 @@ export async function reSealAllAdminSources(catalog: MediaItem[]): Promise<numbe
   const firestoreItems = catalog.filter((item) => !item.isJellyfin && !item.id.startsWith('jf_'));
   if (firestoreItems.length === 0) return 0;
 
-  const secretsMap = await fetchAllMediaSourcesAdmin(Math.max(1500, firestoreItems.length + 100));
+  const secretsMap = await fetchAllMediaSourcesAdmin(Math.max(4000, firestoreItems.length + 100));
   const pendingUpdates: Array<{
     mediaId: string;
     mediaUrl: string;

@@ -1165,6 +1165,41 @@ async function startServer() {
     ],
   ]);
   const universalExtractInFlight = new Map<string, Promise<string | null>>();
+  const CATALOG_JSON_PATH = path.resolve(__dirname, 'src/data/popularCatalog3000.json');
+  let lastLoadedCatalogMtimeMs = 0;
+  let lastCatalogMtimeCheckMs = 0;
+
+  function refreshUniversalCacheFromCatalogDisk(force = false) {
+    const now = Date.now();
+    if (!force && now - lastCatalogMtimeCheckMs < 30000) return;
+    lastCatalogMtimeCheckMs = now;
+    try {
+      const stat = fs.statSync(CATALOG_JSON_PATH);
+      if (!force && stat.mtimeMs <= lastLoadedCatalogMtimeMs) return;
+      const list = JSON.parse(fs.readFileSync(CATALOG_JSON_PATH, 'utf8')) as Array<{
+        universalUrl?: string;
+        mediaUrl?: string;
+        extractedAt?: number;
+      }>;
+      if (Array.isArray(list)) {
+        for (const item of list) {
+          const u = typeof item?.universalUrl === 'string' ? item.universalUrl.trim() : '';
+          const m = typeof item?.mediaUrl === 'string' ? item.mediaUrl.trim() : '';
+          if (!u || !m) continue;
+          const prev = universalStreamCache.get(u);
+          const itemUpdatedAt = typeof item.extractedAt === 'number' ? item.extractedAt : stat.mtimeMs;
+          if (!prev || itemUpdatedAt >= prev.updatedAt) {
+            universalStreamCache.set(u, { streamUrl: m, updatedAt: itemUpdatedAt });
+          }
+        }
+      }
+      lastLoadedCatalogMtimeMs = stat.mtimeMs;
+    } catch {
+      // Ignore if file missing during minimal container runs
+    }
+  }
+  refreshUniversalCacheFromCatalogDisk(true);
+
   const hlsMasterManifestCache = new Map<
     string,
     {
@@ -1200,6 +1235,7 @@ async function startServer() {
     if (!cleanUrl) return null;
 
     if (!forceRefresh) {
+      refreshUniversalCacheFromCatalogDisk(false);
       const cached = universalStreamCache.get(cleanUrl);
       if (cached && cached.streamUrl) {
         return cached.streamUrl;
@@ -1446,6 +1482,7 @@ async function startServer() {
         didRefreshUniversal = true;
         targetUrl = (await resolveFreshUniversalStream(sealed.universalUrl, true)) || '';
       } else {
+        refreshUniversalCacheFromCatalogDisk(false);
         const cached = universalStreamCache.get(sealed.universalUrl);
         if (cached?.streamUrl) {
           targetUrl = cached.streamUrl;
@@ -1748,6 +1785,7 @@ async function startServer() {
 
     let targetUrl = '';
     if (sealed.universalUrl && sealed.sourceType !== 'embed') {
+      refreshUniversalCacheFromCatalogDisk(false);
       const cached = universalStreamCache.get(sealed.universalUrl);
       if (cached?.streamUrl) {
         targetUrl = cached.streamUrl;
