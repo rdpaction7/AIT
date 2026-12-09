@@ -32,14 +32,7 @@ export async function signInWithAdminPassword(email: string, pass: string) {
     throw new Error('Sign-in disabled by admin for this email account.');
   }
   try {
-    const cred = await signInWithEmailAndPassword(auth, cleanEmail, pass);
-    if (cred.user && !cred.user.emailVerified) {
-      await sendEmailVerification(cred.user).catch(() => {});
-      throw new Error(
-        'Email is not verified yet. Check your inbox for the verification link (or sign in once with Google) to activate admin access.'
-      );
-    }
-    return cred;
+    return await signInWithEmailAndPassword(auth, cleanEmail, pass);
   } catch (err: unknown) {
     const formatted = formatAuthError(err);
     throw new Error(formatted.message);
