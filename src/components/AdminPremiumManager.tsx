@@ -406,14 +406,14 @@ export const AdminPremiumManager: React.FC<AdminPremiumManagerProps> = ({ catalo
         <div
           className={`p-4 rounded-2xl flex items-center gap-3 text-xs font-medium animate-in fade-in duration-200 ${
             feedback.type === 'success'
-              ? 'bg-emerald-500/10 border border-emerald-500/30 text-emerald-300'
-              : 'bg-red-500/10 border border-red-500/30 text-red-300'
+              ? 'bg-neutral-950 border border-neutral-700 text-neutral-200'
+              : 'bg-neutral-950 border border-white/50 text-white'
           }`}
         >
           {feedback.type === 'success' ? (
-            <Check className="w-4 h-4 text-emerald-400 shrink-0" />
+            <Check className="w-4 h-4 text-white shrink-0" />
           ) : (
-            <AlertCircle className="w-4 h-4 text-red-400 shrink-0" />
+            <AlertCircle className="w-4 h-4 text-white shrink-0" />
           )}
           <span>{feedback.message}</span>
         </div>
@@ -529,7 +529,7 @@ export const AdminPremiumManager: React.FC<AdminPremiumManagerProps> = ({ catalo
                       <span
                         className={`text-[10px] font-semibold px-2 py-0.5 rounded-full ${
                           tier.enabled
-                            ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20'
+                            ? 'bg-white/10 text-white border border-white/25'
                             : 'bg-neutral-800 text-neutral-400'
                         }`}
                       >
@@ -595,7 +595,7 @@ export const AdminPremiumManager: React.FC<AdminPremiumManagerProps> = ({ catalo
                   <button
                     type="button"
                     onClick={() => handleDeleteTier(tier.id, tier.name)}
-                    className="p-2 text-red-400 hover:text-red-300 bg-neutral-900 border border-neutral-800 rounded-lg transition-colors"
+                    className="p-2 text-neutral-400 hover:text-white bg-neutral-900 border border-neutral-800 rounded-lg transition-colors"
                     title="Delete Tier"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
@@ -853,7 +853,7 @@ export const AdminPremiumManager: React.FC<AdminPremiumManagerProps> = ({ catalo
                           onClick={() => handleToggleInclude(item.id)}
                           className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition-all inline-flex items-center gap-1.5 ${
                             isIncluded
-                              ? 'bg-emerald-500 text-black shadow-md'
+                              ? 'bg-white text-black shadow-md'
                               : 'bg-neutral-900 text-neutral-300 hover:bg-neutral-800 border border-neutral-800'
                           }`}
                         >
@@ -866,8 +866,8 @@ export const AdminPremiumManager: React.FC<AdminPremiumManagerProps> = ({ catalo
                           onClick={() => handleToggleExclude(item.id)}
                           className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition-all inline-flex items-center gap-1.5 ${
                             isExcluded
-                              ? 'bg-red-500 text-white shadow-md'
-                              : 'bg-neutral-900 text-neutral-400 hover:text-red-400 hover:bg-neutral-800 border border-neutral-800'
+                              ? 'bg-neutral-800 text-white border border-white shadow-md'
+                              : 'bg-neutral-900 text-neutral-400 hover:text-white hover:bg-neutral-800 border border-neutral-800'
                           }`}
                         >
                           <Ban className="w-3.5 h-3.5" />
@@ -981,12 +981,12 @@ export const AdminPremiumManager: React.FC<AdminPremiumManagerProps> = ({ catalo
                     setSettings({ ...settings, adProviderEnabled: !settings.adProviderEnabled })
                   }
                   className={`w-12 h-6 rounded-full transition-colors relative ${
-                    settings.adProviderEnabled ? 'bg-emerald-500' : 'bg-neutral-800'
+                    settings.adProviderEnabled ? 'bg-white' : 'bg-neutral-800'
                   }`}
                 >
                   <span
-                    className={`block w-4 h-4 rounded-full bg-white transition-transform ${
-                      settings.adProviderEnabled ? 'translate-x-7' : 'translate-x-1'
+                    className={`block w-4 h-4 rounded-full transition-transform ${
+                      settings.adProviderEnabled ? 'translate-x-7 bg-black' : 'translate-x-1 bg-white'
                     }`}
                   />
                 </button>
@@ -1099,7 +1099,7 @@ export const AdminPremiumManager: React.FC<AdminPremiumManagerProps> = ({ catalo
               <span className="text-[11px] text-neutral-500 uppercase tracking-wider font-semibold">
                 Active Entitlements
               </span>
-              <p className="text-2xl font-black text-emerald-400">
+              <p className="text-2xl font-black text-white">
                 {stats?.activeEntitlementsCount ?? usersList.length}
               </p>
             </div>
@@ -1117,7 +1117,7 @@ export const AdminPremiumManager: React.FC<AdminPremiumManagerProps> = ({ catalo
               <span className="text-[11px] text-neutral-500 uppercase tracking-wider font-semibold">
                 Profiles Created
               </span>
-              <p className="text-2xl font-black text-blue-400">
+              <p className="text-2xl font-black text-white">
                 {stats?.totalUsersWithProfiles ?? 0}
               </p>
             </div>
@@ -1201,7 +1201,7 @@ export const AdminPremiumManager: React.FC<AdminPremiumManagerProps> = ({ catalo
                             className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
                               isExpired
                                 ? 'bg-neutral-800 text-neutral-400'
-                                : 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20'
+                                : 'bg-white/10 text-white border border-white/25'
                             }`}
                           >
                             {isExpired ? 'Expired' : 'Active'}
@@ -1222,7 +1222,7 @@ export const AdminPremiumManager: React.FC<AdminPremiumManagerProps> = ({ catalo
                       <button
                         type="button"
                         onClick={() => handleManualRevoke(u.userId)}
-                        className="px-3 py-1.5 text-xs text-red-400 hover:text-red-300 bg-neutral-900 hover:bg-neutral-800 border border-neutral-800 rounded-lg transition-colors self-start sm:self-auto"
+                        className="px-3 py-1.5 text-xs text-neutral-300 hover:text-white bg-neutral-900 hover:bg-neutral-800 border border-neutral-800 rounded-lg transition-colors self-start sm:self-auto"
                       >
                         Revoke
                       </button>
@@ -1425,12 +1425,12 @@ export const AdminPremiumManager: React.FC<AdminPremiumManagerProps> = ({ catalo
                   type="button"
                   onClick={() => setEditingTier({ ...editingTier, enabled: !editingTier.enabled })}
                   className={`w-12 h-6 rounded-full transition-colors relative ${
-                    editingTier.enabled ? 'bg-emerald-500' : 'bg-neutral-800'
+                    editingTier.enabled ? 'bg-white' : 'bg-neutral-800'
                   }`}
                 >
                   <span
-                    className={`block w-4 h-4 rounded-full bg-white transition-transform ${
-                      editingTier.enabled ? 'translate-x-7' : 'translate-x-1'
+                    className={`block w-4 h-4 rounded-full transition-transform ${
+                      editingTier.enabled ? 'translate-x-7 bg-black' : 'translate-x-1 bg-white'
                     }`}
                   />
                 </button>
@@ -1463,34 +1463,14 @@ export const AdminPremiumManager: React.FC<AdminPremiumManagerProps> = ({ catalo
           <div
             className={`p-4 rounded-2xl flex items-center gap-3 text-xs font-medium shadow-2xl backdrop-blur-md ${
               feedback.type === 'success'
-                ? 'bg-neutral-950/95 border border-emerald-500/40 text-emerald-300'
-                : 'bg-neutral-950/95 border border-red-500/40 text-red-300'
+                ? 'bg-neutral-950/95 border border-neutral-700 text-neutral-200'
+                : 'bg-neutral-950/95 border border-white/50 text-white'
             }`}
           >
             {feedback.type === 'success' ? (
-              <Check className="w-4 h-4 text-emerald-400 shrink-0" />
+              <Check className="w-4 h-4 text-white shrink-0" />
             ) : (
-              <AlertCircle className="w-4 h-4 text-red-400 shrink-0" />
-            )}
-            <span>{feedback.message}</span>
-          </div>
-        </div>
-      )}
-
-      {/* Floating Feedback Toast */}
-      {feedback && (
-        <div className="fixed bottom-20 md:bottom-6 right-4 z-50 max-w-sm">
-          <div
-            className={`p-4 rounded-2xl flex items-center gap-3 text-xs font-medium shadow-2xl backdrop-blur-md ${
-              feedback.type === 'success'
-                ? 'bg-neutral-950/95 border border-emerald-500/40 text-emerald-300'
-                : 'bg-neutral-950/95 border border-red-500/40 text-red-300'
-            }`}
-          >
-            {feedback.type === 'success' ? (
-              <Check className="w-4 h-4 text-emerald-400 shrink-0" />
-            ) : (
-              <AlertCircle className="w-4 h-4 text-red-400 shrink-0" />
+              <AlertCircle className="w-4 h-4 text-white shrink-0" />
             )}
             <span>{feedback.message}</span>
           </div>

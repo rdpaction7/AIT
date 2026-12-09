@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Check,
@@ -15,17 +15,13 @@ import type { User } from 'firebase/auth';
 import {
   DEFAULT_HOMEPAGE_SECTIONS,
   deleteCategory,
-  deleteEpisodeItem,
   deleteExternalSource,
   deleteMediaItem,
-  fetchAllMediaSourcesAdmin,
   fetchAllUsersAdmin,
-  fetchEpisodes,
   fetchMediaSourceSecret,
   isVerifiedAdminEmail,
   reSealAllAdminSources,
   saveCategory,
-  saveEpisodeItem,
   saveExternalSource,
   saveHomepageConfig,
   saveMediaItem,
@@ -34,9 +30,7 @@ import {
 import { auth } from '../lib/firebase';
 import { fetchWith429Retry, safeParseJsonResponse } from '../lib/safeJson';
 import {
-  buildEmbedTemplateUrl,
   fetchOmdbDetails,
-  fetchOmdbSeasonEpisodes,
   parseImdbInput,
 } from '../services/omdbService';
 import {
@@ -47,13 +41,11 @@ import { categoryLabel, categoryPluralLabel, extractReadableError } from '../lib
 import { ensureRequestedUniversalMovies } from '../services/universalSeed';
 import type {
   CategoryItem,
-  EpisodeItem,
   ExternalSource,
   ExternalSourceKind,
   HomepageConfig,
   MediaCategory,
   MediaItem,
-  MediaSourceSecret,
   MediaSourceType,
   NvidiaAiConfig,
   OmdbApiConfig,
@@ -95,7 +87,6 @@ const SECTION_LABELS: Record<string, string> = {
 
 const SOURCE_KIND_OPTIONS: { value: ExternalSourceKind; label: string }[] = [
   { value: 'omdb_embed', label: 'IMDb / OMDb Provider Template' },
-  { value: 'tmdb_embed', label: 'TMDB Provider Template' },
   { value: 'provider', label: 'Provider' },
   { value: 'embed', label: 'Video Embed' },
   { value: 'direct_video', label: 'Direct Video' },
@@ -126,12 +117,6 @@ function isDirectStreamFileUrl(raw: string): boolean {
     lower.includes('/manifest')
   );
 }
-
-const EPISODE_SOURCE_OPTIONS: { value: MediaSourceType; label: string }[] = [
-  { value: 'direct', label: 'Direct Stream URL' },
-  { value: 'embed', label: 'Embed URL' },
-  { value: 'pdf', label: 'PDF URL' },
-];
 
 export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
   user,
@@ -174,27 +159,12 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
   const [omdbInput, setOmdbInput] = useState('');
   const [omdbBusy, setOmdbBusy] = useState(false);
   const lastAutoFetchedOmdbRef = useRef<string>('');
-  const lastAutoPublishedKeyRef = useRef<string>('');
   const bgExtractPromisesRef = useRef<Map<string, Promise<string | null>>>(new Map());
   const extractedUrlCacheRef = useRef<Map<string, string>>(new Map());
   const [bgExtractingUrl, setBgExtractingUrl] = useState<string | null>(null);
   const [bgExtractNote, setBgExtractNote] = useState<string>('');
   const sourceUrlInputRef = useRef<string>('');
   sourceUrlInputRef.current = sourceUrlInput;
-
-  // Episode manager state
-  const [episodeParent, setEpisodeParent] = useState<MediaItem | null>(null);
-  const [episodes, setEpisodes] = useState<EpisodeItem[]>([]);
-  const [epTitle, setEpTitle] = useState('');
-  const [epSeason, setEpSeason] = useState('1');
-  const [epNumber, setEpNumber] = useState('1');
-  const [epSourceType, setEpSourceType] = useState<MediaSourceType>('direct');
-  const [epMediaUrl, setEpMediaUrl] = useState('');
-  const [epEmbedUrl, setEpEmbedUrl] = useState('');
-  const [epSubtitleUrl, setEpSubtitleUrl] = useState('');
-  const [epDescription, setEpDescription] = useState('');
-  const [epOmdbSeason, setEpOmdbSeason] = useState('1');
-  const [epEmbedTemplate, setEpEmbedTemplate] = useState('');
 
   // Categories form
   const [catName, setCatName] = useState('');
@@ -216,16 +186,10 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
       : DEFAULT_HOMEPAGE_SECTIONS
   );
 
-  // Users & Published Stream URLs
+  // Users
   const [usersList, setUsersList] = useState<UserProfile[]>([]);
   const [loadingUsers, setLoadingUsers] = useState(false);
   const [copiedUid, setCopiedUid] = useState<string | null>(null);
-  const [sourceSecretsMap, setSourceSecretsMap] = useState<Record<string, MediaSourceSecret>>({});
-  const [serverStreamCache, setServerStreamCache] = useState<
-    Record<string, { streamUrl: string; updatedAt: number }>
-  >({});
-  const [copiedStreamId, setCopiedStreamId] = useState<string | null>(null);
-  const [forceExtractingItemId, setForceExtractingItemId] = useState<string | null>(null);
 
   const handleCopyUid = async (uid: string) => {
     try {
@@ -242,23 +206,6 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
     }
     setCopiedUid(uid);
     setTimeout(() => setCopiedUid((prev) => (prev === uid ? null : prev)), 1800);
-  };
-
-  const handleCopyStreamUrl = async (itemId: string, streamUrl: string) => {
-    try {
-      await navigator.clipboard.writeText(streamUrl);
-    } catch {
-      const textarea = document.createElement('textarea');
-      textarea.value = streamUrl;
-      textarea.style.position = 'fixed';
-      textarea.style.opacity = '0';
-      document.body.appendChild(textarea);
-      textarea.select();
-      document.execCommand('copy');
-      document.body.removeChild(textarea);
-    }
-    setCopiedStreamId(itemId);
-    setTimeout(() => setCopiedStreamId((prev) => (prev === itemId ? null : prev)), 1800);
   };
 
   const authorized = isVerifiedAdminEmail(user);
@@ -287,52 +234,6 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
       setSection(initialSection as AdminSection);
     }
   }, [initialSection]);
-
-  const lastStreamSyncAtRef = useRef<number>(0);
-
-  const refreshStreamStatuses = useCallback(async (force = false) => {
-    if (!authorized) return;
-    const now = Date.now();
-    if (!force && now - lastStreamSyncAtRef.current < 1500) {
-      return;
-    }
-    lastStreamSyncAtRef.current = now;
-    try {
-      const token = auth.currentUser ? await auth.currentUser.getIdToken() : '';
-      const [secrets, cacheRes] = await Promise.all([
-        fetchAllMediaSourcesAdmin().catch(() => null),
-        token
-          ? fetchWith429Retry('/api/admin/universal-cache', {
-              headers: { Authorization: `Bearer ${token}` },
-            })
-              .then((r) =>
-                safeParseJsonResponse<{
-                  streams?: Record<string, { streamUrl: string; updatedAt: number }>;
-                }>(r, 'Failed to load cache.').catch(() => null)
-              )
-              .catch(() => null)
-          : Promise.resolve(null),
-      ]);
-      if (secrets) {
-        setSourceSecretsMap(secrets);
-      }
-      if (cacheRes && typeof cacheRes === 'object' && 'streams' in cacheRes) {
-        const payload = cacheRes as {
-          streams?: Record<string, { streamUrl: string; updatedAt: number }>;
-        };
-        if (payload.streams) {
-          setServerStreamCache(payload.streams);
-        }
-      }
-    } catch {
-      // Non-fatal
-    }
-  }, [authorized]);
-
-  useEffect(() => {
-    if (!authorized || section !== 'content') return;
-    void refreshStreamStatuses(false);
-  }, [authorized, section, catalog.length, bgExtractingUrl, refreshStreamStatuses]);
 
   useEffect(() => {
     setEnabledSections(
@@ -466,16 +367,16 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
         });
         const data = await safeParseJsonResponse<{
           streamUrl?: string;
-          detectedTmdbId?: number | null;
-          detectedTmdbType?: 'movie' | 'tv' | '';
+          detectedTitle?: string | null;
         }>(res, 'Failed to extract stream.').catch(() => null);
 
         const stillCurrent = sourceUrlInputRef.current.trim() === cleanUrl;
         if (res.ok && data?.streamUrl) {
           extractedUrlCacheRef.current.set(cleanUrl, data.streamUrl);
           if (stillCurrent) {
-            if (data.detectedTmdbId) {
-              setOmdbInput((prev: string) => (prev.trim() ? prev : `tt${data.detectedTmdbId}`));
+            const derivedTitle = data.detectedTitle || parseImdbInput(cleanUrl)?.title || '';
+            if (derivedTitle) {
+              setOmdbInput((prev: string) => (prev.trim() ? prev : derivedTitle));
             }
             setBgExtractNote(
               force ? 'Stream force-extracted successfully!' : 'Stream extracted & cached in background.'
@@ -515,86 +416,6 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
       setStatusMsg('Stream force-extracted successfully!');
     } else {
       setErrorMsg('No stream (.m3u8 or video file) could be extracted from this URL.');
-    }
-  };
-
-  const handleForceExtractCatalogItem = async (item: MediaItem) => {
-    if (forceExtractingItemId) return;
-    setErrorMsg(null);
-    setStatusMsg(null);
-
-    let secret: MediaSourceSecret | undefined = sourceSecretsMap[item.id];
-    if (!secret) {
-      try {
-        const fetched = await fetchMediaSourceSecret(item.id);
-        if (fetched) secret = fetched;
-      } catch {}
-    }
-    const targetUrl = (secret?.universalUrl || secret?.mediaUrl || secret?.embedUrl || '').trim();
-    if (!targetUrl || !isValidHttpUrl(targetUrl)) {
-      setErrorMsg(`No extractable URL configured for "${item.title}".`);
-      return;
-    }
-
-    setForceExtractingItemId(item.id);
-    setStatusMsg(`Force extracting stream for "${item.title}"...`);
-    try {
-      let token = '';
-      if (auth.currentUser) {
-        token = await auth.currentUser.getIdToken();
-      }
-      const res = await fetchWith429Retry('/api/admin/extract-hls', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
-        },
-        body: JSON.stringify({ targetUrl, force: true }),
-      });
-      const data = await safeParseJsonResponse<{
-        streamUrl?: string;
-        detectedTmdbId?: number | null;
-        detectedTmdbType?: 'movie' | 'tv' | '';
-      }>(res, 'Failed to extract stream.').catch(() => null);
-
-      if (res.ok && data?.streamUrl) {
-        extractedUrlCacheRef.current.set(targetUrl, data.streamUrl);
-
-        await saveMediaItem(
-          {
-            id: item.id,
-            title: item.title,
-            description: item.description,
-            category: item.category,
-            genres: item.genres,
-            releaseYear: item.releaseYear,
-            thumbnailUrl: item.thumbnailUrl,
-            sourceType: item.sourceType,
-            mediaUrl: data.streamUrl,
-            embedUrl: secret?.embedUrl || '',
-            universalUrl: secret?.universalUrl || (targetUrl !== data.streamUrl ? targetUrl : ''),
-            subtitleUrl: secret?.subtitleUrl || '',
-            durationSeconds: item.durationSeconds,
-            authorOrCreator: item.authorOrCreator,
-            featured: item.featured,
-            externalSourceId: secret?.externalSourceId,
-            imdbId: item.imdbId,
-            tmdbId: item.tmdbId,
-            tmdbMediaType: item.tmdbMediaType,
-          },
-          user.uid
-        );
-
-        await onRefreshData();
-        await refreshStreamStatuses(true);
-        setStatusMsg(`"${item.title}" fresh HLS stream extracted & saved!`);
-      } else {
-        setErrorMsg(`Could not extract playable stream for "${item.title}".`);
-      }
-    } catch (err) {
-      setErrorMsg(extractReadableError(err, `Force extract failed for "${item.title}".`));
-    } finally {
-      setForceExtractingItemId(null);
     }
   };
 
@@ -745,7 +566,6 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
         await syncGenreCategories(parsedGenres, category, categories).catch(() => {});
       }
       await onRefreshData();
-      void refreshStreamStatuses();
 
       setStatusMsg(
         wasEditing
@@ -764,110 +584,6 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
     e.preventDefault();
     if (busy) return;
     await publishMediaItem();
-  };
-
-  const openEpisodesManager = async (item: MediaItem) => {
-    setEpisodeParent(item);
-    const defaultTpl =
-      externalSources.find(
-        (s) =>
-          s.enabled &&
-          (s.sourceKind === 'omdb_embed' ||
-            s.sourceKind === 'tmdb_embed' ||
-            s.sourceKind === 'embed')
-      )?.baseUrl || '';
-    setEpEmbedTemplate(defaultTpl);
-    try {
-      const list = await fetchEpisodes(item.id);
-      setEpisodes(list);
-      setEpNumber(String(list.length + 1));
-    } catch {
-      setEpisodes([]);
-    }
-  };
-
-  const handleImportOmdbSeason = async () => {
-    if (!episodeParent) return;
-    const parentImdbId =
-      episodeParent.imdbId || (episodeParent.tmdbId ? `tt${episodeParent.tmdbId}` : '');
-    if (!parentImdbId) {
-      setErrorMsg('Series IMDb ID is required to import episodes from OMDb.');
-      return;
-    }
-    const seasonNum = Math.max(1, Number(epOmdbSeason) || 1);
-    setErrorMsg(null);
-    setBusy(true);
-    try {
-      const seasonEps = await fetchOmdbSeasonEpisodes(parentImdbId, seasonNum);
-      if (seasonEps.length === 0) {
-        setErrorMsg(`No episodes found on OMDb for Season ${seasonNum}.`);
-        return;
-      }
-      let addedCount = 0;
-      for (const ep of seasonEps) {
-        const builtEmbed = epEmbedTemplate.trim()
-          ? buildEmbedTemplateUrl(epEmbedTemplate.trim(), {
-              id: ep.imdbId || parentImdbId,
-              imdbId: ep.imdbId || parentImdbId,
-              mediaType: 'tv',
-              season: ep.seasonNumber,
-              episode: ep.episodeNumber,
-            })
-          : '';
-        await saveEpisodeItem(episodeParent.id, {
-          title: ep.title,
-          seasonNumber: ep.seasonNumber,
-          episodeNumber: ep.episodeNumber,
-          description: ep.description,
-          sourceType: builtEmbed ? 'embed' : 'direct',
-          mediaUrl: '',
-          embedUrl: builtEmbed,
-          subtitleUrl: '',
-          durationSeconds: ep.durationSeconds,
-        });
-        addedCount += 1;
-      }
-      setEpisodes(await fetchEpisodes(episodeParent.id));
-      setStatusMsg(`Imported ${addedCount} Season ${seasonNum} episodes from OMDb.`);
-    } catch (err) {
-      setErrorMsg(extractReadableError(err, 'Failed to import OMDb season episodes.'));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleAddEpisode = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!episodeParent || !epTitle.trim()) return;
-    setBusy(true);
-    setErrorMsg(null);
-    setStatusMsg(null);
-    try {
-      await saveEpisodeItem(episodeParent.id, {
-        title: epTitle,
-        seasonNumber: Number(epSeason) || 1,
-        episodeNumber: Number(epNumber) || 1,
-        description: epDescription,
-        sourceType: epSourceType,
-        mediaUrl: epMediaUrl,
-        embedUrl: epEmbedUrl,
-        subtitleUrl: epSubtitleUrl,
-        durationSeconds: null,
-      });
-      const list = await fetchEpisodes(episodeParent.id);
-      setEpisodes(list);
-      setEpTitle('');
-      setEpMediaUrl('');
-      setEpEmbedUrl('');
-      setEpSubtitleUrl('');
-      setEpDescription('');
-      setEpNumber(String(list.length + 1));
-      setStatusMsg('Episode added with protected stream token.');
-    } catch (err) {
-      setErrorMsg(extractReadableError(err, 'Failed to save episode.'));
-    } finally {
-      setBusy(false);
-    }
   };
 
   return (
@@ -950,7 +666,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
       </div>
 
       {statusMsg && (
-        <div className="border border-emerald-500/40 rounded-xl px-4 py-3 text-xs text-emerald-200 bg-emerald-950/30 flex items-center justify-between gap-2">
+        <div className="border border-neutral-700 rounded-xl px-4 py-3 text-xs text-neutral-200 bg-neutral-950 flex items-center justify-between gap-2">
           <span>{statusMsg}</span>
           <button
             type="button"
@@ -962,7 +678,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
         </div>
       )}
       {errorMsg && (
-        <div className="border border-red-500/40 rounded-xl px-4 py-3 text-xs text-red-200 bg-red-950/30 flex items-center justify-between gap-2">
+        <div className="border border-white/50 rounded-xl px-4 py-3 text-xs text-white bg-neutral-950 flex items-center justify-between gap-2">
           <span>{errorMsg}</span>
           <button
             type="button"
@@ -1034,9 +750,9 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
               <h2 className="text-base font-semibold text-white">
                 {editingId ? 'Edit Media Item' : 'Add Media Item'}
               </h2>
-              {(imdbId || tmdbId) && (
+              {imdbId && (
                 <span className="px-2.5 py-0.5 rounded-full border border-neutral-800 text-[11px] font-mono text-neutral-300">
-                  {imdbId ? `IMDb #${imdbId}` : `TMDB #${tmdbId}`}
+                  {`IMDb #${imdbId}`}
                 </span>
               )}
             </div>
@@ -1103,7 +819,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                   {bgExtractingUrl ? (
                     <RefreshCw className="w-3.5 h-3.5 animate-spin" />
                   ) : (
-                    <Zap className="w-3.5 h-3.5 text-amber-400" />
+                    <Zap className="w-3.5 h-3.5 text-white" />
                   )}
                   <span>{bgExtractingUrl ? 'Extracting...' : 'Extract'}</span>
                 </button>
@@ -1186,177 +902,10 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
             </div>
           </form>
 
-          {/* Episode / Module Manager */}
-          {episodeParent && (
-            <div className="border border-neutral-700 rounded-2xl p-5 space-y-4">
-              <div className="flex items-center justify-between">
-                <h3 className="text-sm font-semibold text-white">
-                  Episodes / Lessons for: {episodeParent.title}
-                </h3>
-                <button
-                  type="button"
-                  onClick={() => setEpisodeParent(null)}
-                  className="text-xs text-neutral-400 hover:text-white"
-                >
-                  Close
-                </button>
-              </div>
-
-              {(episodeParent.imdbId || episodeParent.tmdbId) && (
-                <div className="border border-neutral-800 rounded-xl p-3.5 space-y-2.5">
-                  <div className="text-xs font-medium text-neutral-300">
-                    Batch Import Season from OMDb ({episodeParent.imdbId || (episodeParent.tmdbId ? `tt${episodeParent.tmdbId}` : '')})
-                  </div>
-                  <div className="flex flex-col sm:flex-row gap-2">
-                    <input
-                      type="number"
-                      min={1}
-                      value={epOmdbSeason}
-                      onChange={(e) => setEpOmdbSeason(e.target.value)}
-                      placeholder="Season #"
-                      className="sm:w-28 h-10 px-3 rounded-xl bg-black border border-neutral-800 text-xs text-white"
-                    />
-                    <input
-                      type="text"
-                      value={epEmbedTemplate}
-                      onChange={(e) => setEpEmbedTemplate(e.target.value)}
-                      placeholder="Optional embed template: https://.../{type}/{id}/{season}/{episode}"
-                      className="flex-1 h-10 px-3 rounded-xl bg-black border border-neutral-800 text-xs text-white"
-                    />
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={handleImportOmdbSeason}
-                      className="h-10 px-4 rounded-full bg-white text-black text-xs font-medium hover:bg-neutral-200 disabled:opacity-50 shrink-0"
-                    >
-                      Import Season
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              <form onSubmit={handleAddEpisode} className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                <input
-                  type="text"
-                  required
-                  placeholder="Episode / lesson title"
-                  value={epTitle}
-                  onChange={(e) => setEpTitle(e.target.value)}
-                  className="sm:col-span-2 h-11 px-3.5 rounded-xl bg-black border border-neutral-800 text-sm text-white"
-                />
-                <div className="flex gap-2">
-                  <input
-                    type="number"
-                    min={1}
-                    placeholder="Season"
-                    value={epSeason}
-                    onChange={(e) => setEpSeason(e.target.value)}
-                    className="w-1/2 h-11 px-3.5 rounded-xl bg-black border border-neutral-800 text-sm text-white"
-                  />
-                  <input
-                    type="number"
-                    min={1}
-                    placeholder="Ep"
-                    value={epNumber}
-                    onChange={(e) => setEpNumber(e.target.value)}
-                    className="w-1/2 h-11 px-3.5 rounded-xl bg-black border border-neutral-800 text-sm text-white"
-                  />
-                </div>
-                <CustomSelect
-                  value={epSourceType}
-                  options={EPISODE_SOURCE_OPTIONS}
-                  onChange={(val) => setEpSourceType(val as MediaSourceType)}
-                  ariaLabel="Episode Source Type"
-                />
-                <input
-                  type="text"
-                  inputMode="url"
-                  placeholder="Direct stream URL"
-                  value={epMediaUrl}
-                  onChange={(e) => setEpMediaUrl(e.target.value)}
-                  className="h-11 px-3.5 rounded-xl bg-black border border-neutral-800 text-sm text-white"
-                />
-                <input
-                  type="text"
-                  inputMode="url"
-                  placeholder="Embed URL"
-                  value={epEmbedUrl}
-                  onChange={(e) => setEpEmbedUrl(e.target.value)}
-                  className="h-11 px-3.5 rounded-xl bg-black border border-neutral-800 text-sm text-white"
-                />
-                <input
-                  type="text"
-                  inputMode="url"
-                  placeholder="Subtitle .vtt / .srt URL"
-                  value={epSubtitleUrl}
-                  onChange={(e) => setEpSubtitleUrl(e.target.value)}
-                  className="h-11 px-3.5 rounded-xl bg-black border border-neutral-800 text-sm text-white"
-                />
-                <input
-                  type="text"
-                  placeholder="Short episode description"
-                  value={epDescription}
-                  onChange={(e) => setEpDescription(e.target.value)}
-                  className="sm:col-span-2 h-11 px-3.5 rounded-xl bg-black border border-neutral-800 text-sm text-white"
-                />
-                <button
-                  type="submit"
-                  disabled={busy}
-                  className="h-11 px-4 rounded-full bg-white text-black text-xs font-medium hover:bg-neutral-200 flex items-center justify-center gap-1.5"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  <span>{busy ? 'Saving...' : 'Add Episode'}</span>
-                </button>
-              </form>
-
-              {episodes.length > 0 && (
-                <div className="divide-y divide-neutral-900 border border-neutral-900 rounded-xl">
-                  {episodes.map((ep) => (
-                    <div key={ep.id} className="flex items-center justify-between px-3 py-2.5">
-                      <span className="text-xs text-white">
-                        S{ep.seasonNumber}·E{ep.episodeNumber} — {ep.title}
-                      </span>
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={async () => {
-                          setBusy(true);
-                          setErrorMsg(null);
-                          try {
-                            await deleteEpisodeItem(episodeParent.id, ep.id);
-                            setEpisodes(await fetchEpisodes(episodeParent.id));
-                            setStatusMsg(`Deleted episode "${ep.title}".`);
-                          } catch (err) {
-                            setErrorMsg(extractReadableError(err, 'Failed to delete episode.'));
-                          } finally {
-                            setBusy(false);
-                          }
-                        }}
-                        className="p-1.5 text-neutral-400 hover:text-white disabled:opacity-40"
-                        aria-label="Delete episode"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          )}
-
           {/* Catalog Table */}
           <div className="border border-neutral-800 rounded-2xl overflow-hidden">
             <div className="px-4 py-3 border-b border-neutral-900 flex items-center justify-between text-xs text-neutral-400">
               <span>Existing Catalog ({catalog.length})</span>
-              <button
-                type="button"
-                onClick={() => void refreshStreamStatuses(true)}
-                className="inline-flex items-center gap-1.5 text-neutral-400 hover:text-white transition-colors"
-                title="Refresh active HLS stream URLs"
-              >
-                <RefreshCw className="w-3 h-3" />
-                <span>Refresh URLs</span>
-              </button>
             </div>
             {catalog.length === 0 ? (
               <div className="p-6 text-center text-sm text-neutral-500">
@@ -1364,184 +913,47 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
               </div>
             ) : (
               <div className="divide-y divide-neutral-900">
-                {catalog.map((item) => {
-                  const secret = sourceSecretsMap[item.id];
-                  const liveCachedUrl = secret?.universalUrl
-                    ? serverStreamCache[secret.universalUrl]?.streamUrl ||
-                      extractedUrlCacheRef.current.get(secret.universalUrl) ||
-                      ''
-                    : '';
-                  const currentHlsUrl =
-                    item.sourceType === 'embed' ? '' : liveCachedUrl || secret?.mediaUrl || '';
-                  const isExtractingNow = Boolean(
-                    secret?.universalUrl && bgExtractingUrl === secret.universalUrl
-                  );
-                  const displayUrl =
-                    currentHlsUrl ||
-                    (item.sourceType === 'embed' ? secret?.embedUrl || '' : '') ||
-                    secret?.universalUrl ||
-                    '';
-
-                  return (
-                    <div
-                      key={item.id}
-                      className="px-4 py-3 flex flex-col gap-2"
-                    >
-                      <div className="flex items-center justify-between gap-3">
-                        <div className="min-w-0">
-                          <div className="text-sm font-medium text-white truncate">{item.title}</div>
-                        </div>
-                        <div className="flex items-center gap-1.5 shrink-0">
-                          <button
-                            type="button"
-                            disabled={Boolean(forceExtractingItemId)}
-                            onClick={() => void handleForceExtractCatalogItem(item)}
-                            className="h-8 px-2.5 rounded-full border border-neutral-800 text-xs text-amber-400 hover:text-amber-300 hover:border-amber-500/50 flex items-center gap-1 transition-colors disabled:opacity-40"
-                            title="Force extract fresh HLS stream from web source"
-                          >
-                            {forceExtractingItemId === item.id ? (
-                              <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                            ) : (
-                              <Zap className="w-3.5 h-3.5" />
-                            )}
-                            <span className="hidden sm:inline">Force Extract</span>
-                            <span className="sm:hidden">Extract</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => openEpisodesManager(item)}
-                            className="h-8 px-3 rounded-full border border-neutral-800 text-xs text-neutral-300 hover:text-white"
-                          >
-                            Episodes
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => startEditItem(item)}
-                            className="min-w-[36px] min-h-[36px] rounded-full border border-neutral-800 flex items-center justify-center text-neutral-300 hover:text-white"
-                            aria-label="Edit item"
-                          >
-                            <Edit3 className="w-3.5 h-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onClick={async () => {
-                              setBusy(true);
-                              setErrorMsg(null);
-                              try {
-                                await deleteMediaItem(item.id);
-                                await onRefreshData();
-                                void refreshStreamStatuses();
-                                setStatusMsg(`Deleted "${item.title}".`);
-                              } catch (err) {
-                                setErrorMsg(extractReadableError(err, 'Failed to delete media item.'));
-                              } finally {
-                                setBusy(false);
-                              }
-                            }}
-                            className="min-w-[36px] min-h-[36px] rounded-full border border-neutral-800 flex items-center justify-center text-neutral-300 hover:text-white disabled:opacity-40"
-                            aria-label="Delete item"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      </div>
-
-                      {currentHlsUrl ? (
-                        <div className="bg-neutral-950 border border-neutral-900 rounded-lg px-2.5 py-1.5 flex items-center justify-between gap-2">
-                          <div className="min-w-0 flex-1 flex items-start gap-1.5">
-                            <span className="text-[11px] font-medium text-neutral-400 shrink-0">
-                              Current HLS:
-                            </span>
-                            <span
-                              className="text-[11px] font-mono text-emerald-400 break-all"
-                              title={currentHlsUrl}
-                            >
-                              {currentHlsUrl}
-                            </span>
-                          </div>
-                          <div className="flex items-center gap-1 shrink-0">
-                            <button
-                              type="button"
-                              disabled={Boolean(forceExtractingItemId)}
-                              onClick={() => void handleForceExtractCatalogItem(item)}
-                              className="p-1.5 rounded-md text-amber-400 hover:text-amber-300 hover:bg-neutral-900 transition-colors disabled:opacity-40"
-                              aria-label="Force re-extract HLS stream"
-                              title="Force Re-extract stream"
-                            >
-                              <RefreshCw
-                                className={`w-3.5 h-3.5 ${
-                                  forceExtractingItemId === item.id ? 'animate-spin' : ''
-                                }`}
-                              />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => void handleCopyStreamUrl(item.id, currentHlsUrl)}
-                              className="p-1.5 rounded-md text-neutral-400 hover:text-white hover:bg-neutral-900 shrink-0"
-                              aria-label="Copy current HLS URL"
-                              title="Copy URL"
-                            >
-                              {copiedStreamId === item.id ? (
-                                <Check className="w-3.5 h-3.5 text-emerald-400" />
-                              ) : (
-                                <Copy className="w-3.5 h-3.5" />
-                              )}
-                            </button>
-                          </div>
-                        </div>
-                      ) : isExtractingNow ? (
-                        <div className="bg-neutral-950 border border-neutral-900 rounded-lg px-2.5 py-1.5 flex items-center gap-2 text-[11px] text-neutral-400">
-                          <RefreshCw className="w-3 h-3 animate-spin shrink-0 text-white" />
-                          <span>Extracting current HLS stream in background...</span>
-                        </div>
-                      ) : displayUrl ? (
-                        <div className="bg-neutral-950 border border-neutral-900 rounded-lg px-2.5 py-1.5 flex items-center justify-between gap-2">
-                          <div className="min-w-0 flex-1 flex items-start gap-1.5">
-                            <span className="text-[11px] font-medium text-neutral-400 shrink-0">
-                              {item.sourceType === 'embed' ? 'Embed:' : 'Universal:'}
-                            </span>
-                            <span
-                              className="text-[11px] font-mono text-neutral-400 break-all"
-                              title={displayUrl}
-                            >
-                              {displayUrl}
-                            </span>
-                          </div>
-                          <div className="flex items-center gap-1 shrink-0">
-                            <button
-                              type="button"
-                              disabled={Boolean(forceExtractingItemId)}
-                              onClick={() => void handleForceExtractCatalogItem(item)}
-                              className="p-1.5 rounded-md text-amber-400 hover:text-amber-300 hover:bg-neutral-900 transition-colors disabled:opacity-40"
-                              aria-label="Force extract stream"
-                              title="Force extract stream now"
-                            >
-                              <Zap
-                                className={`w-3.5 h-3.5 ${
-                                  forceExtractingItemId === item.id ? 'animate-pulse' : ''
-                                }`}
-                              />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => void handleCopyStreamUrl(item.id, displayUrl)}
-                              className="p-1.5 rounded-md text-neutral-400 hover:text-white hover:bg-neutral-900 shrink-0"
-                              aria-label="Copy stream URL"
-                              title="Copy URL"
-                            >
-                              {copiedStreamId === item.id ? (
-                                <Check className="w-3.5 h-3.5 text-emerald-400" />
-                              ) : (
-                                <Copy className="w-3.5 h-3.5" />
-                              )}
-                            </button>
-                          </div>
-                        </div>
-                      ) : null}
+                {catalog.map((item) => (
+                  <div
+                    key={item.id}
+                    className="px-4 py-3 flex items-center justify-between gap-3"
+                  >
+                    <div className="min-w-0">
+                      <div className="text-sm font-medium text-white truncate">{item.title}</div>
                     </div>
-                  );
-                })}
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => startEditItem(item)}
+                        className="min-w-[36px] min-h-[36px] rounded-full border border-neutral-800 flex items-center justify-center text-neutral-300 hover:text-white"
+                        aria-label="Edit item"
+                      >
+                        <Edit3 className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={async () => {
+                          setBusy(true);
+                          setErrorMsg(null);
+                          try {
+                            await deleteMediaItem(item.id);
+                            await onRefreshData();
+                            setStatusMsg(`Deleted "${item.title}".`);
+                          } catch (err) {
+                            setErrorMsg(extractReadableError(err, 'Failed to delete media item.'));
+                          } finally {
+                            setBusy(false);
+                          }
+                        }}
+                        className="min-w-[36px] min-h-[36px] rounded-full border border-neutral-800 flex items-center justify-center text-neutral-300 hover:text-white disabled:opacity-40"
+                        aria-label="Delete item"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                ))}
               </div>
             )}
           </div>
@@ -1672,12 +1084,12 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
             </div>
 
             {statusMsg && (
-              <div className="border border-emerald-500/40 rounded-xl px-3.5 py-2.5 text-xs text-emerald-200 bg-emerald-950/30">
+              <div className="border border-neutral-700 rounded-xl px-3.5 py-2.5 text-xs text-neutral-200 bg-neutral-950">
                 {statusMsg}
               </div>
             )}
             {errorMsg && (
-              <div className="border border-red-500/40 rounded-xl px-3.5 py-2.5 text-xs text-red-200 bg-red-950/30">
+              <div className="border border-white/50 rounded-xl px-3.5 py-2.5 text-xs text-white bg-neutral-950">
                 {errorMsg}
               </div>
             )}
@@ -1827,7 +1239,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                 inputMode="url"
                 required
                 placeholder={
-                  srcKind === 'omdb_embed' || srcKind === 'tmdb_embed'
+                  srcKind === 'omdb_embed'
                     ? 'https://provider.example/embed/{type}/{imdb}'
                     : 'https://example.org'
                 }
@@ -1842,7 +1254,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                 ariaLabel="Source Kind"
               />
             </div>
-            {(srcKind === 'omdb_embed' || srcKind === 'tmdb_embed') && (
+            {srcKind === 'omdb_embed' && (
               <p className="text-xs text-neutral-500">
                 Template placeholders supported: <span className="text-neutral-300">{'{type}'}</span> (movie/tv), <span className="text-neutral-300">{'{id}'}</span> or <span className="text-neutral-300">{'{imdb}'}</span> (IMDb ID), <span className="text-neutral-300">{'{season}'}</span>, <span className="text-neutral-300">{'{episode}'}</span>.
               </p>
@@ -1855,12 +1267,12 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
               className="w-full h-11 px-3.5 rounded-xl bg-black border border-neutral-800 text-sm text-white"
             />
             {statusMsg && (
-              <div className="border border-emerald-500/40 rounded-xl px-3.5 py-2.5 text-xs text-emerald-200 bg-emerald-950/30">
+              <div className="border border-neutral-700 rounded-xl px-3.5 py-2.5 text-xs text-neutral-200 bg-neutral-950">
                 {statusMsg}
               </div>
             )}
             {errorMsg && (
-              <div className="border border-red-500/40 rounded-xl px-3.5 py-2.5 text-xs text-red-200 bg-red-950/30">
+              <div className="border border-white/50 rounded-xl px-3.5 py-2.5 text-xs text-white bg-neutral-950">
                 {errorMsg}
               </div>
             )}
@@ -1998,9 +1410,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                           setSourceType(
                             src.sourceKind === 'pdf'
                               ? 'pdf'
-                              : src.sourceKind === 'embed' ||
-                                src.sourceKind === 'omdb_embed' ||
-                                src.sourceKind === 'tmdb_embed'
+                              : src.sourceKind === 'embed' || src.sourceKind === 'omdb_embed'
                               ? 'embed'
                               : 'direct'
                           );
@@ -2134,7 +1544,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
       {(statusMsg || errorMsg) && (
         <div className="fixed bottom-20 md:bottom-6 right-4 z-50 max-w-sm space-y-2 pointer-events-auto">
           {statusMsg && (
-            <div className="border border-emerald-500/40 bg-neutral-950/95 backdrop-blur-md text-emerald-200 px-4 py-3 rounded-xl text-xs shadow-2xl flex items-center justify-between gap-3">
+            <div className="border border-neutral-700 bg-neutral-950/95 backdrop-blur-md text-neutral-200 px-4 py-3 rounded-xl text-xs shadow-2xl flex items-center justify-between gap-3">
               <span>{statusMsg}</span>
               <button
                 type="button"
@@ -2146,7 +1556,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
             </div>
           )}
           {errorMsg && (
-            <div className="border border-red-500/40 bg-neutral-950/95 backdrop-blur-md text-red-200 px-4 py-3 rounded-xl text-xs shadow-2xl flex items-center justify-between gap-3">
+            <div className="border border-white/50 bg-neutral-950/95 backdrop-blur-md text-white px-4 py-3 rounded-xl text-xs shadow-2xl flex items-center justify-between gap-3">
               <span>{errorMsg}</span>
               <button
                 type="button"
