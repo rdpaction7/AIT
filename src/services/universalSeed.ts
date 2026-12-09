@@ -1,11 +1,13 @@
+import popularCatalog1000 from '../data/popularCatalog1000.json';
 import {
+  batchSaveMediaItems,
+  deleteMediaItem,
   fetchAllMediaSourcesAdmin,
   fetchCategories,
-  saveMediaItem,
   syncGenreCategories,
+  type MediaDraftInput,
 } from './firestoreService';
-import { fetchOmdbDetails } from './omdbService';
-import type { MediaItem } from '../types';
+import type { MediaItem, MediaSourceSecret } from '../types';
 
 export interface RequestedUniversalMovie {
   tmdbId: number;
@@ -23,211 +25,355 @@ export interface RequestedUniversalMovie {
   };
 }
 
-export const REQUESTED_UNIVERSAL_MOVIES: RequestedUniversalMovie[] = [
-  {
-    tmdbId: 1339713,
-    universalUrl: 'https://sleepy.lat/m/obsession-1339713/w',
-    mediaUrl:
-      'https://hls.shegu.net/39135465.m3u8?sign=87b0b20bb16c5fd1d3eb881314ab905a9835a12bHs5&t=1796805234&client=febbox&KEY7=febbox_video_quality_list_v4&KEY8=2614595&IP=2a02%3Ac207%3A2336%3A1229%3A%3A1&platform=web',
-    fallback: {
-      title: 'Obsession',
-      description:
-        "After breaking the mysterious 'One Wish Willow' to win his crush's heart, a hopeless romantic finds himself getting exactly what he asked for.",
-      releaseYear: 2026,
-      posterUrl: 'https://image.tmdb.org/t/p/w780/bRwnj8WEKBCvmfeUNOukJPwB43K.jpg',
-      durationSeconds: 109 * 60,
-      authorOrCreator: 'Curry Barker',
-      genres: ['Horror', 'Thriller'],
-      imdbId: 'tt37287335',
-    },
+export interface UniversalSeedSyncSummary {
+  added: number;
+  updated: number;
+  removedDuplicates: number;
+  survivingCatalog: MediaItem[];
+}
+
+interface RawCatalogMovieEntry {
+  tmdbId: number;
+  imdbId: string;
+  title: string;
+  description: string;
+  releaseYear: number;
+  posterUrl: string;
+  durationSeconds: number;
+  authorOrCreator: string;
+  genres: string[];
+  universalUrl: string;
+  mediaUrl?: string;
+}
+
+export const REQUESTED_UNIVERSAL_MOVIES: RequestedUniversalMovie[] = (
+  popularCatalog1000 as RawCatalogMovieEntry[]
+).map((m) => ({
+  tmdbId: m.tmdbId,
+  universalUrl: m.universalUrl,
+  mediaUrl: m.mediaUrl || '',
+  fallback: {
+    title: m.title,
+    description: m.description,
+    releaseYear: m.releaseYear,
+    posterUrl: m.posterUrl,
+    durationSeconds: m.durationSeconds,
+    authorOrCreator: m.authorOrCreator,
+    genres: m.genres,
+    imdbId: m.imdbId,
   },
-  {
-    tmdbId: 656908,
-    universalUrl: 'https://sleepy.lat/m/ramayana-rise-of-a-legend-656908/w',
-    mediaUrl:
-      'https://hls.shegu.net/40095071.m3u8?sign=fc5a3c52e7addb92cb49cf97931805a876ed92e4Hs5&t=1796805800&client=febbox&KEY7=febbox_video_quality_list_v4&KEY8=2614436&IP=2a02%3Ac207%3A2336%3A1229%3A%3A1&platform=web',
-    fallback: {
-      title: 'Ramayana: Rise of a Legend',
-      description:
-        'An ancient epic follows a young prince and princess whose marriage and subsequent exile mark the beginning of a legendary confrontation between righteousness and tyranny.',
-      releaseYear: 2026,
-      posterUrl: 'https://image.tmdb.org/t/p/w780/vBQ7wks68OhJKlb3RnXSl2yXBXK.jpg',
-      durationSeconds: 193 * 60,
-      authorOrCreator: 'Nitesh Tiwari',
-      genres: ['Action', 'Adventure', 'Drama'],
-      imdbId: 'tt27988879',
-    },
-  },
-  {
-    tmdbId: 1163258,
-    universalUrl: 'https://sleepy.lat/m/12th-fail-1163258/w',
-    mediaUrl:
-      'https://hls.shegu.net/9376895.m3u8?sign=9ec3bc4e9504c09593ecdb1cf6966173bf7b1172H02&t=1796804629&client=febbox&KEY7=febbox_video_quality_list_v4&KEY8=2613645&IP=2a02%3Ac207%3A2336%3A1229%3A%3A1&platform=web',
-    fallback: {
-      title: '12th Fail',
-      description:
-        'Based on the true story of IPS officer Manoj Kumar Sharma, 12th Fail sheds light on fearlessly embracing the idea of restarting your academic journey and reclaiming your destiny.',
-      releaseYear: 2023,
-      posterUrl: 'https://image.tmdb.org/t/p/w780/eebUPRI4Z5e1Z7Hev4JZAwMIFkX.jpg',
-      durationSeconds: 146 * 60,
-      authorOrCreator: 'Vidhu Vinod Chopra',
-      genres: ['Drama'],
-      imdbId: 'tt23849204',
-    },
-  },
-  {
-    tmdbId: 20453,
-    universalUrl: 'https://sleepy.lat/m/3-idiots-20453/w',
-    mediaUrl: 'https://cookiebakers23blog.xyz/play/6c8b118154df842f/master.m3u8',
-    fallback: {
-      title: '3 Idiots',
-      description:
-        'Two friends are searching for their long lost companion. They revisit their college days and recall the memories of their friend who inspired them to think differently.',
-      releaseYear: 2009,
-      posterUrl: 'https://image.tmdb.org/t/p/w780/66A9MqXOyVFCssoloscw79z8Tew.jpg',
-      durationSeconds: 171 * 60,
-      authorOrCreator: 'Rajkumar Hirani',
-      genres: ['Drama', 'Comedy'],
-      imdbId: 'tt1187043',
-    },
-  },
-  {
-    tmdbId: 579974,
-    universalUrl: 'https://sleepy.lat/m/rrr-579974/w',
-    mediaUrl: 'https://cookiebakers23blog.xyz/play/d9bc747a25eb097e/master.m3u8',
-    fallback: {
-      title: 'RRR',
-      description:
-        "A fictional history of two legendary revolutionaries' journey away from home before they began fighting for their country in the 1920s.",
-      releaseYear: 2022,
-      posterUrl: 'https://image.tmdb.org/t/p/w780/wE0I6efAW4cDDmZQWtwZMOW44EJ.jpg',
-      durationSeconds: 187 * 60,
-      authorOrCreator: 'S. S. Rajamouli',
-      genres: ['Action', 'History', 'Drama'],
-      imdbId: 'tt8178634',
-    },
-  },
-];
+}));
+
+export function normalizeMediaTitleKey(title: string): string {
+  return (title || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
+function normalizeUniversalUrlKey(url: string): string {
+  return (url || '').trim().toLowerCase().replace(/\/+$/, '');
+}
+
+function areLikelyDuplicates(
+  a: MediaItem,
+  b: MediaItem,
+  secretsMap: Record<string, MediaSourceSecret>
+): boolean {
+  if (a.id === b.id) return false;
+  if (a.isJellyfin || b.isJellyfin || a.id.startsWith('jf_') || b.id.startsWith('jf_')) {
+    return false;
+  }
+
+  const aImdb = (a.imdbId || '').trim().toLowerCase();
+  const bImdb = (b.imdbId || '').trim().toLowerCase();
+  if (aImdb && bImdb) {
+    return aImdb === bImdb;
+  }
+
+  if (a.tmdbId && b.tmdbId) {
+    return a.tmdbId === b.tmdbId;
+  }
+
+  const aUniv = normalizeUniversalUrlKey(secretsMap[a.id]?.universalUrl || '');
+  const bUniv = normalizeUniversalUrlKey(secretsMap[b.id]?.universalUrl || '');
+  if (aUniv && bUniv && aUniv === bUniv) {
+    return true;
+  }
+
+  if (a.category !== b.category) return false;
+
+  const aTitle = normalizeMediaTitleKey(a.title);
+  const bTitle = normalizeMediaTitleKey(b.title);
+  if (!aTitle || !bTitle || aTitle !== bTitle) return false;
+
+  if (a.releaseYear && b.releaseYear && Math.abs(a.releaseYear - b.releaseYear) > 1) {
+    return false;
+  }
+
+  return true;
+}
+
+function scoreCanonicalCandidate(
+  item: MediaItem,
+  secretsMap: Record<string, MediaSourceSecret>
+): number {
+  const sec = secretsMap[item.id];
+  let score = 0;
+  if (sec?.mediaUrl) score += 100;
+  if (sec?.universalUrl) score += 50;
+  if (item.tmdbId) score += 30;
+  if (item.imdbId) score += 20;
+  if (item.thumbnailUrl) score += 10;
+  if (item.description) score += 5;
+  score += Math.min(item.viewCount || 0, 500) * 0.01;
+  return score;
+}
 
 export async function ensureRequestedUniversalMovies(
   catalog: MediaItem[],
   adminUid: string,
   syncExistingStreams = false
-): Promise<number> {
-  const missing = REQUESTED_UNIVERSAL_MOVIES.filter(
-    (req) => !catalog.some((item) => item.imdbId === req.fallback.imdbId || item.tmdbId === req.tmdbId)
-  );
+): Promise<UniversalSeedSyncSummary> {
+  const firestoreItems = catalog.filter((item) => !item.isJellyfin && !item.id.startsWith('jf_'));
+  let secretsMap: Record<string, MediaSourceSecret> = {};
+  try {
+    secretsMap = await fetchAllMediaSourcesAdmin(1500);
+  } catch {
+    secretsMap = {};
+  }
 
-  let updatedExisting = 0;
-  if (syncExistingStreams && catalog.length > 0) {
-    try {
-      const secretsMap = await fetchAllMediaSourcesAdmin(200);
-      for (const req of REQUESTED_UNIVERSAL_MOVIES) {
-        const existingItem = catalog.find(
-          (item) => item.imdbId === req.fallback.imdbId || item.tmdbId === req.tmdbId
-        );
-        if (!existingItem || !req.mediaUrl) continue;
-        const sec = secretsMap[existingItem.id];
-        if (!sec?.mediaUrl) {
-          await saveMediaItem(
-            {
-              id: existingItem.id,
-              title: existingItem.title,
-              description: existingItem.description,
-              category: existingItem.category,
-              genres: existingItem.genres,
-              releaseYear: existingItem.releaseYear,
-              thumbnailUrl: existingItem.thumbnailUrl,
-              sourceType: 'direct',
-              mediaUrl: req.mediaUrl,
-              embedUrl: sec?.embedUrl || '',
-              universalUrl: sec?.universalUrl || req.universalUrl,
-              subtitleUrl: sec?.subtitleUrl || '',
-              durationSeconds: existingItem.durationSeconds,
-              authorOrCreator: existingItem.authorOrCreator,
-              featured: existingItem.featured,
-              externalSourceId: sec?.externalSourceId || '',
-              imdbId: existingItem.imdbId || req.fallback.imdbId,
-              tmdbId: existingItem.tmdbId ?? req.tmdbId,
-              tmdbMediaType: existingItem.tmdbMediaType || 'movie',
-            },
-            adminUid
-          );
-          updatedExisting += 1;
-        }
-      }
-    } catch {
-      // Non-fatal if admin sources read fails
+  // 1. Remove duplicate movies in Firestore catalog while keeping the highest-quality canonical doc
+  const clusters: MediaItem[][] = [];
+  for (const item of firestoreItems) {
+    const matchedCluster = clusters.find((cluster) =>
+      cluster.some((member) => areLikelyDuplicates(member, item, secretsMap))
+    );
+    if (matchedCluster) {
+      matchedCluster.push(item);
+    } else {
+      clusters.push([item]);
     }
   }
 
-  if (missing.length === 0) return updatedExisting;
+  let removedDuplicates = 0;
+  const survivingCatalog: MediaItem[] = [];
+  const mergedSecrets = new Map<
+    string,
+    Partial<MediaSourceSecret> & { imdbId?: string | null; tmdbId?: number | null }
+  >();
 
-  let existingCategories = await fetchCategories().catch(() => []);
-  let added = 0;
+  for (const cluster of clusters) {
+    if (cluster.length === 1) {
+      survivingCatalog.push(cluster[0]);
+      continue;
+    }
 
-  for (const entry of missing) {
-    try {
-      let title = entry.fallback.title;
-      let description = entry.fallback.description;
-      let releaseYear: number | null = entry.fallback.releaseYear;
-      let thumbnailUrl = entry.fallback.posterUrl;
-      let durationSeconds: number | null = entry.fallback.durationSeconds;
-      let authorOrCreator = entry.fallback.authorOrCreator;
-      let genres = entry.fallback.genres;
-      let category: MediaItem['category'] = 'movie';
+    const sorted = [...cluster].sort(
+      (a, b) => scoreCanonicalCandidate(b, secretsMap) - scoreCanonicalCandidate(a, secretsMap)
+    );
+    const keeper = sorted[0];
+    const duplicates = sorted.slice(1);
 
-      if (entry.fallback.imdbId) {
+    let bestImdb = keeper.imdbId || null;
+    let bestTmdb = keeper.tmdbId ?? null;
+    const keeperSec = secretsMap[keeper.id];
+    let bestUniversal = keeperSec?.universalUrl || '';
+    let bestMediaUrl = keeperSec?.mediaUrl || '';
+    let bestEmbedUrl = keeperSec?.embedUrl || '';
+    let bestSubtitleUrl = keeperSec?.subtitleUrl || '';
+
+    for (const dup of duplicates) {
+      if (!bestImdb && dup.imdbId) bestImdb = dup.imdbId;
+      if (!bestTmdb && dup.tmdbId) bestTmdb = dup.tmdbId;
+      const dupSec = secretsMap[dup.id];
+      if (!bestUniversal && dupSec?.universalUrl) bestUniversal = dupSec.universalUrl;
+      if (!bestMediaUrl && dupSec?.mediaUrl) bestMediaUrl = dupSec.mediaUrl;
+      if (!bestEmbedUrl && dupSec?.embedUrl) bestEmbedUrl = dupSec.embedUrl;
+      if (!bestSubtitleUrl && dupSec?.subtitleUrl) bestSubtitleUrl = dupSec.subtitleUrl;
+
+      if (removedDuplicates < 100) {
         try {
-          const details = await fetchOmdbDetails({ imdbId: entry.fallback.imdbId });
-          if (details?.title) {
-            title = details.title;
-            description = details.description || description;
-            releaseYear = details.releaseYear ?? releaseYear;
-            if (details.posterUrl) thumbnailUrl = details.posterUrl;
-            durationSeconds = details.durationSeconds ?? durationSeconds;
-            authorOrCreator = details.authorOrCreator || authorOrCreator;
-            if (details.genres?.length) genres = details.genres;
-            category = details.category || category;
-          }
-        } catch {
-          // Fall back to curated metadata
+          await deleteMediaItem(dup.id);
+          removedDuplicates += 1;
+        } catch (err) {
+          console.error(`Failed deleting duplicate media item ${dup.id}:`, err);
         }
       }
+    }
 
-      await saveMediaItem(
-        {
-          title,
-          description,
-          category,
-          genres,
-          releaseYear,
-          thumbnailUrl,
-          sourceType: 'direct',
-          mediaUrl: entry.mediaUrl,
-          embedUrl: '',
-          universalUrl: entry.universalUrl,
-          subtitleUrl: '',
-          durationSeconds,
-          authorOrCreator,
-          featured: false,
-          externalSourceId: '',
-          imdbId: entry.fallback.imdbId,
-          tmdbId: entry.tmdbId,
-          tmdbMediaType: 'movie',
-        },
-        adminUid
-      );
+    mergedSecrets.set(keeper.id, {
+      universalUrl: bestUniversal,
+      mediaUrl: bestMediaUrl,
+      embedUrl: bestEmbedUrl,
+      subtitleUrl: bestSubtitleUrl,
+      imdbId: bestImdb,
+      tmdbId: bestTmdb,
+    });
+    survivingCatalog.push({
+      ...keeper,
+      imdbId: bestImdb,
+      tmdbId: bestTmdb,
+    });
+  }
 
-      if (genres.length > 0) {
-        await syncGenreCategories(genres, category, existingCategories).catch(() => {});
-        existingCategories = await fetchCategories().catch(() => existingCategories);
-      }
-      added += 1;
-    } catch (err) {
-      console.error(`Failed seeding universal movie ${entry.tmdbId}:`, err);
+  // Fast O(1) lookup maps across surviving catalog
+  const byImdb = new Map<string, MediaItem>();
+  const byTmdb = new Map<number, MediaItem>();
+  const byUniv = new Map<string, MediaItem>();
+  const byMovieTitle = new Map<string, MediaItem>();
+  const usedIds = new Set<string>();
+
+  for (const item of survivingCatalog) {
+    usedIds.add(item.id);
+    const imdb = (item.imdbId || '').trim().toLowerCase();
+    if (imdb && !byImdb.has(imdb)) byImdb.set(imdb, item);
+    if (item.tmdbId && !byTmdb.has(item.tmdbId)) byTmdb.set(item.tmdbId, item);
+    const univ = normalizeUniversalUrlKey(secretsMap[item.id]?.universalUrl || '');
+    if (univ && !byUniv.has(univ)) byUniv.set(univ, item);
+    if (item.category === 'movie') {
+      const tk = normalizeMediaTitleKey(item.title);
+      if (tk && !byMovieTitle.has(tk)) byMovieTitle.set(tk, item);
     }
   }
 
-  return added + updatedExisting;
+  // 2. Collect batch updates + all missing movies out of the 1,000-movie catalog
+  const batchEntries: Array<{ input: MediaDraftInput; mediaId: string; isNew: boolean }> = [];
+  let updatedCount = 0;
+  let addedCount = 0;
+  const allNewGenres = new Set<string>();
+
+  for (const req of REQUESTED_UNIVERSAL_MOVIES) {
+    const reqImdb = req.fallback.imdbId.trim().toLowerCase();
+    const reqUniv = normalizeUniversalUrlKey(req.universalUrl);
+    const reqTitleKey = normalizeMediaTitleKey(req.fallback.title);
+
+    const existingItem =
+      (reqImdb ? byImdb.get(reqImdb) : undefined) ||
+      byTmdb.get(req.tmdbId) ||
+      (reqUniv ? byUniv.get(reqUniv) : undefined) ||
+      (reqTitleKey ? byMovieTitle.get(reqTitleKey) : undefined);
+
+    if (existingItem) {
+      const merged = mergedSecrets.get(existingItem.id);
+      const sec = secretsMap[existingItem.id];
+      const curMediaUrl = (merged?.mediaUrl ?? sec?.mediaUrl ?? '').trim();
+      const curUnivUrl = (merged?.universalUrl ?? sec?.universalUrl ?? '').trim();
+      const hasLegacySheguToken =
+        Boolean(req.mediaUrl) &&
+        curMediaUrl.includes('hls.shegu.net') &&
+        curMediaUrl !== req.mediaUrl;
+      const needsSync =
+        mergedSecrets.has(existingItem.id) ||
+        !curUnivUrl ||
+        !existingItem.imdbId ||
+        !existingItem.tmdbId ||
+        (syncExistingStreams && Boolean(req.mediaUrl) && (!curMediaUrl || hasLegacySheguToken));
+
+      if (needsSync) {
+        const nextMediaUrl =
+          syncExistingStreams && req.mediaUrl && (!curMediaUrl || hasLegacySheguToken)
+            ? req.mediaUrl
+            : curMediaUrl || req.mediaUrl;
+        const nextUnivUrl = curUnivUrl || req.universalUrl;
+
+        batchEntries.push({
+          mediaId: existingItem.id,
+          isNew: false,
+          input: {
+            id: existingItem.id,
+            title: existingItem.title,
+            description: existingItem.description || req.fallback.description,
+            category: existingItem.category,
+            genres: existingItem.genres.length > 0 ? existingItem.genres : req.fallback.genres,
+            releaseYear: existingItem.releaseYear ?? req.fallback.releaseYear,
+            thumbnailUrl: existingItem.thumbnailUrl || req.fallback.posterUrl,
+            sourceType: 'direct',
+            mediaUrl: nextMediaUrl,
+            embedUrl: merged?.embedUrl ?? sec?.embedUrl ?? '',
+            universalUrl: nextUnivUrl,
+            subtitleUrl: merged?.subtitleUrl ?? sec?.subtitleUrl ?? '',
+            durationSeconds: existingItem.durationSeconds ?? req.fallback.durationSeconds,
+            authorOrCreator: existingItem.authorOrCreator || req.fallback.authorOrCreator,
+            featured: existingItem.featured,
+            externalSourceId: sec?.externalSourceId || '',
+            imdbId: existingItem.imdbId || req.fallback.imdbId,
+            tmdbId: existingItem.tmdbId ?? req.tmdbId,
+            tmdbMediaType: existingItem.tmdbMediaType || 'movie',
+          },
+        });
+        updatedCount += 1;
+      }
+      continue;
+    }
+
+    // Deterministic, Firestore-valid ID prevents creating duplicates if re-run
+    const deterministicId = `u_${req.tmdbId}`;
+    if (usedIds.has(deterministicId)) continue;
+    usedIds.add(deterministicId);
+
+    for (const g of req.fallback.genres) allNewGenres.add(g);
+
+    batchEntries.push({
+      mediaId: deterministicId,
+      isNew: true,
+      input: {
+        id: deterministicId,
+        title: req.fallback.title,
+        description: req.fallback.description,
+        category: 'movie',
+        genres: req.fallback.genres,
+        releaseYear: req.fallback.releaseYear,
+        thumbnailUrl: req.fallback.posterUrl,
+        sourceType: 'direct',
+        mediaUrl: req.mediaUrl,
+        embedUrl: '',
+        universalUrl: req.universalUrl,
+        subtitleUrl: '',
+        durationSeconds: req.fallback.durationSeconds,
+        authorOrCreator: req.fallback.authorOrCreator,
+        featured: false,
+        externalSourceId: '',
+        imdbId: req.fallback.imdbId,
+        tmdbId: req.tmdbId,
+        tmdbMediaType: 'movie',
+      },
+    });
+    survivingCatalog.push({
+      id: deterministicId,
+      title: req.fallback.title,
+      description: req.fallback.description,
+      category: 'movie',
+      genres: req.fallback.genres,
+      releaseYear: req.fallback.releaseYear,
+      thumbnailUrl: req.fallback.posterUrl,
+      sourceType: 'direct',
+      streamRef: '',
+      hasSubtitle: false,
+      durationSeconds: req.fallback.durationSeconds,
+      authorOrCreator: req.fallback.authorOrCreator,
+      featured: false,
+      viewCount: 0,
+      imdbId: req.fallback.imdbId,
+      tmdbId: req.tmdbId,
+      tmdbMediaType: 'movie',
+      createdBy: adminUid,
+    });
+    addedCount += 1;
+  }
+
+  if (batchEntries.length > 0) {
+    await batchSaveMediaItems(batchEntries, adminUid);
+  }
+
+  if (allNewGenres.size > 0) {
+    const existingCategories = await fetchCategories().catch(() => []);
+    await syncGenreCategories(Array.from(allNewGenres), 'movie', existingCategories).catch(
+      () => {}
+    );
+  }
+
+  return {
+    added: addedCount,
+    updated: updatedCount,
+    removedDuplicates,
+    survivingCatalog,
+  };
 }

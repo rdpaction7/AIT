@@ -49,7 +49,10 @@ import {
   fetchUserEntitlement,
 } from './services/premiumService';
 import { categoryPluralLabel, matchesTopPill } from './lib/validators';
-import { ensureRequestedUniversalMovies } from './services/universalSeed';
+import {
+  ensureRequestedUniversalMovies,
+  normalizeMediaTitleKey,
+} from './services/universalSeed';
 import type {
   ActiveTab,
   AppView,
@@ -189,6 +192,7 @@ export default function App() {
   const [topPill, setTopPill] = useState<TopFilterPill>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [activeSearchQuery, setActiveSearchQuery] = useState('');
+  const [homeVisibleCount, setHomeVisibleCount] = useState(48);
   const [aiSearching, setAiSearching] = useState(false);
   const [aiSearchResult, setAiSearchResult] = useState<{
     matchedIds: string[];
@@ -235,10 +239,55 @@ export default function App() {
     [isAdmin, userEntitlement, premiumTiers]
   );
 
-  // Combined catalog (Firestore catalog + synced Jellyfin items)
+  // Combined catalog (Firestore catalog + synced Jellyfin items), deduplicated on display
   const combinedCatalog = useMemo(() => {
-    if (jellyfinItems.length === 0) return catalog;
-    return [...catalog, ...jellyfinItems];
+    const raw = jellyfinItems.length === 0 ? catalog : [...catalog, ...jellyfinItems];
+    const seenImdb = new Map<string, number>();
+    const seenTmdb = new Map<number, number>();
+    const seenTitleCat = new Map<string, number>();
+    const result: MediaItem[] = [];
+
+    const itemRichness = (m: MediaItem) =>
+      (m.tmdbId ? 4 : 0) + (m.imdbId ? 3 : 0) + (m.thumbnailUrl ? 2 : 0) + (m.description ? 1 : 0);
+
+    for (const item of raw) {
+      const imdb = (item.imdbId || '').trim().toLowerCase();
+      const tmdb = item.tmdbId || 0;
+      const titleKey = `${item.category}:${normalizeMediaTitleKey(item.title)}`;
+
+      let matchIdx: number | undefined;
+      if (imdb && seenImdb.has(imdb)) {
+        matchIdx = seenImdb.get(imdb);
+      } else if (tmdb && seenTmdb.has(tmdb)) {
+        matchIdx = seenTmdb.get(tmdb);
+      } else if (titleKey && seenTitleCat.has(titleKey)) {
+        const candidateIdx = seenTitleCat.get(titleKey)!;
+        const existing = result[candidateIdx];
+        const exImdb = (existing.imdbId || '').trim().toLowerCase();
+        const exTmdb = existing.tmdbId || 0;
+        const idsConflict =
+          (imdb && exImdb && imdb !== exImdb) || (tmdb && exTmdb && tmdb !== exTmdb);
+        if (!idsConflict) {
+          matchIdx = candidateIdx;
+        }
+      }
+
+      if (matchIdx !== undefined) {
+        if (itemRichness(item) > itemRichness(result[matchIdx])) {
+          result[matchIdx] = item;
+          if (imdb) seenImdb.set(imdb, matchIdx);
+          if (tmdb) seenTmdb.set(tmdb, matchIdx);
+        }
+        continue;
+      }
+
+      const idx = result.length;
+      result.push(item);
+      if (imdb) seenImdb.set(imdb, idx);
+      if (tmdb) seenTmdb.set(tmdb, idx);
+      if (titleKey && !seenTitleCat.has(titleKey)) seenTitleCat.set(titleKey, idx);
+    }
+    return result;
   }, [catalog, jellyfinItems]);
 
   const libraryMap = useMemo(() => {
@@ -584,6 +633,7 @@ export default function App() {
 
   const handleSubmitSearch = async (q: string) => {
     const clean = q.trim();
+    setHomeVisibleCount(48);
     setActiveSearchQuery(clean);
     setAiSearchResult(null);
     setAiError(null);
@@ -596,6 +646,7 @@ export default function App() {
   const handleAiSearch = async (q: string) => {
     const clean = q.trim();
     if (!clean) return;
+    setHomeVisibleCount(48);
     setAiSearching(true);
     setAiError(null);
     setActiveSearchQuery(clean);
@@ -1173,7 +1224,10 @@ export default function App() {
               <button
                 key={pill.key}
                 type="button"
-                onClick={() => setTopPill(pill.key)}
+                onClick={() => {
+                  setTopPill(pill.key);
+                  setHomeVisibleCount(48);
+                }}
                 className={`px-4 py-2 rounded-full text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
                   topPill === pill.key
                     ? 'bg-white text-black'
@@ -1302,21 +1356,34 @@ export default function App() {
                 <p className="text-sm text-neutral-400">No matching media found.</p>
               </div>
             ) : (
-              <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4">
-                {filteredCatalog.map((item) => {
-                  const lock = getMediaLock(item);
-                  return (
-                    <MediaCard
-                      key={item.id}
-                      item={item}
-                      libraryEntry={libraryMap[item.id]}
-                      onSelect={(id) => navigateTo({ name: 'detail', mediaId: id })}
-                      onToggleBookmark={handleToggleBookmark}
-                      isLocked={lock.locked}
-                      requiredTierBadge={lock.badge}
-                    />
-                  );
-                })}
+              <div className="space-y-6">
+                <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4">
+                  {filteredCatalog.slice(0, homeVisibleCount).map((item) => {
+                    const lock = getMediaLock(item);
+                    return (
+                      <MediaCard
+                        key={item.id}
+                        item={item}
+                        libraryEntry={libraryMap[item.id]}
+                        onSelect={(id) => navigateTo({ name: 'detail', mediaId: id })}
+                        onToggleBookmark={handleToggleBookmark}
+                        isLocked={lock.locked}
+                        requiredTierBadge={lock.badge}
+                      />
+                    );
+                  })}
+                </div>
+                {filteredCatalog.length > homeVisibleCount && (
+                  <div className="text-center pt-2">
+                    <button
+                      type="button"
+                      onClick={() => setHomeVisibleCount((c) => c + 48)}
+                      className="h-10 px-6 rounded-full border border-neutral-800 text-xs font-medium text-white hover:bg-neutral-900"
+                    >
+                      Show more ({filteredCatalog.length - homeVisibleCount} remaining)
+                    </button>
+                  </div>
+                )}
               </div>
             )}
           </section>

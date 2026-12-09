@@ -17,6 +17,7 @@ import {
   deleteCategory,
   deleteExternalSource,
   deleteMediaItem,
+  fetchAllMedia,
   fetchAllMediaSourcesAdmin,
   fetchAllUsersAdmin,
   fetchMediaSourceSecret,
@@ -167,6 +168,10 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
   const [bgExtractNote, setBgExtractNote] = useState<string>('');
   const [extractedStreamUrl, setExtractedStreamUrl] = useState<string>('');
   const [lastExtractError, setLastExtractError] = useState<string | null>(null);
+  const [batchExtracting, setBatchExtracting] = useState(false);
+  const batchExtractAbortRef = useRef(false);
+  const [catalogSearch, setCatalogSearch] = useState('');
+  const [catalogVisibleCount, setCatalogVisibleCount] = useState(50);
   const lastExtractErrorRef = useRef<string | null>(null);
   const sourceUrlInputRef = useRef<string>('');
   sourceUrlInputRef.current = sourceUrlInput;
@@ -681,29 +686,48 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
           </div>
         </div>
 
-        <button
-          type="button"
-          disabled={busy}
-          onClick={async () => {
-            setBusy(true);
-            setErrorMsg(null);
-            try {
-              const seeded = await ensureRequestedUniversalMovies(
-                catalog,
-                user.uid,
-                true
-              );
+        <div className="flex items-center gap-2 ml-auto shrink-0">
+          <button
+            type="button"
+            disabled={busy && !batchExtracting}
+            onClick={async () => {
+              if (batchExtracting) {
+                batchExtractAbortRef.current = true;
+                setStatusMsg('Stopping background HLS extraction...');
+                return;
+              }
+              batchExtractAbortRef.current = false;
+              setBatchExtracting(true);
+              setErrorMsg(null);
+              try {
+                const latestCatalog = await fetchAllMedia(1500).catch(() => catalog);
+                const secretsMap = await fetchAllMediaSourcesAdmin(1500).catch(
+                  (): Record<string, MediaSourceSecret> => ({})
+                );
+                const pending = latestCatalog.filter((item) => {
+                  if (item.isJellyfin || item.id.startsWith('jf_') || item.sourceType === 'embed') {
+                    return false;
+                  }
+                  const sec = secretsMap[item.id];
+                  return Boolean(sec?.universalUrl?.trim()) && !sec?.mediaUrl?.trim();
+                });
 
-              let extractedExtra = 0;
-              const secretsMap = await fetchAllMediaSourcesAdmin(200).catch(
-                (): Record<string, MediaSourceSecret> => ({})
-              );
-              const token = auth.currentUser ? await auth.currentUser.getIdToken() : '';
-              for (const item of catalog) {
-                if (item.isJellyfin || item.id.startsWith('jf_') || item.sourceType === 'embed') continue;
-                const sec = secretsMap[item.id];
-                const univ = sec?.universalUrl?.trim();
-                if (univ && !sec?.mediaUrl) {
+                if (pending.length === 0) {
+                  setStatusMsg('All Universal URL movies already have extracted HLS streams.');
+                  return;
+                }
+
+                const token = auth.currentUser ? await auth.currentUser.getIdToken() : '';
+                let doneCount = 0;
+                let extractedCount = 0;
+                for (const item of pending) {
+                  if (batchExtractAbortRef.current) break;
+                  const sec = secretsMap[item.id];
+                  const univ = sec?.universalUrl?.trim() || '';
+                  doneCount += 1;
+                  setStatusMsg(
+                    `Extracting HLS (${doneCount}/${pending.length}): ${item.title}... (${extractedCount} saved)`
+                  );
                   try {
                     const extractRes = await fetchWith429Retry('/api/admin/extract-hls', {
                       method: 'POST',
@@ -742,33 +766,75 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                         },
                         user.uid
                       );
-                      extractedExtra += 1;
+                      extractedCount += 1;
                     }
                   } catch {
-                    // Continue other items cleanly
+                    // Continue remaining movies cleanly
                   }
                 }
+                await onRefreshData();
+                setStatusMsg(
+                  batchExtractAbortRef.current
+                    ? `Stopped HLS extraction (${extractedCount} stream URLs saved).`
+                    : `Completed HLS extraction: saved ${extractedCount} stream URLs.`
+                );
+              } catch (err) {
+                setErrorMsg(extractReadableError(err, 'Failed during batch HLS extraction.'));
+              } finally {
+                setBatchExtracting(false);
               }
+            }}
+            className="h-9 px-3.5 rounded-full border border-neutral-800 text-xs text-white hover:bg-neutral-900 disabled:opacity-40 flex items-center gap-1.5"
+          >
+            <Zap className="w-3.5 h-3.5" />
+            <span>{batchExtracting ? 'Stop Extract' : 'Extract HLS'}</span>
+          </button>
 
-              const updated = await reSealAllAdminSources(catalog);
-              await onRefreshData();
-              const totalAdded = seeded + extractedExtra;
-              setStatusMsg(
-                totalAdded > 0
-                  ? `Extracted/added ${totalAdded} stream URL${totalAdded === 1 ? '' : 's'} and re-sealed ${updated} stream tokens.`
-                  : `Re-sealed ${updated} stream tokens.`
-              );
-            } catch (err) {
-              setErrorMsg(extractReadableError(err, 'Failed to sync stream tokens.'));
-            } finally {
-              setBusy(false);
-            }
-          }}
-          className="h-9 px-3.5 rounded-full border border-neutral-800 text-xs text-white hover:bg-neutral-900 disabled:opacity-40 flex items-center gap-1.5 shrink-0 ml-auto"
-        >
-          <RefreshCw className="w-3.5 h-3.5" />
-          <span>Sync Streams</span>
-        </button>
+          <button
+            type="button"
+            disabled={busy || batchExtracting}
+            onClick={async () => {
+              setBusy(true);
+              setErrorMsg(null);
+              try {
+                const syncSummary = await ensureRequestedUniversalMovies(
+                  catalog,
+                  user.uid,
+                  true
+                );
+
+                const latestCatalog = await fetchAllMedia(1500).catch(
+                  () => syncSummary.survivingCatalog
+                );
+                const updated = await reSealAllAdminSources(latestCatalog);
+                await onRefreshData();
+                const totalSynced = syncSummary.added + syncSummary.updated;
+                const parts: string[] = [];
+                if (syncSummary.removedDuplicates > 0) {
+                  parts.push(
+                    `removed ${syncSummary.removedDuplicates} duplicate${syncSummary.removedDuplicates === 1 ? '' : 's'}`
+                  );
+                }
+                if (totalSynced > 0) {
+                  parts.push(
+                    `synced ${totalSynced} movie${totalSynced === 1 ? '' : 's'}`
+                  );
+                }
+                parts.push(`re-sealed ${updated} stream token${updated === 1 ? '' : 's'}`);
+                const joined = parts.join(', ');
+                setStatusMsg(joined.charAt(0).toUpperCase() + joined.slice(1) + '.');
+              } catch (err) {
+                setErrorMsg(extractReadableError(err, 'Failed to sync stream tokens.'));
+              } finally {
+                setBusy(false);
+              }
+            }}
+            className="h-9 px-3.5 rounded-full border border-neutral-800 text-xs text-white hover:bg-neutral-900 disabled:opacity-40 flex items-center gap-1.5"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            <span>Sync Streams</span>
+          </button>
+        </div>
       </div>
 
       {/* Navigation Tabs */}
@@ -932,12 +998,24 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                     setExtractedStreamUrl(cached);
                     setLastExtractError(null);
                     if (!trimmedNext) setBgExtractNote('');
-                    if (sourceType !== 'embed' && !omdbInput.trim()) {
-                      const detected = parseImdbInput(next);
-                      if (detected?.imdbId) {
-                        setOmdbInput(detected.imdbId);
-                      } else if (detected?.title) {
-                        setOmdbInput(detected.title);
+                    if (sourceType !== 'embed' && trimmedNext) {
+                      const tmdbMatch = trimmedNext.match(
+                        /\/(m|s|tv)\/[a-z0-9-]+-(\d{1,10})(?:\/|$)/i
+                      );
+                      if (tmdbMatch) {
+                        const parsedId = Number(tmdbMatch[2]);
+                        if (Number.isInteger(parsedId) && parsedId > 0) {
+                          setTmdbId(parsedId);
+                          setTmdbMediaType(tmdbMatch[1].toLowerCase() === 'm' ? 'movie' : 'tv');
+                        }
+                      }
+                      if (!omdbInput.trim()) {
+                        const detected = parseImdbInput(next);
+                        if (detected?.imdbId) {
+                          setOmdbInput(detected.imdbId);
+                        } else if (detected?.title) {
+                          setOmdbInput(detected.title);
+                        }
                       }
                     }
                   }}
@@ -1065,60 +1143,99 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
           </form>
 
           {/* Catalog Table */}
-          <div className="border border-neutral-800 rounded-2xl overflow-hidden">
-            <div className="px-4 py-3 border-b border-neutral-900 flex items-center justify-between text-xs text-neutral-400">
-              <span>Existing Catalog ({catalog.length})</span>
-            </div>
-            {catalog.length === 0 ? (
-              <div className="p-6 text-center text-sm text-neutral-500">
-                No catalog items published yet.
-              </div>
-            ) : (
-              <div className="divide-y divide-neutral-900">
-                {catalog.map((item) => (
-                  <div
-                    key={item.id}
-                    className="px-4 py-3 flex items-center justify-between gap-3"
-                  >
-                    <div className="min-w-0">
-                      <div className="text-sm font-medium text-white truncate">{item.title}</div>
-                    </div>
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => startEditItem(item)}
-                        className="min-w-[36px] min-h-[36px] rounded-full border border-neutral-800 flex items-center justify-center text-neutral-300 hover:text-white"
-                        aria-label="Edit item"
-                      >
-                        <Edit3 className="w-3.5 h-3.5" />
-                      </button>
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={async () => {
-                          setBusy(true);
-                          setErrorMsg(null);
-                          try {
-                            await deleteMediaItem(item.id);
-                            await onRefreshData();
-                            setStatusMsg(`Deleted "${item.title}".`);
-                          } catch (err) {
-                            setErrorMsg(extractReadableError(err, 'Failed to delete media item.'));
-                          } finally {
-                            setBusy(false);
-                          }
-                        }}
-                        className="min-w-[36px] min-h-[36px] rounded-full border border-neutral-800 flex items-center justify-center text-neutral-300 hover:text-white disabled:opacity-40"
-                        aria-label="Delete item"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
+          {(() => {
+            const q = catalogSearch.trim().toLowerCase();
+            const filteredAdminCatalog = q
+              ? catalog.filter(
+                  (item) =>
+                    item.title.toLowerCase().includes(q) ||
+                    String(item.tmdbId || '').includes(q) ||
+                    (item.imdbId || '').toLowerCase().includes(q)
+                )
+              : catalog;
+            const visibleRows = filteredAdminCatalog.slice(0, catalogVisibleCount);
+            const hasMoreRows = filteredAdminCatalog.length > visibleRows.length;
+
+            return (
+              <div className="border border-neutral-800 rounded-2xl overflow-hidden">
+                <div className="px-4 py-3 border-b border-neutral-900 flex flex-wrap items-center justify-between gap-2 text-xs text-neutral-400">
+                  <span>Existing Catalog ({filteredAdminCatalog.length})</span>
+                  <input
+                    type="text"
+                    value={catalogSearch}
+                    onChange={(e) => {
+                      setCatalogSearch(e.target.value);
+                      setCatalogVisibleCount(50);
+                    }}
+                    placeholder="Filter catalog..."
+                    className="h-8 px-3 rounded-full bg-black border border-neutral-800 text-xs text-white placeholder:text-neutral-500 focus:outline-none focus:border-neutral-500 w-44 sm:w-56"
+                  />
+                </div>
+                {filteredAdminCatalog.length === 0 ? (
+                  <div className="p-6 text-center text-sm text-neutral-500">
+                    {catalog.length === 0 ? 'No catalog items published yet.' : 'No matching titles.'}
                   </div>
-                ))}
+                ) : (
+                  <>
+                    <div className="divide-y divide-neutral-900">
+                      {visibleRows.map((item) => (
+                        <div
+                          key={item.id}
+                          className="px-4 py-3 flex items-center justify-between gap-3"
+                        >
+                          <div className="min-w-0">
+                            <div className="text-sm font-medium text-white truncate">{item.title}</div>
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => startEditItem(item)}
+                              className="min-w-[36px] min-h-[36px] rounded-full border border-neutral-800 flex items-center justify-center text-neutral-300 hover:text-white"
+                              aria-label="Edit item"
+                            >
+                              <Edit3 className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={async () => {
+                                setBusy(true);
+                                setErrorMsg(null);
+                                try {
+                                  await deleteMediaItem(item.id);
+                                  await onRefreshData();
+                                  setStatusMsg(`Deleted "${item.title}".`);
+                                } catch (err) {
+                                  setErrorMsg(extractReadableError(err, 'Failed to delete media item.'));
+                                } finally {
+                                  setBusy(false);
+                                }
+                              }}
+                              className="min-w-[36px] min-h-[36px] rounded-full border border-neutral-800 flex items-center justify-center text-neutral-300 hover:text-white disabled:opacity-40"
+                              aria-label="Delete item"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                    {hasMoreRows && (
+                      <div className="p-3 border-t border-neutral-900 text-center">
+                        <button
+                          type="button"
+                          onClick={() => setCatalogVisibleCount((c) => c + 100)}
+                          className="h-9 px-5 rounded-full border border-neutral-800 text-xs text-white hover:bg-neutral-900"
+                        >
+                          Show more ({filteredAdminCatalog.length - visibleRows.length} remaining)
+                        </button>
+                      </div>
+                    )}
+                  </>
+                )}
               </div>
-            )}
-          </div>
+            );
+          })()}
         </div>
       )}
 

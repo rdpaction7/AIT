@@ -710,6 +710,76 @@ async function startServer() {
     }
   });
 
+  app.post('/api/admin/seal-sources-batch', async (req, res) => {
+    try {
+      const authHeader = req.headers.authorization || '';
+      const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      if (!idToken) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      await verifyAdminFirebaseToken(idToken);
+
+      const items = Array.isArray(req.body?.items) ? req.body.items : [];
+      if (items.length === 0) {
+        res.json({ results: {} });
+        return;
+      }
+      if (items.length > 500) {
+        res.status(400).json({ error: 'Maximum 500 items per batch seal request.' });
+        return;
+      }
+
+      const results: Record<string, { streamRef: string; hasSubtitle: boolean }> = {};
+      const now = Date.now();
+      for (const rawItem of items) {
+        const id = typeof rawItem?.id === 'string' ? rawItem.id.trim() : '';
+        if (!id) continue;
+        const cleanMediaRaw =
+          typeof rawItem.mediaUrl === 'string' && rawItem.mediaUrl.trim()
+            ? validatePublicUrl(rawItem.mediaUrl).toString()
+            : '';
+        const cleanMedia = cleanMediaRaw ? unwrapWrapperPlayerUrl(cleanMediaRaw) : '';
+        const cleanEmbed =
+          typeof rawItem.embedUrl === 'string' && rawItem.embedUrl.trim()
+            ? validatePublicUrl(rawItem.embedUrl).toString()
+            : '';
+        const cleanSub =
+          typeof rawItem.subtitleUrl === 'string' && rawItem.subtitleUrl.trim()
+            ? validatePublicUrl(rawItem.subtitleUrl).toString()
+            : '';
+        const cleanUniversal =
+          typeof rawItem.universalUrl === 'string' && rawItem.universalUrl.trim()
+            ? validatePublicUrl(rawItem.universalUrl).toString()
+            : '';
+
+        if (!cleanMedia && !cleanEmbed && !cleanUniversal) {
+          results[id] = { streamRef: '', hasSubtitle: Boolean(cleanSub) };
+          continue;
+        }
+
+        const payload: SealedSourcePayload = {
+          mediaUrl: cleanMedia,
+          embedUrl: cleanEmbed,
+          subtitleUrl: cleanSub,
+          ...(cleanUniversal ? { universalUrl: cleanUniversal } : {}),
+          sourceType: typeof rawItem.sourceType === 'string' ? rawItem.sourceType : 'direct',
+          iat: now,
+        };
+
+        results[id] = {
+          streamRef: sealToken(payload),
+          hasSubtitle: Boolean(cleanSub),
+        };
+      }
+
+      res.json({ results });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to batch seal media sources.';
+      res.status(msg.includes('Admin') ? 403 : 400).json({ error: msg });
+    }
+  });
+
   // ==========================================
   // --- AIT Premium & Rewarded Ad Endpoints ---
   // ==========================================
@@ -1045,7 +1115,7 @@ async function startServer() {
       'https://sleepy.lat/m/obsession-1339713/w',
       {
         streamUrl:
-          'https://hls.shegu.net/39135465.m3u8?sign=87b0b20bb16c5fd1d3eb881314ab905a9835a12bHs5&t=1796805234&client=febbox&KEY7=febbox_video_quality_list_v4&KEY8=2614595&IP=2a02%3Ac207%3A2336%3A1229%3A%3A1&platform=web',
+          'https://hls.shegu.net/39135465.m3u8?sign=8d4a1df2cb8c9a56480b71ac0d9ab5ddfab21cbeH02&t=1796836739&client=febbox&KEY7=febbox_oauth_file_get_play_url_user&KEY8=2561274&IP=31.56.52.116',
         updatedAt: Date.now(),
       },
     ],
@@ -1053,7 +1123,7 @@ async function startServer() {
       'https://sleepy.lat/m/ramayana-rise-of-a-legend-656908/w',
       {
         streamUrl:
-          'https://hls.shegu.net/40095071.m3u8?sign=fc5a3c52e7addb92cb49cf97931805a876ed92e4Hs5&t=1796805800&client=febbox&KEY7=febbox_video_quality_list_v4&KEY8=2614436&IP=2a02%3Ac207%3A2336%3A1229%3A%3A1&platform=web',
+          'https://hls.shegu.net/40095071.m3u8?sign=a59def1194d70bc63fbddbca954f5472c96b735cHs5&t=1796836867&client=febbox&KEY7=febbox_oauth_file_get_play_url_user&KEY8=2554410&IP=31.56.52.116',
         updatedAt: Date.now(),
       },
     ],
@@ -1061,7 +1131,7 @@ async function startServer() {
       'https://sleepy.lat/m/12th-fail-1163258/w',
       {
         streamUrl:
-          'https://hls.shegu.net/9376895.m3u8?sign=9ec3bc4e9504c09593ecdb1cf6966173bf7b1172H02&t=1796804629&client=febbox&KEY7=febbox_video_quality_list_v4&KEY8=2613645&IP=2a02%3Ac207%3A2336%3A1229%3A%3A1&platform=web',
+          'https://hls.shegu.net/9376895.m3u8?sign=c62a7717cd7101a7cbba0a3866fe10e73857edb7H02&t=1796836525&client=febbox&KEY7=febbox_oauth_file_get_play_url_user&KEY8=2565040&IP=31.56.52.116',
         updatedAt: Date.now(),
       },
     ],
@@ -1083,6 +1153,13 @@ async function startServer() {
       'https://sleepy.lat/m/interstellar-157336/w',
       {
         streamUrl: 'https://cookiebakers23blog.xyz/play/99ed9774b64515ad/master.m3u8',
+        updatedAt: Date.now(),
+      },
+    ],
+    [
+      'https://sleepy.lat/m/cars-920/w',
+      {
+        streamUrl: 'https://cookiebakers23blog.xyz/play/710804e5e58a03d2/master.m3u8',
         updatedAt: Date.now(),
       },
     ],
@@ -2902,13 +2979,7 @@ async function startServer() {
         viewport: { width: 1280, height: 720 },
         locale: 'en-US',
         timezoneId: 'America/New_York',
-        extraHTTPHeaders: {
-          'Accept-Language': 'en-US,en;q=0.9',
-          'sec-ch-ua': `"Chromium";v="${majorVersion}", "Not:A-Brand";v="24", "Google Chrome";v="${majorVersion}"`,
-          'sec-ch-ua-mobile': '?0',
-          'sec-ch-ua-platform': '"Linux"',
-          ...(opts?.referer ? { Referer: opts.referer } : {}),
-        },
+        ...(opts?.referer ? { extraHTTPHeaders: { Referer: opts.referer } } : {}),
       });
       if (opts?.cookie) {
         const cookieEntries = opts.cookie
@@ -2928,61 +2999,29 @@ async function startServer() {
         }
       }
 
-      // Stealth navigator/client-hints + jrcramos/video_link_extractor hooks in every frame
-      await ctx.addInitScript(
-        ({ major, fullVer }) => {
-          try {
-            Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
-            Object.defineProperty(navigator, 'languages', { get: () => ['en-US', 'en'] });
-            Object.defineProperty(navigator, 'platform', { get: () => 'Linux x86_64' });
-            Object.defineProperty(navigator, 'hardwareConcurrency', { get: () => 8 });
-            Object.defineProperty(navigator, 'deviceMemory', { get: () => 8 });
-            const wChrome = window as unknown as { chrome?: Record<string, unknown> };
-            if (!wChrome.chrome) {
-              Object.defineProperty(window, 'chrome', {
-                value: { runtime: {}, app: {} },
-                configurable: true,
-              });
-            }
-            Object.defineProperty(navigator, 'plugins', {
-              get: () => [
-                { name: 'PDF Viewer' },
-                { name: 'Chrome PDF Viewer' },
-                { name: 'Chromium PDF Viewer' },
-              ],
+      // Stealth navigator hooks + stream extraction interceptors in every frame
+      await ctx.addInitScript(() => {
+        try {
+          Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+          Object.defineProperty(navigator, 'languages', { get: () => ['en-US', 'en'] });
+          Object.defineProperty(navigator, 'platform', { get: () => 'Linux x86_64' });
+          Object.defineProperty(navigator, 'hardwareConcurrency', { get: () => 8 });
+          Object.defineProperty(navigator, 'deviceMemory', { get: () => 8 });
+          const wChrome = window as unknown as { chrome?: Record<string, unknown> };
+          if (!wChrome.chrome) {
+            Object.defineProperty(window, 'chrome', {
+              value: { runtime: {}, app: {} },
+              configurable: true,
             });
-            if ('userAgentData' in navigator) {
-              Object.defineProperty(navigator, 'userAgentData', {
-                get: () => ({
-                  brands: [
-                    { brand: 'Chromium', version: major },
-                    { brand: 'Not:A-Brand', version: '24' },
-                    { brand: 'Google Chrome', version: major },
-                  ],
-                  mobile: false,
-                  platform: 'Linux',
-                  getHighEntropyValues: async () => ({
-                    architecture: 'x86',
-                    bitness: '64',
-                    brands: [
-                      { brand: 'Chromium', version: major },
-                      { brand: 'Not:A-Brand', version: '24' },
-                      { brand: 'Google Chrome', version: major },
-                    ],
-                    fullVersionList: [
-                      { brand: 'Chromium', version: fullVer },
-                      { brand: 'Google Chrome', version: fullVer },
-                    ],
-                    mobile: false,
-                    model: '',
-                    platform: 'Linux',
-                    platformVersion: '6.1.0',
-                    uaFullVersion: fullVer,
-                  }),
-                }),
-              });
-            }
-          } catch {}
+          }
+          Object.defineProperty(navigator, 'plugins', {
+            get: () => [
+              { name: 'PDF Viewer' },
+              { name: 'Chrome PDF Viewer' },
+              { name: 'Chromium PDF Viewer' },
+            ],
+          });
+        } catch {}
 
           const w = window as unknown as {
             __aitMediaHits?: Array<{ raw: string; via: string }>;
@@ -3061,9 +3100,7 @@ async function startServer() {
               }
             } catch {}
           });
-        },
-        { major: majorVersion, fullVer: browserVersion }
-      );
+      });
 
       const page = await ctx.newPage();
 
@@ -3241,8 +3278,11 @@ async function startServer() {
       await page.goto(unwrapped, { waitUntil: 'domcontentloaded', timeout: 18000 }).catch(() => {});
 
       let clickedPlayOnce = false;
-      for (let step = 0; step < 18; step += 1) {
-        if (Date.now() - startTimeMs > 28000) break;
+      for (let step = 0; step < 40; step += 1) {
+        if (Date.now() - startTimeMs > 56000) break;
+        await page.mouse
+          .move(240 + ((step * 27) % 760), 220 + (step % 5) * 20, { steps: 3 })
+          .catch(() => {});
         await page.waitForTimeout(1400);
 
         let videoAttached = false;

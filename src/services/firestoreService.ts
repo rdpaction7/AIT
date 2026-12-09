@@ -12,6 +12,7 @@ import {
   serverTimestamp,
   setDoc,
   updateDoc,
+  writeBatch,
 } from 'firebase/firestore';
 import { getDownloadURL, ref, uploadBytes } from 'firebase/storage';
 import type { User } from 'firebase/auth';
@@ -106,9 +107,42 @@ export async function sealSourceOnServer(payload: {
   };
 }
 
+export async function sealSourcesBatchOnServer(
+  items: Array<{
+    id: string;
+    mediaUrl: string;
+    embedUrl: string;
+    subtitleUrl: string;
+    universalUrl?: string;
+    sourceType: string;
+  }>
+): Promise<Record<string, { streamRef: string; hasSubtitle: boolean }>> {
+  const currentUser = auth.currentUser;
+  if (!currentUser) {
+    throw new Error('Admin authentication required to seal media streams.');
+  }
+  const idToken = await currentUser.getIdToken();
+  const res = await fetchWith429Retry('/api/admin/seal-sources-batch', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
+    },
+    body: JSON.stringify({ items }),
+  });
+  const data = await safeParseJsonResponse<{
+    results?: Record<string, { streamRef: string; hasSubtitle: boolean }>;
+    error?: string;
+  }>(res, 'Failed to batch seal media stream sources.');
+  if (!res.ok) {
+    throw new Error(data.error || 'Failed to batch seal media stream sources.');
+  }
+  return data.results || {};
+}
+
 // --- Media Catalog ---
 
-export async function fetchAllMedia(maxItems = 200): Promise<MediaItem[]> {
+export async function fetchAllMedia(maxItems = 1500): Promise<MediaItem[]> {
   const path = 'media';
   try {
     const q = query(collection(db, path), orderBy('createdAt', 'desc'), limit(maxItems));
@@ -122,7 +156,7 @@ export async function fetchAllMedia(maxItems = 200): Promise<MediaItem[]> {
 export function subscribeToCatalog(
   onData: (items: MediaItem[]) => void,
   onError: (error: Error) => void,
-  maxItems = 200
+  maxItems = 1500
 ): () => void {
   const path = 'media';
   const q = query(collection(db, path), orderBy('createdAt', 'desc'), limit(maxItems));
@@ -162,7 +196,7 @@ export async function fetchMediaSourceSecret(
 }
 
 export async function fetchAllMediaSourcesAdmin(
-  maxItems = 200
+  maxItems = 1500
 ): Promise<Record<string, MediaSourceSecret>> {
   const path = 'media_sources';
   try {
@@ -320,6 +354,146 @@ export async function saveMediaItem(
   }
 }
 
+export async function batchSaveMediaItems(
+  entries: Array<{ input: MediaDraftInput; mediaId: string; isNew: boolean }>,
+  adminUid: string
+): Promise<number> {
+  if (entries.length === 0) return 0;
+  let savedCount = 0;
+
+  // 200 items * 2 writes (media_sources + media) = 400 ops per Firestore writeBatch (limit 500)
+  const CHUNK_SIZE = 200;
+  for (let i = 0; i < entries.length; i += CHUNK_SIZE) {
+    const chunk = entries.slice(i, i + CHUNK_SIZE);
+    const sanitized = chunk.map(({ input, mediaId, isNew }) => {
+      const cleanGenres = input.genres
+        .map((g) => clampString(g, 50))
+        .filter(Boolean)
+        .slice(0, 10);
+      const cleanYear =
+        input.releaseYear && input.releaseYear >= 1888 && input.releaseYear <= 2100
+          ? Math.round(input.releaseYear)
+          : null;
+      const cleanDuration =
+        input.durationSeconds && input.durationSeconds >= 0 && input.durationSeconds <= 864000
+          ? Math.round(input.durationSeconds)
+          : null;
+      const cleanMediaUrl = sanitizeUrlOrEmpty(input.mediaUrl, 8192);
+      const cleanEmbedUrl = sanitizeUrlOrEmpty(input.embedUrl, 8192);
+      const cleanUniversalUrl = sanitizeUrlOrEmpty(input.universalUrl || '', 8192);
+      const cleanSubtitleUrl = sanitizeUrlOrEmpty(input.subtitleUrl, 8192);
+      const rawThumb = input.thumbnailUrl.trim();
+      const cleanThumbUrl = rawThumb.startsWith('/')
+        ? clampString(rawThumb, 2048)
+        : sanitizeUrlOrEmpty(rawThumb, 2048);
+      const cleanImdbId =
+        typeof input.imdbId === 'string' && /^tt\d{1,15}$/i.test(input.imdbId.trim())
+          ? input.imdbId.trim()
+          : null;
+      const cleanTmdbId =
+        input.tmdbId && Number.isInteger(input.tmdbId) && input.tmdbId >= 1 && input.tmdbId <= 999999999
+          ? input.tmdbId
+          : null;
+      const cleanTmdbMediaType: 'movie' | 'tv' | '' =
+        input.tmdbMediaType === 'movie' || input.tmdbMediaType === 'tv' ? input.tmdbMediaType : '';
+
+      return {
+        mediaId,
+        isNew,
+        input,
+        cleanGenres,
+        cleanYear,
+        cleanDuration,
+        cleanMediaUrl,
+        cleanEmbedUrl,
+        cleanUniversalUrl,
+        cleanSubtitleUrl,
+        cleanThumbUrl,
+        cleanImdbId,
+        cleanTmdbId,
+        cleanTmdbMediaType,
+      };
+    });
+
+    const sealedMap = await sealSourcesBatchOnServer(
+      sanitized.map((s) => ({
+        id: s.mediaId,
+        mediaUrl: s.cleanMediaUrl,
+        embedUrl: s.cleanEmbedUrl,
+        universalUrl: s.cleanUniversalUrl,
+        subtitleUrl: s.cleanSubtitleUrl,
+        sourceType: s.input.sourceType,
+      }))
+    );
+
+    const batch = writeBatch(db);
+    for (const s of sanitized) {
+      const sealed = sealedMap[s.mediaId] || { streamRef: '', hasSubtitle: Boolean(s.cleanSubtitleUrl) };
+      batch.set(doc(db, 'media_sources', s.mediaId), {
+        mediaUrl: s.cleanMediaUrl,
+        embedUrl: s.cleanEmbedUrl,
+        universalUrl: s.cleanUniversalUrl,
+        subtitleUrl: s.cleanSubtitleUrl,
+        externalSourceId: clampString(s.input.externalSourceId || '', 128),
+        updatedAt: serverTimestamp(),
+      });
+
+      const mediaDocRef = doc(db, 'media', s.mediaId);
+      if (s.isNew) {
+        batch.set(mediaDocRef, {
+          title: clampString(s.input.title, 200),
+          description: clampString(s.input.description, 3000),
+          category: s.input.category,
+          genres: s.cleanGenres,
+          releaseYear: s.cleanYear,
+          thumbnailUrl: s.cleanThumbUrl,
+          sourceType: s.input.sourceType,
+          streamRef: sealed.streamRef,
+          hasSubtitle: sealed.hasSubtitle,
+          durationSeconds: s.cleanDuration,
+          authorOrCreator: clampString(s.input.authorOrCreator, 200),
+          featured: Boolean(s.input.featured),
+          viewCount: 0,
+          imdbId: s.cleanImdbId,
+          tmdbId: s.cleanTmdbId,
+          tmdbMediaType: s.cleanTmdbMediaType,
+          createdBy: adminUid,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        batch.update(mediaDocRef, {
+          title: clampString(s.input.title, 200),
+          description: clampString(s.input.description, 3000),
+          category: s.input.category,
+          genres: s.cleanGenres,
+          releaseYear: s.cleanYear,
+          thumbnailUrl: s.cleanThumbUrl,
+          sourceType: s.input.sourceType,
+          streamRef: sealed.streamRef,
+          hasSubtitle: sealed.hasSubtitle,
+          durationSeconds: s.cleanDuration,
+          authorOrCreator: clampString(s.input.authorOrCreator, 200),
+          featured: Boolean(s.input.featured),
+          imdbId: s.cleanImdbId,
+          tmdbId: s.cleanTmdbId,
+          tmdbMediaType: s.cleanTmdbMediaType,
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
+
+    try {
+      await batch.commit();
+      savedCount += sanitized.length;
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, 'media');
+    }
+  }
+
+  return savedCount;
+}
+
 export async function deleteMediaItem(mediaId: string): Promise<void> {
   const path = `media/${mediaId}`;
   try {
@@ -461,45 +635,65 @@ export async function deleteEpisodeItem(mediaId: string, episodeId: string): Pro
 }
 
 export async function reSealAllAdminSources(catalog: MediaItem[]): Promise<number> {
-  let updatedCount = 0;
-  for (const item of catalog) {
-    if (item.isJellyfin || item.id.startsWith('jf_')) continue;
-    const secret = await fetchMediaSourceSecret(item.id);
+  const firestoreItems = catalog.filter((item) => !item.isJellyfin && !item.id.startsWith('jf_'));
+  if (firestoreItems.length === 0) return 0;
+
+  const secretsMap = await fetchAllMediaSourcesAdmin(Math.max(1500, firestoreItems.length + 100));
+  const pendingUpdates: Array<{
+    mediaId: string;
+    mediaUrl: string;
+    embedUrl: string;
+    universalUrl: string;
+    subtitleUrl: string;
+    sourceType: string;
+  }> = [];
+
+  for (const item of firestoreItems) {
+    const secret = secretsMap[item.id];
     if (secret && (secret.mediaUrl || secret.embedUrl || secret.universalUrl)) {
-      const sealed = await sealSourceOnServer({
+      pendingUpdates.push({
+        mediaId: item.id,
         mediaUrl: secret.mediaUrl || '',
         embedUrl: secret.embedUrl || '',
         universalUrl: secret.universalUrl || '',
         subtitleUrl: secret.subtitleUrl || '',
         sourceType: item.sourceType,
       });
-      await updateDoc(doc(db, 'media', item.id), {
+    }
+  }
+
+  let updatedCount = 0;
+  const CHUNK_SIZE = 400;
+  for (let i = 0; i < pendingUpdates.length; i += CHUNK_SIZE) {
+    const chunk = pendingUpdates.slice(i, i + CHUNK_SIZE);
+    const sealedMap = await sealSourcesBatchOnServer(
+      chunk.map((c) => ({
+        id: c.mediaId,
+        mediaUrl: c.mediaUrl,
+        embedUrl: c.embedUrl,
+        universalUrl: c.universalUrl,
+        subtitleUrl: c.subtitleUrl,
+        sourceType: c.sourceType,
+      }))
+    );
+    const batch = writeBatch(db);
+    for (const c of chunk) {
+      const sealed = sealedMap[c.mediaId];
+      if (!sealed) continue;
+      batch.update(doc(db, 'media', c.mediaId), {
         streamRef: sealed.streamRef,
         hasSubtitle: sealed.hasSubtitle,
         updatedAt: serverTimestamp(),
       });
-      updatedCount += 1;
     }
-
-    const eps = await fetchEpisodes(item.id);
-    for (const ep of eps) {
-      const epSecret = await fetchMediaSourceSecret(ep.id);
-      if (epSecret && (epSecret.mediaUrl || epSecret.embedUrl)) {
-        const sealedEp = await sealSourceOnServer({
-          mediaUrl: epSecret.mediaUrl || '',
-          embedUrl: epSecret.embedUrl || '',
-          subtitleUrl: epSecret.subtitleUrl || '',
-          sourceType: ep.sourceType,
-        });
-        await updateDoc(doc(db, 'media', item.id, 'episodes', ep.id), {
-          streamRef: sealedEp.streamRef,
-          hasSubtitle: sealedEp.hasSubtitle,
-          updatedAt: serverTimestamp(),
-        });
-        updatedCount += 1;
-      }
+    try {
+      await batch.commit();
+      updatedCount += chunk.length;
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, 'media');
     }
   }
+
   return updatedCount;
 }
 

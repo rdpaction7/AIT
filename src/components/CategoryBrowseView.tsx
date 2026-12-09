@@ -34,9 +34,11 @@ export const CategoryBrowseView: React.FC<CategoryBrowseViewProps> = ({
   const [selectedGenre, setSelectedGenre] = useState<string>(initialGenre || 'all');
   const [sortBy, setSortBy] = useState<SortOption>('newest');
   const [videoSubFilter, setVideoSubFilter] = useState<'all' | 'movie' | 'tv_show' | 'anime'>('all');
+  const [visibleCount, setVisibleCount] = useState(48);
 
   React.useEffect(() => {
     setSelectedGenre(initialGenre || 'all');
+    setVisibleCount(48);
   }, [initialGenre, category]);
 
   const baseItems = useMemo(() => {
@@ -186,21 +188,34 @@ export const CategoryBrowseView: React.FC<CategoryBrowseViewProps> = ({
           </p>
         </div>
       ) : (
-        <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4">
-          {filteredItems.map((item) => {
-            const lock = getMediaLock?.(item);
-            return (
-              <MediaCard
-                key={item.id}
-                item={item}
-                libraryEntry={libraryMap[item.id]}
-                onSelect={onSelectMedia}
-                onToggleBookmark={onToggleBookmark}
-                isLocked={lock?.locked}
-                requiredTierBadge={lock?.badge}
-              />
-            );
-          })}
+        <div className="space-y-6">
+          <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4">
+            {filteredItems.slice(0, visibleCount).map((item) => {
+              const lock = getMediaLock?.(item);
+              return (
+                <MediaCard
+                  key={item.id}
+                  item={item}
+                  libraryEntry={libraryMap[item.id]}
+                  onSelect={onSelectMedia}
+                  onToggleBookmark={onToggleBookmark}
+                  isLocked={lock?.locked}
+                  requiredTierBadge={lock?.badge}
+                />
+              );
+            })}
+          </div>
+          {filteredItems.length > visibleCount && (
+            <div className="text-center pt-2">
+              <button
+                type="button"
+                onClick={() => setVisibleCount((c) => c + 48)}
+                className="h-10 px-6 rounded-full border border-neutral-800 text-xs font-medium text-white hover:bg-neutral-900"
+              >
+                Show more ({filteredItems.length - visibleCount} remaining)
+              </button>
+            </div>
+          )}
         </div>
       )}
     </div>
