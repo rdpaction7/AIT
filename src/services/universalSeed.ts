@@ -1,6 +1,6 @@
 import { fetchCategories, saveMediaItem, syncGenreCategories } from './firestoreService';
-import { fetchTmdbDetails, resolveTmdbPosterUrl } from './tmdbService';
-import type { MediaItem, TmdbApiConfig } from '../types';
+import { fetchOmdbDetails } from './omdbService';
+import type { MediaItem } from '../types';
 
 export interface RequestedUniversalMovie {
   tmdbId: number;
@@ -97,11 +97,10 @@ export const REQUESTED_UNIVERSAL_MOVIES: RequestedUniversalMovie[] = [
 
 export async function ensureRequestedUniversalMovies(
   catalog: MediaItem[],
-  adminUid: string,
-  tmdbConfig: TmdbApiConfig
+  adminUid: string
 ): Promise<number> {
   const missing = REQUESTED_UNIVERSAL_MOVIES.filter(
-    (req) => !catalog.some((item) => item.tmdbId === req.tmdbId)
+    (req) => !catalog.some((item) => item.imdbId === req.fallback.imdbId || item.tmdbId === req.tmdbId)
   );
   if (missing.length === 0) return 0;
 
@@ -119,15 +118,14 @@ export async function ensureRequestedUniversalMovies(
       let genres = entry.fallback.genres;
       let category: MediaItem['category'] = 'movie';
 
-      if (tmdbConfig?.apiKey && tmdbConfig.apiKey !== 'YOUR_TMDB_API_KEY_HERE') {
+      if (entry.fallback.imdbId) {
         try {
-          const details = await fetchTmdbDetails(tmdbConfig, entry.tmdbId, 'movie');
+          const details = await fetchOmdbDetails({ imdbId: entry.fallback.imdbId });
           if (details?.title) {
             title = details.title;
             description = details.description || description;
             releaseYear = details.releaseYear ?? releaseYear;
-            const resolvedPoster = resolveTmdbPosterUrl(details.posterPath, tmdbConfig.imageBaseUrl);
-            if (resolvedPoster) thumbnailUrl = resolvedPoster;
+            if (details.posterUrl) thumbnailUrl = details.posterUrl;
             durationSeconds = details.durationSeconds ?? durationSeconds;
             authorOrCreator = details.authorOrCreator || authorOrCreator;
             if (details.genres?.length) genres = details.genres;

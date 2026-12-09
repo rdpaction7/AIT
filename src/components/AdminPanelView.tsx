@@ -35,14 +35,10 @@ import { auth } from '../lib/firebase';
 import { fetchWith429Retry, safeParseJsonResponse } from '../lib/safeJson';
 import {
   buildEmbedTemplateUrl,
+  fetchOmdbDetails,
   fetchOmdbSeasonEpisodes,
+  parseImdbInput,
 } from '../services/omdbService';
-import {
-  fetchTmdbDetails,
-  parseTmdbCodeInput,
-  parseUniversalUrlTmdb,
-  resolveTmdbPosterUrl,
-} from '../services/tmdbService';
 import {
   authenticateJellyfin,
   fetchJellyfinLibraryItems,
@@ -61,7 +57,6 @@ import type {
   MediaSourceType,
   NvidiaAiConfig,
   OmdbApiConfig,
-  TmdbApiConfig,
   UserProfile,
 } from '../types';
 import { CustomSelect } from './CustomSelect';
@@ -75,7 +70,6 @@ interface AdminPanelViewProps {
   homepageConfig: HomepageConfig;
   aiConfig: NvidiaAiConfig;
   omdbConfig?: OmdbApiConfig;
-  tmdbConfig?: TmdbApiConfig;
   onBack: () => void;
   onRefreshData: () => Promise<void>;
   initialSection?: string;
@@ -146,7 +140,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
   externalSources,
   homepageConfig,
   aiConfig: _aiConfig,
-  tmdbConfig,
+  omdbConfig: _omdbConfig,
   onBack,
   onRefreshData,
   initialSection,
@@ -158,7 +152,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
-  // Content form state (strictly Stream Selector + Single URL + Auto-Fetching TMDB ID)
+  // Content form state (strictly Stream Selector + Single URL + Auto-Fetching IMDb/OMDb Metadata)
   const [editingId, setEditingId] = useState<string | undefined>(undefined);
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
@@ -177,9 +171,9 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
   const [tmdbMediaType, setTmdbMediaType] = useState<'movie' | 'tv' | ''>('');
   const [featured, setFeatured] = useState(false);
 
-  const [tmdbInput, setTmdbInput] = useState('');
-  const [tmdbBusy, setTmdbBusy] = useState(false);
-  const lastAutoFetchedTmdbRef = useRef<string>('');
+  const [omdbInput, setOmdbInput] = useState('');
+  const [omdbBusy, setOmdbBusy] = useState(false);
+  const lastAutoFetchedOmdbRef = useRef<string>('');
   const lastAutoPublishedKeyRef = useRef<string>('');
   const bgExtractPromisesRef = useRef<Map<string, Promise<string | null>>>(new Map());
   const extractedUrlCacheRef = useRef<Map<string, string>>(new Map());
@@ -412,12 +406,6 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
     );
   }
 
-  const effectiveTmdbConfig: TmdbApiConfig = tmdbConfig || {
-    apiKey: '',
-    endpoint: 'https://api.themoviedb.org/3',
-    imageBaseUrl: 'https://image.tmdb.org/t/p/w780',
-  };
-
   const resetContentForm = () => {
     setEditingId(undefined);
     setTitle('');
@@ -435,8 +423,8 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
     setImdbId('');
     setTmdbId(null);
     setTmdbMediaType('');
-    setTmdbInput('');
-    lastAutoFetchedTmdbRef.current = '';
+    setOmdbInput('');
+    lastAutoFetchedOmdbRef.current = '';
     setBgExtractingUrl(null);
     setBgExtractNote('');
     setFeatured(false);
@@ -487,13 +475,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
           extractedUrlCacheRef.current.set(cleanUrl, data.streamUrl);
           if (stillCurrent) {
             if (data.detectedTmdbId) {
-              setTmdbInput((prev) =>
-                prev.trim()
-                  ? prev
-                  : data.detectedTmdbType
-                  ? `${data.detectedTmdbType}/${data.detectedTmdbId}`
-                  : String(data.detectedTmdbId)
-              );
+              setOmdbInput((prev: string) => (prev.trim() ? prev : `tt${data.detectedTmdbId}`));
             }
             setBgExtractNote(
               force ? 'Stream force-extracted successfully!' : 'Stream extracted & cached in background.'
@@ -616,21 +598,20 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
     }
   };
 
-  const runTmdbFetch = async (rawInput: string, force = false) => {
-    const parsed = parseTmdbCodeInput(rawInput) || parseUniversalUrlTmdb(rawInput);
-    if (!parsed?.tmdbId) return;
-    const key = `${parsed.mediaType || 'auto'}:${parsed.tmdbId}`;
-    if (!force && lastAutoFetchedTmdbRef.current === key) return;
-    lastAutoFetchedTmdbRef.current = key;
+  const runOmdbFetch = async (rawInput: string, force = false) => {
+    const parsed = parseImdbInput(rawInput);
+    if (!parsed) return;
+    const key = parsed.imdbId ? `id:${parsed.imdbId}` : `title:${(parsed.title || '').toLowerCase()}`;
+    if (!force && lastAutoFetchedOmdbRef.current === key) return;
+    lastAutoFetchedOmdbRef.current = key;
 
-    setTmdbBusy(true);
+    setOmdbBusy(true);
     setErrorMsg(null);
     try {
-      const details = await fetchTmdbDetails(
-        effectiveTmdbConfig,
-        parsed.tmdbId,
-        parsed.mediaType || 'auto'
-      );
+      const details = await fetchOmdbDetails({
+        imdbId: parsed.imdbId,
+        title: parsed.title,
+      });
       setTitle(details.title);
       setDescription(details.description || '');
       setCategory(details.category || 'movie');
@@ -638,34 +619,29 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
       setReleaseYear(details.releaseYear ? String(details.releaseYear) : '');
       setDurationSeconds(details.durationSeconds ? String(details.durationSeconds) : '');
       setAuthorOrCreator(details.authorOrCreator || '');
-      setTmdbId(details.tmdbId);
-      setTmdbMediaType(details.tmdbMediaType);
-      const resolvedPoster = resolveTmdbPosterUrl(
-        details.posterPath,
-        effectiveTmdbConfig.imageBaseUrl
-      );
-      if (resolvedPoster) {
-        setThumbnailUrl(resolvedPoster);
+      setImdbId(details.imdbId || parsed.imdbId || '');
+      if (details.posterUrl) {
+        setThumbnailUrl(details.posterUrl);
       }
     } catch (err) {
-      setErrorMsg(extractReadableError(err, 'TMDB auto-fetch failed.'));
+      setErrorMsg(extractReadableError(err, 'OMDb metadata fetch failed.'));
     } finally {
-      setTmdbBusy(false);
+      setOmdbBusy(false);
     }
   };
 
-  // Auto-fetch TMDB details when admin enters or pastes a TMDB ID / URL
+  // Auto-fetch OMDb details when admin enters or pastes an IMDb ID / URL or title
   useEffect(() => {
-    const trimmed = tmdbInput.trim();
+    const trimmed = omdbInput.trim();
     if (!trimmed) return;
-    const parsed = parseTmdbCodeInput(trimmed) || parseUniversalUrlTmdb(trimmed);
-    if (!parsed?.tmdbId) return;
+    const parsed = parseImdbInput(trimmed);
+    if (!parsed?.imdbId && (!parsed?.title || parsed.title.length < 2)) return;
 
     const timer = setTimeout(() => {
-      void runTmdbFetch(trimmed);
-    }, 300);
+      void runOmdbFetch(trimmed);
+    }, 400);
     return () => clearTimeout(timer);
-  }, [tmdbInput]);
+  }, [omdbInput]);
 
   // Manual publish & manual force extract mode (automatic background extraction removed)
 
@@ -685,9 +661,11 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
     setImdbId(item.imdbId || '');
     setTmdbId(item.tmdbId ?? null);
     setTmdbMediaType(item.tmdbMediaType ?? '');
-    setTmdbInput(item.tmdbId ? String(item.tmdbId) : '');
-    lastAutoFetchedTmdbRef.current = item.tmdbId
-      ? `${item.tmdbMediaType || 'auto'}:${item.tmdbId}`
+    setOmdbInput(item.imdbId || item.title || '');
+    lastAutoFetchedOmdbRef.current = item.imdbId
+      ? `id:${item.imdbId}`
+      : item.title
+      ? `title:${item.title.toLowerCase()}`
       : '';
     setFeatured(item.featured);
     setSection('content');
@@ -711,8 +689,8 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
 
   const publishMediaItem = async () => {
     const cleanUrl = sourceUrlInput.trim();
-    if (!title.trim() || !tmdbId) {
-      setErrorMsg('Enter a valid TMDB ID so metadata is fetched before publishing.');
+    if (!title.trim()) {
+      setErrorMsg('Enter an IMDb ID or Title so metadata is fetched before publishing.');
       return;
     }
     if (!cleanUrl || !isValidHttpUrl(cleanUrl)) {
@@ -921,8 +899,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
             try {
               const seeded = await ensureRequestedUniversalMovies(
                 catalog,
-                user.uid,
-                effectiveTmdbConfig
+                user.uid
               );
               const updated = await reSealAllAdminSources(catalog);
               await onRefreshData();
@@ -1057,9 +1034,9 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
               <h2 className="text-base font-semibold text-white">
                 {editingId ? 'Edit Media Item' : 'Add Media Item'}
               </h2>
-              {tmdbId && (
+              {(imdbId || tmdbId) && (
                 <span className="px-2.5 py-0.5 rounded-full border border-neutral-800 text-[11px] font-mono text-neutral-300">
-                  TMDB #{tmdbId}
+                  {imdbId ? `IMDb #${imdbId}` : `TMDB #${tmdbId}`}
                 </span>
               )}
             </div>
@@ -1100,14 +1077,12 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                   onChange={(e) => {
                     const next = e.target.value;
                     setSourceUrlInput(next);
-                    if (sourceType !== 'embed' && !tmdbInput.trim()) {
-                      const detected = parseUniversalUrlTmdb(next);
-                      if (detected?.tmdbId) {
-                        setTmdbInput(
-                          detected.mediaType
-                            ? `${detected.mediaType}/${detected.tmdbId}`
-                            : String(detected.tmdbId)
-                        );
+                    if (sourceType !== 'embed' && !omdbInput.trim()) {
+                      const detected = parseImdbInput(next);
+                      if (detected?.imdbId) {
+                        setOmdbInput(detected.imdbId);
+                      } else if (detected?.title) {
+                        setOmdbInput(detected.title);
                       }
                     }
                   }}
@@ -1135,30 +1110,30 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
               </div>
             </div>
 
-            {/* 3. TMDB ID (Auto-Fetches Metadata & Auto-Publishes) */}
+            {/* 3. IMDb ID or Title (Auto-Fetches Metadata via OMDb) */}
             <div className="space-y-2.5">
               <div className="flex items-center justify-between">
                 <label className="block text-xs text-neutral-400">
-                  TMDB ID * (Auto-Fetches Metadata)
+                  IMDb ID or Title * (Auto-Fetches Metadata via OMDb)
                 </label>
-                {tmdbBusy && (
+                {omdbBusy && (
                   <span className="text-[11px] text-neutral-400 flex items-center gap-1">
                     <RefreshCw className="w-3 h-3 animate-spin" />
-                    Fetching TMDB...
+                    Fetching OMDb...
                   </span>
                 )}
               </div>
               <input
                 type="text"
-                value={tmdbInput}
-                onChange={(e) => setTmdbInput(e.target.value)}
+                value={omdbInput}
+                onChange={(e) => setOmdbInput(e.target.value)}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') {
                     e.preventDefault();
-                    void runTmdbFetch(tmdbInput, true);
+                    void runOmdbFetch(omdbInput, true);
                   }
                 }}
-                placeholder="e.g. 20453 or movie/579974"
+                placeholder="e.g. tt1375666 or Inception or https://www.imdb.com/title/..."
                 className="w-full h-11 px-3.5 rounded-xl bg-black border border-neutral-800 text-sm font-mono text-white focus:outline-none focus:border-neutral-500"
               />
 
@@ -1191,15 +1166,15 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
               )}
             </div>
 
-            {editingId ? (
-              <div className="flex items-center gap-3">
-                <button
-                  type="submit"
-                  disabled={busy || tmdbBusy}
-                  className="h-11 px-6 rounded-full bg-white text-black text-sm font-medium hover:bg-neutral-200 disabled:opacity-50 transition-colors"
-                >
-                  {busy ? 'Saving...' : 'Save Changes'}
-                </button>
+            <div className="flex items-center gap-3 pt-1">
+              <button
+                type="submit"
+                disabled={busy || omdbBusy || !title.trim() || !sourceUrlInput.trim()}
+                className="h-11 px-6 rounded-full bg-white text-black text-sm font-medium hover:bg-neutral-200 disabled:opacity-50 transition-colors"
+              >
+                {busy ? 'Publishing...' : editingId ? 'Save Changes' : 'Publish Media'}
+              </button>
+              {editingId && (
                 <button
                   type="button"
                   onClick={resetContentForm}
@@ -1207,16 +1182,8 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                 >
                   Cancel
                 </button>
-              </div>
-            ) : (
-              <div className="flex items-center justify-between gap-3 pt-1">
-                <span className="text-xs text-neutral-400">
-                  {busy
-                    ? 'Auto-publishing to catalog...'
-                    : 'Auto-extracts in background and publishes automatically once ID and URL are entered.'}
-                </span>
-              </div>
-            )}
+              )}
+            </div>
           </form>
 
           {/* Episode / Module Manager */}

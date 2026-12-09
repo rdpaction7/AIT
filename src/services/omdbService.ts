@@ -36,11 +36,21 @@ export function parseImdbInput(raw: string): {
   const clean = raw.trim();
   if (!clean) return null;
 
-  // Direct IMDb ID (e.g. tt1234567) or URL
+  // Direct IMDb ID (e.g. tt1234567) or IMDb title URL
   const match = clean.match(/(?:imdb\.com\/title\/)?(tt\d{5,12})/i);
   if (match) {
     return { imdbId: match[1].toLowerCase() };
   }
+
+  // Check if raw is a sleepy or other universal URL with title slug:
+  try {
+    const u = new URL(clean);
+    const slugMatch = u.pathname.match(/\/(?:m|s|tv)\/([a-z0-9-]+?)(?:-\d{1,10})?(?:\/|$)/i);
+    if (slugMatch && slugMatch[1]) {
+      const derived = slugMatch[1].replace(/[-_]+/g, ' ').trim();
+      if (derived) return { title: derived };
+    }
+  } catch {}
 
   return { title: clean };
 }

@@ -67,7 +67,6 @@ import type {
   OmdbApiConfig,
   PremiumTier,
   SearchHistoryEntry,
-  TmdbApiConfig,
   TopFilterPill,
   UserEntitlement,
   UserLibraryEntry,
@@ -103,19 +102,13 @@ export const NVIDIA_AI_CONFIG: NvidiaAiConfig = {
 };
 
 // ============================================================================
-// OMDB & TMDB API CONFIGURATION
+// OMDB API CONFIGURATION
 // OMDb API keys auto-rotate on quota exhaustion.
 // ============================================================================
 export const OMDB_API_CONFIG: OmdbApiConfig = {
   apiKey: '493ad2ce',
   apiKeys: ['493ad2ce', '74ec3cf3', 'e6de6623'],
   endpoint: 'https://www.omdbapi.com/',
-};
-
-export const TMDB_API_CONFIG: TmdbApiConfig = {
-  apiKey: 'YOUR_TMDB_API_KEY_HERE',
-  endpoint: 'https://api.themoviedb.org/3',
-  imageBaseUrl: 'https://image.tmdb.org/t/p/w780',
 };
 
 const TOP_PILLS: { key: TopFilterPill; label: string }[] = [
@@ -382,7 +375,7 @@ export default function App() {
     }
 
     universalSeedAttemptedRef.current = true;
-    void ensureRequestedUniversalMovies(catalog, user.uid, TMDB_API_CONFIG).catch((err) => {
+    void ensureRequestedUniversalMovies(catalog, user.uid).catch((err) => {
       console.error('Failed to ensure requested universal movies:', err);
       universalSeedAttemptedRef.current = false;
     });
@@ -802,7 +795,6 @@ export default function App() {
           homepageConfig={homepageConfig}
           aiConfig={NVIDIA_AI_CONFIG}
           omdbConfig={OMDB_API_CONFIG}
-          tmdbConfig={TMDB_API_CONFIG}
           initialSection={view.subSection}
           onBack={navigateBack}
           onRefreshData={loadCatalogData}
@@ -965,7 +957,7 @@ export default function App() {
             ))}
           </div>
 
-          {/* Browse by Genre (Auto-populated from TMDB & catalog) */}
+          {/* Browse by Genre (Auto-populated from catalog) */}
           {(() => {
             const genreSet = new Set<string>();
             combinedCatalog.forEach((m) => m.genres.forEach((g) => genreSet.add(g)));
