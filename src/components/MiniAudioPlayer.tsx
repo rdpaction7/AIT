@@ -42,7 +42,11 @@ export const MiniAudioPlayer: React.FC<MiniAudioPlayerProps> = ({
   const [repeatOne, setRepeatOne] = useState(false);
   const [showQueue, setShowQueue] = useState(false);
   const [audioError, setAudioError] = useState<string | null>(null);
+  const [refreshNonce, setRefreshNonce] = useState(0);
   const lastSavedRef = useRef<number>(0);
+  const autoRecoveryCountRef = useRef<number>(0);
+  const forceRefreshRef = useRef<boolean>(false);
+  const resumeAtRef = useRef<number>(0);
 
   const track = queue[currentIndex] || null;
   const directJellyfinUrl =
@@ -70,6 +74,10 @@ export const MiniAudioPlayer: React.FC<MiniAudioPlayerProps> = ({
           mediaId: track.id,
           category: track.category,
         });
+        if (forceRefreshRef.current) {
+          probeParams.set('refresh', '1');
+          forceRefreshRef.current = false;
+        }
         const headers: Record<string, string> = {};
         if (token) headers.Authorization = `Bearer ${token}`;
 
@@ -137,7 +145,7 @@ export const MiniAudioPlayer: React.FC<MiniAudioPlayerProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [track?.id, track?.streamRef, directJellyfinUrl]);
+  }, [track?.id, track?.streamRef, directJellyfinUrl, refreshNonce]);
 
   if (!track) return null;
 
@@ -168,9 +176,14 @@ export const MiniAudioPlayer: React.FC<MiniAudioPlayerProps> = ({
           const a = audioRef.current;
           if (!a) return;
           setDuration(Number.isFinite(a.duration) ? a.duration : 0);
-          if (startAtSeconds > 2 && a.duration && startAtSeconds < a.duration - 3) {
-            a.currentTime = startAtSeconds;
+          const resumeTarget = resumeAtRef.current > 2 ? resumeAtRef.current : startAtSeconds;
+          resumeAtRef.current = 0;
+          if (resumeTarget > 2 && a.duration && resumeTarget < a.duration - 3) {
+            a.currentTime = resumeTarget;
           }
+        }}
+        onPlaying={() => {
+          autoRecoveryCountRef.current = 0;
         }}
         onTimeUpdate={() => {
           const a = audioRef.current;
@@ -194,6 +207,14 @@ export const MiniAudioPlayer: React.FC<MiniAudioPlayerProps> = ({
         }}
         onError={() => {
           setPlaying(false);
+          if (!directJellyfinUrl && track.streamRef && autoRecoveryCountRef.current < 2) {
+            autoRecoveryCountRef.current += 1;
+            resumeAtRef.current = audioRef.current?.currentTime || 0;
+            forceRefreshRef.current = true;
+            setAudioError('Refreshing expired stream...');
+            setRefreshNonce((n) => n + 1);
+            return;
+          }
           setAudioError('Audio source unavailable.');
         }}
       />

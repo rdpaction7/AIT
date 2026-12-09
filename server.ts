@@ -1427,7 +1427,9 @@ async function startServer() {
           ))
       ) {
         clearTimeout(timeoutId);
+        hlsMasterManifestCache.delete(targetUrl);
         if (probeAttempt) {
+          hlsMasterManifestCache.delete(probeAttempt.finalUrl);
           await probeAttempt.upstream.body?.cancel().catch(() => {});
         }
         didRefreshUniversal = true;
@@ -1692,8 +1694,26 @@ async function startServer() {
     const cachedProbe = ffprobeCache.get(targetUrl);
     if (wantTranscode || cachedProbe?.needsRemux) {
       try {
+        if (sealed.universalUrl && sealed.sourceType !== 'embed') {
+          try {
+            const quickCheck = await probeUpstreamCandidate(targetUrl, AbortSignal.timeout(6000));
+            const expired = isUpstreamFailureOrHtml(
+              quickCheck.upstream,
+              quickCheck.finalUrl,
+              quickCheck.invalidHlsManifest
+            );
+            await quickCheck.upstream.body?.cancel().catch(() => {});
+            if (expired) {
+              const fresh = await resolveFreshUniversalStream(sealed.universalUrl, true);
+              if (fresh) targetUrl = fresh;
+            }
+          } catch {
+            const fresh = await resolveFreshUniversalStream(sealed.universalUrl, true);
+            if (fresh) targetUrl = fresh;
+          }
+        }
         validatePublicUrl(targetUrl, false);
-        const probeInfo = cachedProbe || (await inspectMediaWithFfprobe(targetUrl));
+        const probeInfo = ffprobeCache.get(targetUrl) || (await inspectMediaWithFfprobe(targetUrl));
 
         const ffArgs: string[] = [
           '-hide_banner',
@@ -1832,30 +1852,50 @@ async function startServer() {
       };
 
       const reqRange = typeof req.headers.range === 'string' ? req.headers.range : undefined;
-      let { response: upstream, finalUrl } = await safeFetchWithRedirects(targetUrl, {
-        method: 'GET',
-        headers: buildPlayHeaders(isPresignedS3, reqRange),
-        signal: controller.signal,
-      });
+      let upstream: Response | null = null;
+      let finalUrl = targetUrl;
 
-      // Retry without Range header if upstream rejects ranged requests with 403/416
-      if (!isPresignedS3 && (upstream.status === 403 || upstream.status === 416) && reqRange) {
-        await upstream.body?.cancel().catch(() => {});
-        const retry = await safeFetchWithRedirects(finalUrl, {
+      try {
+        const initialAttempt = await safeFetchWithRedirects(targetUrl, {
           method: 'GET',
-          headers: {
-            'User-Agent': BROWSER_UA,
-            Accept: '*/*',
-          },
+          headers: buildPlayHeaders(isPresignedS3, reqRange),
           signal: controller.signal,
         });
-        upstream = retry.response;
-        finalUrl = retry.finalUrl;
+        upstream = initialAttempt.response;
+        finalUrl = initialAttempt.finalUrl;
+
+        // Retry without Range header if upstream rejects ranged requests with 403/416
+        if (!isPresignedS3 && (upstream.status === 403 || upstream.status === 416) && reqRange) {
+          await upstream.body?.cancel().catch(() => {});
+          const retry = await safeFetchWithRedirects(finalUrl, {
+            method: 'GET',
+            headers: {
+              'User-Agent': BROWSER_UA,
+              Accept: '*/*',
+            },
+            signal: controller.signal,
+          });
+          upstream = retry.response;
+          finalUrl = retry.finalUrl;
+        }
+      } catch (initialErr) {
+        if (!sealed.universalUrl || sealed.sourceType === 'embed') {
+          throw initialErr;
+        }
+        upstream = null;
       }
 
-      // If cached/sealed stream expired during playback start, automatically re-extract from Universal URL
-      if (sealed.universalUrl && sealed.sourceType !== 'embed' && isUpstreamFailureOrHtml(upstream, finalUrl)) {
-        await upstream.body?.cancel().catch(() => {});
+      // If cached/sealed stream expired or errored on fetch, automatically re-extract from Universal URL
+      if (
+        sealed.universalUrl &&
+        sealed.sourceType !== 'embed' &&
+        (!upstream || isUpstreamFailureOrHtml(upstream, finalUrl))
+      ) {
+        hlsMasterManifestCache.delete(targetUrl);
+        hlsMasterManifestCache.delete(finalUrl);
+        if (upstream) {
+          await upstream.body?.cancel().catch(() => {});
+        }
         const refreshedUrl = await resolveFreshUniversalStream(sealed.universalUrl, true);
         if (refreshedUrl) {
           targetUrl = refreshedUrl;
@@ -1868,6 +1908,10 @@ async function startServer() {
           upstream = refreshedResp.response;
           finalUrl = refreshedResp.finalUrl;
         }
+      }
+
+      if (!upstream) {
+        throw new Error('Failed to fetch upstream media stream.');
       }
 
       clearTimeout(timeoutId);
@@ -2043,13 +2087,30 @@ async function startServer() {
       clearTimeout(timeoutId);
       if (!upstream.ok && upstream.status !== 206) {
         await upstream.body?.cancel().catch(() => {});
-        res.status(upstream.status === 429 ? 429 : 502).end();
+        const isExpiredStatus =
+          upstream.status === 401 ||
+          upstream.status === 403 ||
+          upstream.status === 404 ||
+          upstream.status === 410;
+        res
+          .status(upstream.status === 429 ? 429 : isExpiredStatus ? 410 : 502)
+          .json({ error: isExpiredStatus ? 'EXPIRED_STREAM_SEGMENT' : 'UPSTREAM_SEGMENT_ERROR' });
         return;
       }
 
       const ct = upstream.headers.get('content-type');
+      if (ct && ct.toLowerCase().includes('text/html') && !finalUrl.toLowerCase().includes('.m3u8')) {
+        await upstream.body?.cancel().catch(() => {});
+        res.status(410).json({ error: 'EXPIRED_STREAM_SEGMENT' });
+        return;
+      }
+
       if (detectFormatFromHints(finalUrl, ct) === 'hls') {
         const text = await upstream.text();
+        if (!text.trimStart().startsWith('#EXTM3U')) {
+          res.status(410).json({ error: 'EXPIRED_STREAM_PLAYLIST' });
+          return;
+        }
         res.status(200);
         res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
         applyStreamSecurityHeaders(res);

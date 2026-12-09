@@ -121,6 +121,8 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
   const seekNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const hlsAutoRecoveryRef = useRef<number>(0);
   const hlsTransientRecoveryRef = useRef<number>(0);
+  const hlsRecoveryInFlightRef = useRef<boolean>(false);
+  const lastAutoRecoveryAtRef = useRef<number>(0);
   const forceRefreshOnProbeRef = useRef<boolean>(false);
   const recoverySeekRef = useRef<number>(0);
 
@@ -262,6 +264,7 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
     setProbe(null);
     setBuffering(false);
     setIsPlaying(false);
+    hlsRecoveryInFlightRef.current = false;
     setStreamOffsetSeconds(0);
     setCurrentTime(0);
     setBufferedEnd(0);
@@ -428,9 +431,12 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
     if (probe.format === 'hls') {
       if (Hls.isSupported()) {
         hlsTransientRecoveryRef.current = 0;
+        hlsRecoveryInFlightRef.current = false;
+        const resumePos = recoverySeekRef.current > 2 ? recoverySeekRef.current : -1;
         const hls = new Hls({
           enableWorker: true,
           lowLatencyMode: false,
+          startPosition: resumePos,
           startFragPrefetch: true,
           capLevelToPlayerSize: true,
           abrEwmaDefaultEstimate: 800_000,
@@ -501,6 +507,9 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
         });
         hls.on(Hls.Events.FRAG_BUFFERED, () => {
           hlsTransientRecoveryRef.current = 0;
+          if (Date.now() - lastAutoRecoveryAtRef.current > 4000) {
+            hlsAutoRecoveryRef.current = 0;
+          }
           if (video.readyState >= 2) {
             setBuffering(false);
           }
@@ -510,6 +519,42 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
           setActiveAutoHeight(lvl?.height ? Number(lvl.height) : null);
         });
         hls.on(Hls.Events.ERROR, (_event, data) => {
+          if (hlsRecoveryInFlightRef.current) return;
+
+          const httpCode = Number(data.response?.code || 0);
+          const isDefiniteExpiry =
+            httpCode === 401 ||
+            httpCode === 403 ||
+            httpCode === 404 ||
+            httpCode === 410 ||
+            httpCode === 415;
+          const isExpiredOrManifestError =
+            isDefiniteExpiry ||
+            httpCode === 502 ||
+            data.details === Hls.ErrorDetails.MANIFEST_PARSING_ERROR ||
+            data.details === Hls.ErrorDetails.MANIFEST_LOAD_ERROR ||
+            data.details === Hls.ErrorDetails.LEVEL_LOAD_ERROR;
+
+          const triggerAutoRefresh = () => {
+            if (hlsRecoveryInFlightRef.current || hlsAutoRecoveryRef.current >= 3) return false;
+            hlsRecoveryInFlightRef.current = true;
+            hlsAutoRecoveryRef.current += 1;
+            lastAutoRecoveryAtRef.current = Date.now();
+            recoverySeekRef.current = video.currentTime || recoverySeekRef.current || 0;
+            shouldAutoPlayOnLoadRef.current = !video.paused || isPlaying || buffering;
+            forceRefreshOnProbeRef.current = true;
+            setSeekNotice('Refreshing expired stream...');
+            hls.destroy();
+            hlsRef.current = null;
+            setProbeNonce((n) => n + 1);
+            return true;
+          };
+
+          // Refresh immediately on 401/403/404/410 even before hls.js exhausts fragment retries
+          if (isDefiniteExpiry && triggerAutoRefresh()) {
+            return;
+          }
+
           if (data.fatal) {
             if (data.type === Hls.ErrorTypes.MEDIA_ERROR && hlsTransientRecoveryRef.current < 1) {
               hlsTransientRecoveryRef.current += 1;
@@ -517,39 +562,21 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
               return;
             }
 
-            const httpCode = Number(data.response?.code || 0);
-            const isExpiredOrManifestError =
-              httpCode === 401 ||
-              httpCode === 403 ||
-              httpCode === 404 ||
-              httpCode === 415 ||
-              data.details === Hls.ErrorDetails.MANIFEST_PARSING_ERROR ||
-              data.details === Hls.ErrorDetails.MANIFEST_LOAD_ERROR ||
-              data.details === Hls.ErrorDetails.LEVEL_LOAD_ERROR;
-
             if (
               data.type === Hls.ErrorTypes.NETWORK_ERROR &&
               !isExpiredOrManifestError &&
-              hlsTransientRecoveryRef.current < 2
+              hlsTransientRecoveryRef.current < 1
             ) {
               hlsTransientRecoveryRef.current += 1;
               setTimeout(() => {
                 hlsRef.current?.startLoad();
-              }, 900);
+              }, 800);
               return;
             }
 
             const shouldRefresh =
               data.type === Hls.ErrorTypes.NETWORK_ERROR || isExpiredOrManifestError;
-            if (shouldRefresh && hlsAutoRecoveryRef.current < 2) {
-              hlsAutoRecoveryRef.current += 1;
-              recoverySeekRef.current = video.currentTime || 0;
-              shouldAutoPlayOnLoadRef.current = !video.paused || isPlaying;
-              forceRefreshOnProbeRef.current = true;
-              setSeekNotice('Refreshing expired stream...');
-              hls.destroy();
-              hlsRef.current = null;
-              setProbeNonce((n) => n + 1);
+            if (shouldRefresh && triggerAutoRefresh()) {
               return;
             }
             setMediaError('HLS stream failed or is incompatible.');
@@ -610,11 +637,21 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
     v.playbackRate = playbackRate;
     setBuffering(false);
 
-    if (recoverySeekRef.current > 2 && Number.isFinite(v.duration) && recoverySeekRef.current < v.duration) {
-      v.currentTime = recoverySeekRef.current;
-      setCurrentTime(recoverySeekRef.current);
+    if (recoverySeekRef.current > 2) {
+      const targetResume = recoverySeekRef.current;
       recoverySeekRef.current = 0;
       setSeekNotice(null);
+      if (probe?.transcoded && probe.seekSupported && streamOffsetSeconds === 0) {
+        setBuffering(true);
+        setStreamOffsetSeconds(Math.floor(targetResume));
+        setCurrentTime(0);
+        initialResumeDoneRef.current = true;
+        return;
+      }
+      if (Number.isFinite(v.duration) && targetResume < v.duration && Math.abs(v.currentTime - targetResume) > 1.5) {
+        v.currentTime = targetResume;
+        setCurrentTime(targetResume);
+      }
     }
 
     if (shouldAutoPlayOnLoadRef.current) {
@@ -1204,6 +1241,9 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
                   onPlaying={() => {
                     setBuffering(false);
                     setIsPlaying(true);
+                    if (Date.now() - lastAutoRecoveryAtRef.current > 4000) {
+                      hlsAutoRecoveryRef.current = 0;
+                    }
                   }}
                   onPlay={() => setIsPlaying(true)}
                   onPause={() => {
@@ -1236,10 +1276,11 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
                   }}
                   onError={() => {
                     setBuffering(false);
-                    if (hlsAutoRecoveryRef.current < 1 && probe?.format !== 'embed') {
+                    if (hlsAutoRecoveryRef.current < 3 && probe?.format !== 'embed') {
                       hlsAutoRecoveryRef.current += 1;
-                      recoverySeekRef.current = videoRef.current?.currentTime || 0;
-                      shouldAutoPlayOnLoadRef.current = isPlaying;
+                      lastAutoRecoveryAtRef.current = Date.now();
+                      recoverySeekRef.current = streamOffsetSeconds + (videoRef.current?.currentTime || 0);
+                      shouldAutoPlayOnLoadRef.current = isPlaying || !videoRef.current?.paused;
                       forceRefreshOnProbeRef.current = true;
                       setSeekNotice('Refreshing expired stream...');
                       setProbeNonce((n) => n + 1);
