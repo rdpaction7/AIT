@@ -3,8 +3,8 @@ import {
   browserPopupRedirectResolver,
   getAuth,
   GoogleAuthProvider,
+  sendEmailVerification,
   signInWithEmailAndPassword,
-  createUserWithEmailAndPassword,
 } from 'firebase/auth';
 import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
 import { getStorage } from 'firebase/storage';
@@ -25,28 +25,24 @@ googleProvider.setCustomParameters({ prompt: 'select_account' });
 
 export async function signInWithAdminPassword(email: string, pass: string) {
   const cleanEmail = email.trim().toLowerCase();
-  if (cleanEmail !== 'tanishqlalwani202@gmail.com') {
+  const isAllowedAdmin = ADMIN_EMAILS.some(
+    (adminEmail) => adminEmail.toLowerCase() === cleanEmail
+  );
+  if (!isAllowedAdmin) {
     throw new Error('Sign-in disabled by admin for this email account.');
   }
-  if (pass !== 'Ilovecodes0*') {
-    throw new Error('Incorrect password.');
-  }
   try {
-    return await signInWithEmailAndPassword(auth, cleanEmail, pass);
-  } catch (err: unknown) {
-    const code = typeof err === 'object' && err !== null && 'code' in err ? String((err as { code?: unknown }).code) : '';
-    if (code === 'auth/user-not-found' || code === 'auth/invalid-credential') {
-      try {
-        return await createUserWithEmailAndPassword(auth, cleanEmail, pass);
-      } catch (createErr: unknown) {
-        const createCode = typeof createErr === 'object' && createErr !== null && 'code' in createErr ? String((createErr as { code?: unknown }).code) : '';
-        if (createCode === 'auth/email-already-in-use') {
-          return await signInWithEmailAndPassword(auth, cleanEmail, pass);
-        }
-        throw createErr;
-      }
+    const cred = await signInWithEmailAndPassword(auth, cleanEmail, pass);
+    if (cred.user && !cred.user.emailVerified) {
+      await sendEmailVerification(cred.user).catch(() => {});
+      throw new Error(
+        'Email is not verified yet. Check your inbox for the verification link (or sign in once with Google) to activate admin access.'
+      );
     }
-    throw err;
+    return cred;
+  } catch (err: unknown) {
+    const formatted = formatAuthError(err);
+    throw new Error(formatted.message);
   }
 }
 
@@ -82,7 +78,14 @@ export function formatAuthError(err: unknown): { code: string; message: string }
     case 'auth/operation-not-allowed':
       return {
         code,
-        message: `Google Sign-In is not enabled in Firebase Authentication for project ${firebaseConfig.projectId}.`,
+        message: `This sign-in provider is not enabled in Firebase Authentication for project ${firebaseConfig.projectId}. Enable Email/Password and Google Sign-In in the Firebase Console.`,
+      };
+    case 'auth/invalid-credential':
+    case 'auth/wrong-password':
+    case 'auth/user-not-found':
+      return {
+        code,
+        message: 'Invalid admin email or password in Firebase Authentication.',
       };
     case 'auth/operation-not-supported-in-this-environment':
       return {
