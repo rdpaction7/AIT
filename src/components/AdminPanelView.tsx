@@ -17,6 +17,7 @@ import {
   deleteCategory,
   deleteExternalSource,
   deleteMediaItem,
+  fetchAllMediaSourcesAdmin,
   fetchAllUsersAdmin,
   fetchMediaSourceSecret,
   isVerifiedAdminEmail,
@@ -46,6 +47,7 @@ import type {
   HomepageConfig,
   MediaCategory,
   MediaItem,
+  MediaSourceSecret,
   MediaSourceType,
   NvidiaAiConfig,
   OmdbApiConfig,
@@ -163,6 +165,8 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
   const extractedUrlCacheRef = useRef<Map<string, string>>(new Map());
   const [bgExtractingUrl, setBgExtractingUrl] = useState<string | null>(null);
   const [bgExtractNote, setBgExtractNote] = useState<string>('');
+  const [extractedStreamUrl, setExtractedStreamUrl] = useState<string>('');
+  const [lastExtractError, setLastExtractError] = useState<string | null>(null);
   const sourceUrlInputRef = useRef<string>('');
   sourceUrlInputRef.current = sourceUrlInput;
 
@@ -328,6 +332,8 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
     lastAutoFetchedOmdbRef.current = '';
     setBgExtractingUrl(null);
     setBgExtractNote('');
+    setExtractedStreamUrl('');
+    setLastExtractError(null);
     setFeatured(false);
   };
 
@@ -341,15 +347,19 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
     } else {
       const cached = extractedUrlCacheRef.current.get(cleanUrl);
       if (cached) {
-        setBgExtractNote('Stream extracted in background.');
+        if (sourceUrlInputRef.current.trim() === cleanUrl) {
+          setExtractedStreamUrl(cached);
+          setBgExtractNote('Stream extracted & added.');
+        }
         return Promise.resolve(cached);
       }
     }
     const inFlight = bgExtractPromisesRef.current.get(cleanUrl);
     if (inFlight && !force) return inFlight;
 
+    setLastExtractError(null);
     setBgExtractingUrl(cleanUrl);
-    setBgExtractNote(force ? 'Force extracting stream...' : 'Extracting stream in background...');
+    setBgExtractNote(force ? 'Extracting stream...' : 'Auto-extracting stream in background...');
 
     const job = (async (): Promise<string | null> => {
       try {
@@ -365,32 +375,49 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
           },
           body: JSON.stringify({ targetUrl: cleanUrl, force }),
         });
-        const data = await safeParseJsonResponse<{
+        const data: {
           streamUrl?: string;
           detectedTitle?: string | null;
-        }>(res, 'Failed to extract stream.').catch(() => null);
+          error?: string;
+        } = await safeParseJsonResponse<{
+          streamUrl?: string;
+          detectedTitle?: string | null;
+          error?: string;
+        }>(res, 'Failed to extract stream.').catch((parseErr) => ({
+          error:
+            parseErr instanceof Error
+              ? parseErr.message
+              : `Stream extraction failed (HTTP ${res.status}).`,
+        }));
 
         const stillCurrent = sourceUrlInputRef.current.trim() === cleanUrl;
         if (res.ok && data?.streamUrl) {
           extractedUrlCacheRef.current.set(cleanUrl, data.streamUrl);
           if (stillCurrent) {
+            setExtractedStreamUrl(data.streamUrl);
             const derivedTitle = data.detectedTitle || parseImdbInput(cleanUrl)?.title || '';
             if (derivedTitle) {
               setOmdbInput((prev: string) => (prev.trim() ? prev : derivedTitle));
             }
-            setBgExtractNote(
-              force ? 'Stream force-extracted successfully!' : 'Stream extracted & cached in background.'
-            );
+            setBgExtractNote('Stream extracted & added.');
+            setLastExtractError(null);
           }
           return data.streamUrl;
         }
+        const errMessage =
+          data?.error ||
+          'No stream (.m3u8 or video file) could be extracted from this URL.';
         if (stillCurrent) {
-          setBgExtractNote(force ? 'Force extract failed to find stream.' : 'Auto-resolves on playback.');
+          setLastExtractError(errMessage);
+          setBgExtractNote(force ? errMessage : 'Auto-resolves on playback.');
         }
         return null;
-      } catch {
+      } catch (err) {
+        const errMessage =
+          err instanceof Error ? err.message : 'Stream extraction failed.';
         if (sourceUrlInputRef.current.trim() === cleanUrl) {
-          setBgExtractNote(force ? 'Force extraction error.' : 'Auto-resolves on playback.');
+          setLastExtractError(errMessage);
+          setBgExtractNote(force ? errMessage : 'Auto-resolves on playback.');
         }
         return null;
       } finally {
@@ -406,16 +433,21 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
   const handleForceExtractFormUrl = async () => {
     const clean = sourceUrlInput.trim();
     if (!clean || !isValidHttpUrl(clean)) {
-      setErrorMsg('Please enter a valid URL to force extract.');
+      setErrorMsg('Please enter a valid URL to extract.');
       return;
     }
     setErrorMsg(null);
-    setStatusMsg('Force extracting stream from web source...');
+    setStatusMsg('Extracting stream from URL...');
     const stream = await triggerBackgroundExtraction(clean, true);
     if (stream) {
-      setStatusMsg('Stream force-extracted successfully!');
+      setExtractedStreamUrl(stream);
+      setStatusMsg('Stream extracted & added!');
     } else {
-      setErrorMsg('No stream (.m3u8 or video file) could be extracted from this URL.');
+      setStatusMsg(null);
+      setErrorMsg(
+        lastExtractError ||
+          'No stream (.m3u8 or video file) could be extracted from this URL.'
+      );
     }
   };
 
@@ -464,7 +496,24 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
     return () => clearTimeout(timer);
   }, [omdbInput]);
 
-  // Manual publish & manual force extract mode (automatic background extraction removed)
+  // Automatic background extraction whenever a valid Universal URL is entered in Direct mode
+  useEffect(() => {
+    if (sourceType === 'embed') return;
+    const cleanUrl = sourceUrlInput.trim();
+    if (!cleanUrl || !isValidHttpUrl(cleanUrl) || isDirectStreamFileUrl(cleanUrl)) {
+      return;
+    }
+    const cached = extractedUrlCacheRef.current.get(cleanUrl);
+    if (cached) {
+      setExtractedStreamUrl(cached);
+      setBgExtractNote('Stream extracted & added.');
+      return;
+    }
+    const timer = setTimeout(() => {
+      void triggerBackgroundExtraction(cleanUrl, false);
+    }, 550);
+    return () => clearTimeout(timer);
+  }, [sourceUrlInput, sourceType]);
 
   const startEditItem = async (item: MediaItem) => {
     setErrorMsg(null);
@@ -496,13 +545,24 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
       const secret = await fetchMediaSourceSecret(item.id);
       if (activeMode === 'embed') {
         setSourceUrlInput(secret?.embedUrl || '');
+        setExtractedStreamUrl('');
       } else {
-        setSourceUrlInput(secret?.universalUrl || secret?.mediaUrl || '');
+        const univ = secret?.universalUrl || '';
+        const med = secret?.mediaUrl || '';
+        setSourceUrlInput(univ || med);
+        if (univ && med) {
+          extractedUrlCacheRef.current.set(univ.trim(), med.trim());
+          setExtractedStreamUrl(med.trim());
+          setBgExtractNote('Extracted stream loaded.');
+        } else {
+          setExtractedStreamUrl('');
+        }
       }
       setSubtitleUrl(secret?.subtitleUrl || '');
       setExternalSourceId(secret?.externalSourceId || '');
     } catch {
       setSourceUrlInput('');
+      setExtractedStreamUrl('');
       setSubtitleUrl('');
       setExternalSourceId('');
     }
@@ -521,46 +581,55 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
 
     const activeType: MediaSourceType = sourceType === 'embed' ? 'embed' : 'direct';
     const isDirectFile = activeType === 'direct' && isDirectStreamFileUrl(cleanUrl);
-    const cachedExtracted =
-      activeType === 'direct' && !isDirectFile
-        ? extractedUrlCacheRef.current.get(cleanUrl) || ''
-        : '';
-
-    const cleanEmbed = activeType === 'embed' ? cleanUrl : '';
-    const cleanUniversal = activeType === 'direct' && !isDirectFile ? cleanUrl : '';
-    const cleanDirect = activeType === 'direct' ? (isDirectFile ? cleanUrl : cachedExtracted) : '';
-
-    const parsedGenres = genresText
-      .split(',')
-      .map((g) => g.trim())
-      .filter(Boolean);
-
-    const snapshotPayload = {
-      id: editingId,
-      title: title.trim(),
-      description,
-      category,
-      genres: parsedGenres,
-      releaseYear: releaseYear ? Number(releaseYear) : null,
-      thumbnailUrl,
-      sourceType: activeType,
-      mediaUrl: cleanDirect,
-      embedUrl: cleanEmbed,
-      universalUrl: cleanUniversal,
-      subtitleUrl,
-      durationSeconds: durationSeconds ? Number(durationSeconds) : null,
-      authorOrCreator,
-      featured,
-      externalSourceId,
-      imdbId: imdbId.trim() || null,
-      tmdbId,
-      tmdbMediaType,
-    };
 
     const wasEditing = Boolean(editingId);
     setBusy(true);
     setErrorMsg(null);
     try {
+      let resolvedExtracted =
+        activeType === 'direct' && !isDirectFile
+          ? extractedStreamUrl.trim() || extractedUrlCacheRef.current.get(cleanUrl) || ''
+          : '';
+
+      if (activeType === 'direct' && !isDirectFile && !resolvedExtracted) {
+        const autoStream = await triggerBackgroundExtraction(cleanUrl, false);
+        if (autoStream) {
+          resolvedExtracted = autoStream;
+          setExtractedStreamUrl(autoStream);
+        }
+      }
+
+      const cleanEmbed = activeType === 'embed' ? cleanUrl : '';
+      const cleanUniversal = activeType === 'direct' && !isDirectFile ? cleanUrl : '';
+      const cleanDirect = activeType === 'direct' ? (isDirectFile ? cleanUrl : resolvedExtracted) : '';
+
+      const parsedGenres = genresText
+        .split(',')
+        .map((g) => g.trim())
+        .filter(Boolean);
+
+      const snapshotPayload = {
+        id: editingId,
+        title: title.trim(),
+        description,
+        category,
+        genres: parsedGenres,
+        releaseYear: releaseYear ? Number(releaseYear) : null,
+        thumbnailUrl,
+        sourceType: activeType,
+        mediaUrl: cleanDirect,
+        embedUrl: cleanEmbed,
+        universalUrl: cleanUniversal,
+        subtitleUrl,
+        durationSeconds: durationSeconds ? Number(durationSeconds) : null,
+        authorOrCreator,
+        featured,
+        externalSourceId,
+        imdbId: imdbId.trim() || null,
+        tmdbId,
+        tmdbMediaType,
+      };
+
       await saveMediaItem(snapshotPayload, user.uid);
       if (parsedGenres.length > 0) {
         await syncGenreCategories(parsedGenres, category, categories).catch(() => {});
@@ -615,13 +684,72 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
             try {
               const seeded = await ensureRequestedUniversalMovies(
                 catalog,
-                user.uid
+                user.uid,
+                true
               );
+
+              let extractedExtra = 0;
+              const secretsMap = await fetchAllMediaSourcesAdmin(200).catch(
+                (): Record<string, MediaSourceSecret> => ({})
+              );
+              const token = auth.currentUser ? await auth.currentUser.getIdToken() : '';
+              for (const item of catalog) {
+                if (item.isJellyfin || item.id.startsWith('jf_') || item.sourceType === 'embed') continue;
+                const sec = secretsMap[item.id];
+                const univ = sec?.universalUrl?.trim();
+                if (univ && !sec?.mediaUrl) {
+                  try {
+                    const extractRes = await fetchWith429Retry('/api/admin/extract-hls', {
+                      method: 'POST',
+                      headers: {
+                        'Content-Type': 'application/json',
+                        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+                      },
+                      body: JSON.stringify({ targetUrl: univ, force: false }),
+                    });
+                    const extractData = await safeParseJsonResponse<{ streamUrl?: string }>(
+                      extractRes,
+                      'Extraction failed'
+                    ).catch(() => null);
+                    if (extractRes.ok && extractData?.streamUrl) {
+                      await saveMediaItem(
+                        {
+                          id: item.id,
+                          title: item.title,
+                          description: item.description,
+                          category: item.category,
+                          genres: item.genres,
+                          releaseYear: item.releaseYear,
+                          thumbnailUrl: item.thumbnailUrl,
+                          sourceType: 'direct',
+                          mediaUrl: extractData.streamUrl,
+                          embedUrl: sec?.embedUrl || '',
+                          universalUrl: univ,
+                          subtitleUrl: sec?.subtitleUrl || '',
+                          durationSeconds: item.durationSeconds,
+                          authorOrCreator: item.authorOrCreator,
+                          featured: item.featured,
+                          externalSourceId: sec?.externalSourceId || '',
+                          imdbId: item.imdbId || null,
+                          tmdbId: item.tmdbId ?? null,
+                          tmdbMediaType: item.tmdbMediaType || '',
+                        },
+                        user.uid
+                      );
+                      extractedExtra += 1;
+                    }
+                  } catch {
+                    // Continue other items cleanly
+                  }
+                }
+              }
+
               const updated = await reSealAllAdminSources(catalog);
               await onRefreshData();
+              const totalAdded = seeded + extractedExtra;
               setStatusMsg(
-                seeded > 0
-                  ? `Added ${seeded} universal movie${seeded === 1 ? '' : 's'} and re-sealed ${updated} stream tokens.`
+                totalAdded > 0
+                  ? `Extracted/added ${totalAdded} stream URL${totalAdded === 1 ? '' : 's'} and re-sealed ${updated} stream tokens.`
                   : `Re-sealed ${updated} stream tokens.`
               );
             } catch (err) {
@@ -793,6 +921,11 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                   onChange={(e) => {
                     const next = e.target.value;
                     setSourceUrlInput(next);
+                    const trimmedNext = next.trim();
+                    const cached = trimmedNext ? extractedUrlCacheRef.current.get(trimmedNext) || '' : '';
+                    setExtractedStreamUrl(cached);
+                    setLastExtractError(null);
+                    if (!trimmedNext) setBgExtractNote('');
                     if (sourceType !== 'embed' && !omdbInput.trim()) {
                       const detected = parseImdbInput(next);
                       if (detected?.imdbId) {
@@ -809,20 +942,43 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                   }
                   className="w-full h-11 px-3.5 rounded-xl bg-black border border-neutral-800 text-sm text-white focus:outline-none focus:border-neutral-500"
                 />
-                <button
-                  type="button"
-                  disabled={!sourceUrlInput.trim() || Boolean(bgExtractingUrl)}
-                  onClick={handleForceExtractFormUrl}
-                  className="w-full h-11 rounded-xl border border-neutral-700 bg-neutral-900 hover:bg-neutral-800 text-xs font-medium text-white flex items-center justify-center gap-1.5 disabled:opacity-40 transition-colors"
-                  title="Extract stream immediately"
-                >
-                  {bgExtractingUrl ? (
-                    <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                  ) : (
-                    <Zap className="w-3.5 h-3.5 text-white" />
+                {sourceType !== 'embed' && (
+                  <button
+                    type="button"
+                    disabled={!sourceUrlInput.trim() || Boolean(bgExtractingUrl)}
+                    onClick={handleForceExtractFormUrl}
+                    className="w-full h-11 rounded-xl border border-neutral-700 bg-neutral-900 hover:bg-neutral-800 text-xs font-medium text-white flex items-center justify-center gap-1.5 disabled:opacity-40 transition-colors"
+                    title="Re-extract stream immediately"
+                  >
+                    {bgExtractingUrl ? (
+                      <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Zap className="w-3.5 h-3.5 text-white" />
+                    )}
+                    <span>{bgExtractingUrl ? 'Extracting...' : 'Extract Stream URL'}</span>
+                  </button>
+                )}
+                {sourceType !== 'embed' &&
+                  sourceUrlInput.trim() &&
+                  !isDirectStreamFileUrl(sourceUrlInput) && (
+                    <div className="pt-1 space-y-1">
+                      <label className="block text-[11px] text-neutral-400">
+                        Extracted Stream URL (.m3u8 / Video)
+                      </label>
+                      <input
+                        type="text"
+                        inputMode="url"
+                        value={extractedStreamUrl}
+                        onChange={(e) => setExtractedStreamUrl(e.target.value)}
+                        placeholder={
+                          bgExtractingUrl
+                            ? 'Auto-extracting stream URL...'
+                            : 'Auto-populated once extracted (or paste .m3u8 / .mp4)'
+                        }
+                        className="w-full h-10 px-3 rounded-xl bg-black border border-neutral-800 text-xs font-mono text-neutral-200 focus:outline-none focus:border-neutral-500"
+                      />
+                    </div>
                   )}
-                  <span>{bgExtractingUrl ? 'Extracting...' : 'Extract'}</span>
-                </button>
               </div>
             </div>
 

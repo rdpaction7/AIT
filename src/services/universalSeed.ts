@@ -1,10 +1,16 @@
-import { fetchCategories, saveMediaItem, syncGenreCategories } from './firestoreService';
+import {
+  fetchAllMediaSourcesAdmin,
+  fetchCategories,
+  saveMediaItem,
+  syncGenreCategories,
+} from './firestoreService';
 import { fetchOmdbDetails } from './omdbService';
 import type { MediaItem } from '../types';
 
 export interface RequestedUniversalMovie {
   tmdbId: number;
   universalUrl: string;
+  mediaUrl: string;
   fallback: {
     title: string;
     description: string;
@@ -21,6 +27,8 @@ export const REQUESTED_UNIVERSAL_MOVIES: RequestedUniversalMovie[] = [
   {
     tmdbId: 1339713,
     universalUrl: 'https://sleepy.lat/m/obsession-1339713/w',
+    mediaUrl:
+      'https://hls.shegu.net/39135465.m3u8?sign=87b0b20bb16c5fd1d3eb881314ab905a9835a12bHs5&t=1796805234&client=febbox&KEY7=febbox_video_quality_list_v4&KEY8=2614595&IP=2a02%3Ac207%3A2336%3A1229%3A%3A1&platform=web',
     fallback: {
       title: 'Obsession',
       description:
@@ -36,6 +44,8 @@ export const REQUESTED_UNIVERSAL_MOVIES: RequestedUniversalMovie[] = [
   {
     tmdbId: 656908,
     universalUrl: 'https://sleepy.lat/m/ramayana-rise-of-a-legend-656908/w',
+    mediaUrl:
+      'https://hls.shegu.net/40095071.m3u8?sign=fc5a3c52e7addb92cb49cf97931805a876ed92e4Hs5&t=1796805800&client=febbox&KEY7=febbox_video_quality_list_v4&KEY8=2614436&IP=2a02%3Ac207%3A2336%3A1229%3A%3A1&platform=web',
     fallback: {
       title: 'Ramayana: Rise of a Legend',
       description:
@@ -51,6 +61,8 @@ export const REQUESTED_UNIVERSAL_MOVIES: RequestedUniversalMovie[] = [
   {
     tmdbId: 1163258,
     universalUrl: 'https://sleepy.lat/m/12th-fail-1163258/w',
+    mediaUrl:
+      'https://hls.shegu.net/9376895.m3u8?sign=9ec3bc4e9504c09593ecdb1cf6966173bf7b1172H02&t=1796804629&client=febbox&KEY7=febbox_video_quality_list_v4&KEY8=2613645&IP=2a02%3Ac207%3A2336%3A1229%3A%3A1&platform=web',
     fallback: {
       title: '12th Fail',
       description:
@@ -66,6 +78,7 @@ export const REQUESTED_UNIVERSAL_MOVIES: RequestedUniversalMovie[] = [
   {
     tmdbId: 20453,
     universalUrl: 'https://sleepy.lat/m/3-idiots-20453/w',
+    mediaUrl: 'https://cookiebakers23blog.xyz/play/6c8b118154df842f/master.m3u8',
     fallback: {
       title: '3 Idiots',
       description:
@@ -81,6 +94,7 @@ export const REQUESTED_UNIVERSAL_MOVIES: RequestedUniversalMovie[] = [
   {
     tmdbId: 579974,
     universalUrl: 'https://sleepy.lat/m/rrr-579974/w',
+    mediaUrl: 'https://cookiebakers23blog.xyz/play/d9bc747a25eb097e/master.m3u8',
     fallback: {
       title: 'RRR',
       description:
@@ -97,12 +111,57 @@ export const REQUESTED_UNIVERSAL_MOVIES: RequestedUniversalMovie[] = [
 
 export async function ensureRequestedUniversalMovies(
   catalog: MediaItem[],
-  adminUid: string
+  adminUid: string,
+  syncExistingStreams = false
 ): Promise<number> {
   const missing = REQUESTED_UNIVERSAL_MOVIES.filter(
     (req) => !catalog.some((item) => item.imdbId === req.fallback.imdbId || item.tmdbId === req.tmdbId)
   );
-  if (missing.length === 0) return 0;
+
+  let updatedExisting = 0;
+  if (syncExistingStreams && catalog.length > 0) {
+    try {
+      const secretsMap = await fetchAllMediaSourcesAdmin(200);
+      for (const req of REQUESTED_UNIVERSAL_MOVIES) {
+        const existingItem = catalog.find(
+          (item) => item.imdbId === req.fallback.imdbId || item.tmdbId === req.tmdbId
+        );
+        if (!existingItem || !req.mediaUrl) continue;
+        const sec = secretsMap[existingItem.id];
+        if (!sec?.mediaUrl) {
+          await saveMediaItem(
+            {
+              id: existingItem.id,
+              title: existingItem.title,
+              description: existingItem.description,
+              category: existingItem.category,
+              genres: existingItem.genres,
+              releaseYear: existingItem.releaseYear,
+              thumbnailUrl: existingItem.thumbnailUrl,
+              sourceType: 'direct',
+              mediaUrl: req.mediaUrl,
+              embedUrl: sec?.embedUrl || '',
+              universalUrl: sec?.universalUrl || req.universalUrl,
+              subtitleUrl: sec?.subtitleUrl || '',
+              durationSeconds: existingItem.durationSeconds,
+              authorOrCreator: existingItem.authorOrCreator,
+              featured: existingItem.featured,
+              externalSourceId: sec?.externalSourceId || '',
+              imdbId: existingItem.imdbId || req.fallback.imdbId,
+              tmdbId: existingItem.tmdbId ?? req.tmdbId,
+              tmdbMediaType: existingItem.tmdbMediaType || 'movie',
+            },
+            adminUid
+          );
+          updatedExisting += 1;
+        }
+      }
+    } catch {
+      // Non-fatal if admin sources read fails
+    }
+  }
+
+  if (missing.length === 0) return updatedExisting;
 
   let existingCategories = await fetchCategories().catch(() => []);
   let added = 0;
@@ -145,7 +204,7 @@ export async function ensureRequestedUniversalMovies(
           releaseYear,
           thumbnailUrl,
           sourceType: 'direct',
-          mediaUrl: '',
+          mediaUrl: entry.mediaUrl,
           embedUrl: '',
           universalUrl: entry.universalUrl,
           subtitleUrl: '',
@@ -170,5 +229,5 @@ export async function ensureRequestedUniversalMovies(
     }
   }
 
-  return added;
+  return added + updatedExisting;
 }

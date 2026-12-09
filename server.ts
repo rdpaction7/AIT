@@ -1040,7 +1040,53 @@ async function startServer() {
   });
 
   // --- Universal URL Live Stream Cache & Auto-Re-Extraction ---
-  const universalStreamCache = new Map<string, { streamUrl: string; updatedAt: number }>();
+  const universalStreamCache = new Map<string, { streamUrl: string; updatedAt: number }>([
+    [
+      'https://sleepy.lat/m/obsession-1339713/w',
+      {
+        streamUrl:
+          'https://hls.shegu.net/39135465.m3u8?sign=87b0b20bb16c5fd1d3eb881314ab905a9835a12bHs5&t=1796805234&client=febbox&KEY7=febbox_video_quality_list_v4&KEY8=2614595&IP=2a02%3Ac207%3A2336%3A1229%3A%3A1&platform=web',
+        updatedAt: Date.now(),
+      },
+    ],
+    [
+      'https://sleepy.lat/m/ramayana-rise-of-a-legend-656908/w',
+      {
+        streamUrl:
+          'https://hls.shegu.net/40095071.m3u8?sign=fc5a3c52e7addb92cb49cf97931805a876ed92e4Hs5&t=1796805800&client=febbox&KEY7=febbox_video_quality_list_v4&KEY8=2614436&IP=2a02%3Ac207%3A2336%3A1229%3A%3A1&platform=web',
+        updatedAt: Date.now(),
+      },
+    ],
+    [
+      'https://sleepy.lat/m/12th-fail-1163258/w',
+      {
+        streamUrl:
+          'https://hls.shegu.net/9376895.m3u8?sign=9ec3bc4e9504c09593ecdb1cf6966173bf7b1172H02&t=1796804629&client=febbox&KEY7=febbox_video_quality_list_v4&KEY8=2613645&IP=2a02%3Ac207%3A2336%3A1229%3A%3A1&platform=web',
+        updatedAt: Date.now(),
+      },
+    ],
+    [
+      'https://sleepy.lat/m/3-idiots-20453/w',
+      {
+        streamUrl: 'https://cookiebakers23blog.xyz/play/6c8b118154df842f/master.m3u8',
+        updatedAt: Date.now(),
+      },
+    ],
+    [
+      'https://sleepy.lat/m/rrr-579974/w',
+      {
+        streamUrl: 'https://cookiebakers23blog.xyz/play/d9bc747a25eb097e/master.m3u8',
+        updatedAt: Date.now(),
+      },
+    ],
+    [
+      'https://sleepy.lat/m/interstellar-157336/w',
+      {
+        streamUrl: 'https://cookiebakers23blog.xyz/play/99ed9774b64515ad/master.m3u8',
+        updatedAt: Date.now(),
+      },
+    ],
+  ]);
   const universalExtractInFlight = new Map<string, Promise<string | null>>();
   const hlsMasterManifestCache = new Map<
     string,
@@ -2986,6 +3032,8 @@ async function startServer() {
       };
 
       const pendingSniffs: Array<Promise<void>> = [];
+      const seenHitKeys = new Set<string>();
+      const startTimeMs = Date.now();
 
       page.on('response', (res) => {
         const task = (async () => {
@@ -3005,8 +3053,17 @@ async function startServer() {
               cd.includes('.m3u8') ||
               HLS_QUERY_SIG_RE.test(resUrl);
 
+            const isStaticThirdPartyJs =
+              ct.includes('javascript') &&
+              (resUrl.includes('/assets/') ||
+                resUrl.includes('challenges.cloudflare.com') ||
+                resUrl.includes('gstatic.com') ||
+                resUrl.includes('cloudflareinsights.com') ||
+                cl > 262144);
+
             const isSniffableText =
               !isLikelyPlaylist &&
+              !isStaticThirdPartyJs &&
               (!cl || cl <= 524288) &&
               (ct.includes('text/plain') ||
                 ct.includes('application/octet-stream') ||
@@ -3024,24 +3081,27 @@ async function startServer() {
                   body.includes('#EXT-X-MAP') &&
                   (/\/a[a-z]{2,3}\//i.test(resUrl) || /\/a[a-z]{2,3}\//i.test(xFinal));
 
-                if (xFinal && !/\.(ts|m4s|vtt|srt)(\?|$)/i.test(xFinal)) {
-                  const xProbe = await probeDirectCandidate(xFinal, true);
-                  if (xProbe.ok) {
-                    addScoredCandidate(
-                      xFinal,
-                      xProbe.isMaster ? 'Master HLS (Direct)' : 'HLS Stream (Direct)',
-                      {
-                        isMaster: xProbe.isMaster,
-                        isFinalDirect: true,
-                        isAudioOnly: xProbe.isAudioOnly,
-                        formatHint: 'hls',
-                        bonus: xProbe.isMaster ? 500 : 120,
-                      }
-                    );
-                  }
+                const [xProbe, resProbe] = await Promise.all([
+                  xFinal && !/\.(ts|m4s|vtt|srt)(\?|$)/i.test(xFinal)
+                    ? probeDirectCandidate(xFinal, true)
+                    : Promise.resolve(null),
+                  probeDirectCandidate(resUrl, true),
+                ]);
+
+                if (xProbe?.ok && xFinal) {
+                  addScoredCandidate(
+                    xFinal,
+                    xProbe.isMaster ? 'Master HLS (Direct)' : 'HLS Stream (Direct)',
+                    {
+                      isMaster: xProbe.isMaster,
+                      isFinalDirect: true,
+                      isAudioOnly: xProbe.isAudioOnly,
+                      formatHint: 'hls',
+                      bonus: xProbe.isMaster ? 500 : 120,
+                    }
+                  );
                 }
 
-                const resProbe = await probeDirectCandidate(resUrl, true);
                 if (resProbe.ok) {
                   addScoredCandidate(resUrl, resProbe.isMaster ? 'Master HLS' : 'HLS Stream', {
                     isMaster: resProbe.isMaster,
@@ -3050,32 +3110,31 @@ async function startServer() {
                     formatHint: 'hls',
                   });
                 } else {
-                  const reqHeaders = res.request().headers();
-                  if (!reqHeaders['origin']) {
-                    addScoredCandidate(resUrl, isMasterFromBody ? 'Master HLS (Session)' : 'HLS Stream (Session)', {
-                      isMaster: isMasterFromBody,
-                      isFinalDirect: false,
-                      isAudioOnly: isAudioOnlyFromBody,
-                      formatHint: 'hls',
-                    });
-                  }
+                  addScoredCandidate(resUrl, isMasterFromBody ? 'Master HLS (Session)' : 'HLS Stream (Session)', {
+                    isMaster: isMasterFromBody,
+                    isFinalDirect: false,
+                    isAudioOnly: isAudioOnlyFromBody,
+                    formatHint: 'hls',
+                  });
                 }
                 return;
               }
 
-              // Scan JSON / JS / text payloads for hidden/escaped/base64 stream URLs
+              // Scan JSON / JS / text payloads for hidden/escaped/base64 stream URLs in parallel
               if (body && (ct.includes('json') || ct.includes('javascript') || ct.includes('text/'))) {
                 const extracted = extractStaticCandidatesFromText(body, resUrl).slice(0, 8);
-                for (const c of extracted) {
-                  const p = await probeDirectCandidate(c.url, c.format === 'hls');
-                  addScoredCandidate(c.url, p.ok ? `${c.label} (Verified)` : c.label, {
-                    isMaster: p.ok ? p.isMaster : false,
-                    isFinalDirect: p.ok,
-                    isAudioOnly: p.isAudioOnly,
-                    formatHint: p.ok ? (p.isHls ? 'hls' : 'direct') : c.format,
-                    bonus: p.ok && p.isMaster ? 400 : 0,
-                  });
-                }
+                await Promise.all(
+                  extracted.map(async (c) => {
+                    const p = await probeDirectCandidate(c.url, c.format === 'hls');
+                    addScoredCandidate(c.url, p.ok ? `${c.label} (Verified)` : c.label, {
+                      isMaster: p.ok ? p.isMaster : false,
+                      isFinalDirect: p.ok,
+                      isAudioOnly: p.isAudioOnly,
+                      formatHint: p.ok ? (p.isHls ? 'hls' : 'direct') : c.format,
+                      bonus: p.ok && p.isMaster ? 400 : 0,
+                    });
+                  })
+                );
               }
             } else if (
               ct.startsWith('video/') ||
@@ -3084,17 +3143,20 @@ async function startServer() {
             ) {
               const totalBytes = parseTotalMediaBytes(headers);
               if (!totalBytes || totalBytes > 150_000) {
-                if (xFinal && !/\.(ts|m4s|vtt|srt)(\?|$)/i.test(xFinal)) {
-                  const xProbe = await probeDirectCandidate(xFinal, false);
-                  if (xProbe.ok) {
-                    addScoredCandidate(xFinal, 'Direct Video', {
-                      isFinalDirect: true,
-                      formatHint: xProbe.isHls ? 'hls' : 'direct',
-                      bonus: 200,
-                    });
-                  }
+                const [xProbe, resProbe] = await Promise.all([
+                  xFinal && !/\.(ts|m4s|vtt|srt)(\?|$)/i.test(xFinal)
+                    ? probeDirectCandidate(xFinal, false)
+                    : Promise.resolve(null),
+                  probeDirectCandidate(resUrl, false),
+                ]);
+
+                if (xProbe?.ok && xFinal) {
+                  addScoredCandidate(xFinal, 'Direct Video', {
+                    isFinalDirect: true,
+                    formatHint: xProbe.isHls ? 'hls' : 'direct',
+                    bonus: 200,
+                  });
                 }
-                const resProbe = await probeDirectCandidate(resUrl, false);
                 if (resProbe.ok) {
                   addScoredCandidate(resUrl, 'Direct Video (Verified)', {
                     isFinalDirect: true,
@@ -3115,10 +3177,12 @@ async function startServer() {
         pendingSniffs.push(task);
       });
 
-      await page.goto(unwrapped, { waitUntil: 'domcontentloaded', timeout: 22000 }).catch(() => {});
+      await page.goto(unwrapped, { waitUntil: 'domcontentloaded', timeout: 18000 }).catch(() => {});
 
+      let clickedPlayOnce = false;
       for (let step = 0; step < 18; step += 1) {
-        await page.waitForTimeout(1500);
+        if (Date.now() - startTimeMs > 28000) break;
+        await page.waitForTimeout(1400);
 
         let videoAttached = false;
         for (const frame of page.frames()) {
@@ -3185,45 +3249,74 @@ async function startServer() {
           if (!frameInfo) continue;
           if (frameInfo.hasVideo) videoAttached = true;
 
-          for (const s of frameInfo.domUrls) {
-            const p = await probeDirectCandidate(s, /\.m3u8(\?|$)/i.test(s));
-            addScoredCandidate(s, p.ok ? 'Player Video Element (Verified)' : 'Player Video Element', {
-              isMaster: p.isMaster,
-              isFinalDirect: p.ok,
-              isAudioOnly: p.isAudioOnly,
-              formatHint: p.isHls ? 'hls' : 'direct',
-              bonus: p.ok && !/\.m3u8(\?|$)/i.test(s) ? 180 : 0,
-            });
-          }
+          await Promise.all([
+            ...frameInfo.domUrls.map(async (s) => {
+              const p = await probeDirectCandidate(s, /\.m3u8(\?|$)/i.test(s));
+              addScoredCandidate(s, p.ok ? 'Player Video Element (Verified)' : 'Player Video Element', {
+                isMaster: p.isMaster,
+                isFinalDirect: p.ok,
+                isAudioOnly: p.isAudioOnly,
+                formatHint: p.isHls ? 'hls' : 'direct',
+                bonus: p.ok && !/\.m3u8(\?|$)/i.test(s) ? 180 : 0,
+              });
+            }),
+            ...frameInfo.hits.map(async (hit) => {
+              const hitKey = `${hit.via}:${hit.raw.slice(0, 120)}:${hit.raw.length}`;
+              if (seenHitKeys.has(hitKey)) return;
+              seenHitKeys.add(hitKey);
+              const extracted = extractStaticCandidatesFromText(hit.raw, frameUrl).slice(0, 6);
+              await Promise.all(
+                extracted.map(async (c) => {
+                  const p = await probeDirectCandidate(c.url, c.format === 'hls');
+                  addScoredCandidate(c.url, p.ok ? `${c.label} (${hit.via}, Verified)` : `${c.label} (${hit.via})`, {
+                    isMaster: p.ok ? p.isMaster : false,
+                    isFinalDirect: p.ok,
+                    isAudioOnly: p.isAudioOnly,
+                    formatHint: p.ok ? (p.isHls ? 'hls' : 'direct') : c.format,
+                    bonus: p.ok && p.isMaster ? 400 : 0,
+                  });
+                })
+              );
+            }),
+          ]);
           for (const s of frameInfo.playerUrls) {
             addScoredCandidate(s, 'Player Playlist', { isFinalDirect: true });
           }
-          for (const hit of frameInfo.hits) {
-            for (const c of extractStaticCandidatesFromText(hit.raw, frameUrl).slice(0, 6)) {
-              const p = await probeDirectCandidate(c.url, c.format === 'hls');
-              addScoredCandidate(c.url, p.ok ? `${c.label} (${hit.via}, Verified)` : `${c.label} (${hit.via})`, {
-                isMaster: p.ok ? p.isMaster : false,
-                isFinalDirect: p.ok,
-                isAudioOnly: p.isAudioOnly,
-                formatHint: p.ok ? (p.isHls ? 'hls' : 'direct') : c.format,
-                bonus: p.ok && p.isMaster ? 400 : 0,
-              });
-            }
+        }
+
+        // If no stream candidates yet by step 4, attempt clicking standard player play buttons once
+        if (!clickedPlayOnce && step === 4 && candidates.size === 0) {
+          clickedPlayOnce = true;
+          for (const frame of page.frames()) {
+            await frame
+              .evaluate(() => {
+                const selectors = [
+                  '.jw-display-icon-container',
+                  '.vjs-big-play-button',
+                  '.plyr__control--overlaid',
+                  'button[aria-label*="play" i]',
+                  '[data-testid*="play" i]',
+                ];
+                for (const sel of selectors) {
+                  const btn = document.querySelector(sel) as HTMLElement | null;
+                  if (btn && typeof btn.click === 'function') {
+                    btn.click();
+                    break;
+                  }
+                }
+              })
+              .catch(() => {});
           }
         }
 
         const hasVerifiedMaster = Array.from(candidates.values()).some((c) => c.score >= 1600);
         const hasVerifiedStream = Array.from(candidates.values()).some((c) => c.score >= 600);
-        if (videoAttached && hasVerifiedMaster) {
-          await page.waitForTimeout(1500);
+        if (hasVerifiedMaster && (videoAttached || step >= 2)) {
+          await page.waitForTimeout(800);
           break;
         }
-        if (hasVerifiedMaster && step >= 4) {
-          await page.waitForTimeout(1000);
-          break;
-        }
-        if (videoAttached && hasVerifiedStream && step >= 5) {
-          await page.waitForTimeout(1000);
+        if (videoAttached && hasVerifiedStream && step >= 4) {
+          await page.waitForTimeout(800);
           break;
         }
       }

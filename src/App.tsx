@@ -49,10 +49,7 @@ import {
   fetchUserEntitlement,
 } from './services/premiumService';
 import { categoryPluralLabel, matchesTopPill } from './lib/validators';
-import {
-  ensureRequestedUniversalMovies,
-  REQUESTED_UNIVERSAL_MOVIES,
-} from './services/universalSeed';
+import { ensureRequestedUniversalMovies } from './services/universalSeed';
 import type {
   ActiveTab,
   AppView,
@@ -366,16 +363,8 @@ export default function App() {
     if (!authReady || loadingCatalog || !user || !isVerifiedAdminEmail(user)) return;
     if (universalSeedAttemptedRef.current) return;
 
-    const missingAny = REQUESTED_UNIVERSAL_MOVIES.some(
-      (req) => !catalog.some((item) => item.tmdbId === req.tmdbId)
-    );
-    if (!missingAny) {
-      universalSeedAttemptedRef.current = true;
-      return;
-    }
-
     universalSeedAttemptedRef.current = true;
-    void ensureRequestedUniversalMovies(catalog, user.uid).catch((err) => {
+    void ensureRequestedUniversalMovies(catalog, user.uid, true).catch((err) => {
       console.error('Failed to ensure requested universal movies:', err);
       universalSeedAttemptedRef.current = false;
     });
