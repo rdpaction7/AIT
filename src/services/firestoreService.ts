@@ -2,6 +2,8 @@ import {
   collection,
   deleteDoc,
   doc,
+  documentId,
+  getCountFromServer,
   getDoc,
   getDocs,
   increment,
@@ -11,8 +13,13 @@ import {
   query,
   serverTimestamp,
   setDoc,
+  startAfter,
   updateDoc,
+  where,
   writeBatch,
+  type DocumentData,
+  type QueryConstraint,
+  type QueryDocumentSnapshot,
 } from 'firebase/firestore';
 import { getDownloadURL, ref, uploadBytes } from 'firebase/storage';
 import type { User } from 'firebase/auth';
@@ -171,6 +178,130 @@ export function subscribeToCatalog(
   );
 }
 
+export interface MediaPageResult {
+  items: MediaItem[];
+  cursor: QueryDocumentSnapshot<DocumentData> | null;
+  hasMore: boolean;
+}
+
+export interface CatalogCounts {
+  total: number;
+  videos: number;
+  movie: number;
+  tv_show: number;
+  anime: number;
+  music: number;
+  course: number;
+  pdf: number;
+}
+
+export async function fetchMediaPage(options?: {
+  pageSize?: number;
+  cursor?: QueryDocumentSnapshot<DocumentData> | null;
+  category?: MediaCategory | 'videos';
+}): Promise<MediaPageResult> {
+  const path = 'media';
+  const pageSize = Math.max(1, Math.min(100, options?.pageSize ?? 48));
+  const constraints: QueryConstraint[] = [];
+
+  if (options?.category === 'videos') {
+    constraints.push(where('category', 'in', ['movie', 'tv_show', 'anime']));
+  } else if (options?.category) {
+    constraints.push(where('category', '==', options.category));
+  } else {
+    constraints.push(orderBy('createdAt', 'desc'), orderBy(documentId(), 'desc'));
+  }
+
+  if (options?.cursor) {
+    constraints.push(startAfter(options.cursor));
+  }
+  constraints.push(limit(pageSize + 1));
+
+  try {
+    const snap = await getDocs(query(collection(db, path), ...constraints));
+    const hasMore = snap.docs.length > pageSize;
+    const docs = hasMore ? snap.docs.slice(0, pageSize) : snap.docs;
+    const items = docs.map((d) => ({ id: d.id, ...(d.data() as Omit<MediaItem, 'id'>) }));
+    const nextCursor = docs.length > 0 ? docs[docs.length - 1] : null;
+    return { items, cursor: nextCursor, hasMore };
+  } catch (error) {
+    // Fallback if composite index on (createdAt, __name__) is absent
+    if (!options?.category) {
+      try {
+        const fbConstraints: QueryConstraint[] = [orderBy('createdAt', 'desc')];
+        if (options?.cursor) fbConstraints.push(startAfter(options.cursor));
+        fbConstraints.push(limit(pageSize + 1));
+        const fbSnap = await getDocs(query(collection(db, path), ...fbConstraints));
+        const hasMore = fbSnap.docs.length > pageSize;
+        const docs = hasMore ? fbSnap.docs.slice(0, pageSize) : fbSnap.docs;
+        const items = docs.map((d) => ({ id: d.id, ...(d.data() as Omit<MediaItem, 'id'>) }));
+        const nextCursor = docs.length > 0 ? docs[docs.length - 1] : null;
+        return { items, cursor: nextCursor, hasMore };
+      } catch (fbErr) {
+        handleFirestoreError(fbErr, OperationType.LIST, path);
+      }
+    }
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function fetchCatalogCounts(): Promise<CatalogCounts> {
+  const path = 'media';
+  const cats: MediaCategory[] = ['movie', 'tv_show', 'anime', 'music', 'course', 'pdf'];
+  try {
+    const counts = await Promise.all(
+      cats.map(async (cat) => {
+        const snap = await getCountFromServer(
+          query(collection(db, path), where('category', '==', cat))
+        );
+        return [cat, snap.data().count] as const;
+      })
+    );
+    const map = Object.fromEntries(counts) as Record<MediaCategory, number>;
+    const videos = (map.movie || 0) + (map.tv_show || 0) + (map.anime || 0);
+    const total = videos + (map.music || 0) + (map.course || 0) + (map.pdf || 0);
+    return {
+      total,
+      videos,
+      movie: map.movie || 0,
+      tv_show: map.tv_show || 0,
+      anime: map.anime || 0,
+      music: map.music || 0,
+      course: map.course || 0,
+      pdf: map.pdf || 0,
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function fetchFeaturedMedia(maxItems = 8): Promise<MediaItem[]> {
+  try {
+    const snap = await getDocs(
+      query(collection(db, 'media'), where('featured', '==', true), limit(maxItems))
+    );
+    return snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<MediaItem, 'id'>) }));
+  } catch {
+    return [];
+  }
+}
+
+export async function fetchTrendingMedia(maxItems = 8): Promise<MediaItem[]> {
+  try {
+    const snap = await getDocs(
+      query(
+        collection(db, 'media'),
+        where('viewCount', '>', 0),
+        orderBy('viewCount', 'desc'),
+        limit(maxItems)
+      )
+    );
+    return snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<MediaItem, 'id'>) }));
+  } catch {
+    return [];
+  }
+}
+
 export async function fetchMediaById(mediaId: string): Promise<MediaItem | null> {
   const path = `media/${mediaId}`;
   try {
@@ -180,6 +311,66 @@ export async function fetchMediaById(mediaId: string): Promise<MediaItem | null>
   } catch (error) {
     handleFirestoreError(error, OperationType.GET, path);
   }
+}
+
+export async function fetchMediaByIds(ids: string[]): Promise<MediaItem[]> {
+  const uniqueIds = Array.from(new Set(ids.filter((id) => id && !id.startsWith('jf_')))).slice(0, 16);
+  if (uniqueIds.length === 0) return [];
+  const results = await Promise.all(
+    uniqueIds.map((id) => fetchMediaById(id).catch(() => null))
+  );
+  return results.filter((m): m is MediaItem => Boolean(m));
+}
+
+export async function fetchMediaByTmdbId(tmdbId: number): Promise<MediaItem | null> {
+  if (!Number.isInteger(tmdbId) || tmdbId < 1) return null;
+  const byDeterministic = await fetchMediaById(`u_${tmdbId}`).catch(() => null);
+  if (byDeterministic) return byDeterministic;
+  try {
+    const snap = await getDocs(
+      query(collection(db, 'media'), where('tmdbId', '==', tmdbId), limit(1))
+    );
+    if (snap.empty) return null;
+    const d = snap.docs[0];
+    return { id: d.id, ...(d.data() as Omit<MediaItem, 'id'>) };
+  } catch {
+    return null;
+  }
+}
+
+export async function searchFirestoreMediaByPrefix(
+  searchText: string,
+  maxItems = 20
+): Promise<MediaItem[]> {
+  const raw = searchText.trim();
+  if (!raw) return [];
+  const variants = Array.from(
+    new Set([raw, raw.charAt(0).toUpperCase() + raw.slice(1)])
+  );
+  const found = new Map<string, MediaItem>();
+  await Promise.all(
+    variants.map(async (prefix) => {
+      try {
+        const snap = await getDocs(
+          query(
+            collection(db, 'media'),
+            orderBy('title'),
+            where('title', '>=', prefix),
+            where('title', '<=', `${prefix}\uf8ff`),
+            limit(maxItems)
+          )
+        );
+        for (const d of snap.docs) {
+          if (!found.has(d.id)) {
+            found.set(d.id, { id: d.id, ...(d.data() as Omit<MediaItem, 'id'>) });
+          }
+        }
+      } catch {
+        // Ignore transient search errors
+      }
+    })
+  );
+  return Array.from(found.values()).slice(0, maxItems);
 }
 
 export async function fetchMediaSourceSecret(

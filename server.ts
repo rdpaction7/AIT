@@ -1169,6 +1169,28 @@ async function startServer() {
   let lastLoadedCatalogMtimeMs = 0;
   let lastCatalogMtimeCheckMs = 0;
 
+  interface CatalogSearchCard {
+    id: string;
+    title: string;
+    description: string;
+    category: 'movie';
+    genres: string[];
+    releaseYear: number | null;
+    thumbnailUrl: string;
+    sourceType: 'direct';
+    streamRef: string;
+    hasSubtitle: boolean;
+    durationSeconds: number | null;
+    authorOrCreator: string;
+    featured: boolean;
+    viewCount: number;
+    imdbId: string | null;
+    tmdbId: number | null;
+    tmdbMediaType: 'movie';
+    createdBy: string;
+  }
+  let catalogSearchIndex: CatalogSearchCard[] = [];
+
   function refreshUniversalCacheFromCatalogDisk(force = false) {
     const now = Date.now();
     if (!force && now - lastCatalogMtimeCheckMs < 30000) return;
@@ -1177,12 +1199,44 @@ async function startServer() {
       const stat = fs.statSync(CATALOG_JSON_PATH);
       if (!force && stat.mtimeMs <= lastLoadedCatalogMtimeMs) return;
       const list = JSON.parse(fs.readFileSync(CATALOG_JSON_PATH, 'utf8')) as Array<{
+        tmdbId?: number;
+        imdbId?: string;
+        title?: string;
+        description?: string;
+        releaseYear?: number;
+        posterUrl?: string;
+        durationSeconds?: number;
+        authorOrCreator?: string;
+        genres?: string[];
         universalUrl?: string;
         mediaUrl?: string;
         extractedAt?: number;
       }>;
       if (Array.isArray(list)) {
+        const nextIndex: CatalogSearchCard[] = [];
         for (const item of list) {
+          if (item?.tmdbId && item?.title) {
+            nextIndex.push({
+              id: `u_${item.tmdbId}`,
+              title: String(item.title),
+              description: String(item.description || ''),
+              category: 'movie',
+              genres: Array.isArray(item.genres) ? item.genres.map(String) : [],
+              releaseYear: typeof item.releaseYear === 'number' ? item.releaseYear : null,
+              thumbnailUrl: String(item.posterUrl || ''),
+              sourceType: 'direct',
+              streamRef: '',
+              hasSubtitle: false,
+              durationSeconds: typeof item.durationSeconds === 'number' ? item.durationSeconds : null,
+              authorOrCreator: String(item.authorOrCreator || ''),
+              featured: false,
+              viewCount: 0,
+              imdbId: item.imdbId ? String(item.imdbId) : null,
+              tmdbId: Number(item.tmdbId),
+              tmdbMediaType: 'movie',
+              createdBy: '',
+            });
+          }
           const u = typeof item?.universalUrl === 'string' ? item.universalUrl.trim() : '';
           const m = typeof item?.mediaUrl === 'string' ? item.mediaUrl.trim() : '';
           if (!u || !m) continue;
@@ -1192,6 +1246,7 @@ async function startServer() {
             universalStreamCache.set(u, { streamUrl: m, updatedAt: itemUpdatedAt });
           }
         }
+        catalogSearchIndex = nextIndex;
       }
       lastLoadedCatalogMtimeMs = stat.mtimeMs;
     } catch {
@@ -1199,6 +1254,54 @@ async function startServer() {
     }
   }
   refreshUniversalCacheFromCatalogDisk(true);
+
+  app.get('/api/catalog/search', (req, res) => {
+    refreshUniversalCacheFromCatalogDisk(false);
+    const q = String(req.query.q || '').trim().toLowerCase();
+    const genre = String(req.query.genre || '').trim().toLowerCase();
+    const limitNum = Math.min(80, Math.max(1, Number(req.query.limit || 48) || 48));
+
+    if (!q && (!genre || genre === 'all')) {
+      res.json({ items: catalogSearchIndex.slice(0, limitNum) });
+      return;
+    }
+
+    const genreAliases: Record<string, string[]> = {
+      funny: ['comedy', 'parody', 'sitcom'],
+      scary: ['horror', 'thriller'],
+      spooky: ['horror'],
+      cartoon: ['animation'],
+      animated: ['animation'],
+      love: ['romance'],
+      space: ['sci-fi', 'science fiction'],
+      scifi: ['sci-fi', 'science fiction'],
+      fight: ['action'],
+    };
+    const aliasMatches = genreAliases[q] || [];
+
+    const matched: CatalogSearchCard[] = [];
+    for (const item of catalogSearchIndex) {
+      if (genre && genre !== 'all') {
+        const hasGenre = item.genres.some((g) => g.toLowerCase() === genre);
+        if (!hasGenre) continue;
+      }
+      if (q) {
+        const hit =
+          item.title.toLowerCase().includes(q) ||
+          item.authorOrCreator.toLowerCase().includes(q) ||
+          item.description.toLowerCase().includes(q) ||
+          item.genres.some((g) => {
+            const gl = g.toLowerCase();
+            return gl.includes(q) || aliasMatches.some((a) => gl.includes(a));
+          });
+        if (!hit) continue;
+      }
+      matched.push(item);
+      if (matched.length >= limitNum) break;
+    }
+
+    res.json({ items: matched });
+  });
 
   const hlsMasterManifestCache = new Map<
     string,

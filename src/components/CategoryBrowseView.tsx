@@ -1,6 +1,8 @@
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowLeft } from 'lucide-react';
+import type { DocumentData, QueryDocumentSnapshot } from 'firebase/firestore';
 import { categoryPluralLabel } from '../lib/validators';
+import { fetchMediaPage, searchFirestoreMediaByPrefix } from '../services/firestoreService';
 import type { CategoryItem, MediaCategory, MediaItem, UserLibraryEntry } from '../types';
 import { CustomSelect } from './CustomSelect';
 import { MediaCard } from './MediaCard';
@@ -11,8 +13,9 @@ interface CategoryBrowseViewProps {
   catalog: MediaItem[];
   categories: CategoryItem[];
   libraryMap: Record<string, UserLibraryEntry>;
+  totalCount?: number;
   onBack: () => void;
-  onSelectMedia: (mediaId: string) => void;
+  onSelectMedia: (mediaId: string, candidate?: MediaItem) => void;
   onToggleBookmark?: (item: MediaItem) => void;
   getMediaLock?: (item: MediaItem) => { locked: boolean; badge?: string };
 }
@@ -25,6 +28,7 @@ export const CategoryBrowseView: React.FC<CategoryBrowseViewProps> = ({
   catalog,
   categories,
   libraryMap,
+  totalCount,
   onBack,
   onSelectMedia,
   onToggleBookmark,
@@ -36,22 +40,177 @@ export const CategoryBrowseView: React.FC<CategoryBrowseViewProps> = ({
   const [videoSubFilter, setVideoSubFilter] = useState<'all' | 'movie' | 'tv_show' | 'anime'>('all');
   const [visibleCount, setVisibleCount] = useState(48);
 
-  React.useEffect(() => {
+  // Firestore cursor-paginated items for this category
+  const [pagedItems, setPagedItems] = useState<MediaItem[]>([]);
+  const [pageCursor, setPageCursor] = useState<QueryDocumentSnapshot<DocumentData> | null>(null);
+  const [hasMorePages, setHasMorePages] = useState(false);
+  const [loadingInitial, setLoadingInitial] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
+
+  // Metadata-only search/genre results from server + Firestore prefix query (zero URLs loaded)
+  const [remoteFilterItems, setRemoteFilterItems] = useState<MediaItem[]>([]);
+  const [loadingRemoteFilter, setLoadingRemoteFilter] = useState(false);
+
+  const effectiveQueryCategory: MediaCategory | 'videos' =
+    category === 'videos' && videoSubFilter !== 'all' ? videoSubFilter : category;
+
+  const activeRequestKeyRef = useRef(0);
+
+  useEffect(() => {
     setSelectedGenre(initialGenre || 'all');
     setVisibleCount(48);
   }, [initialGenre, category]);
 
-  const baseItems = useMemo(() => {
-    return catalog.filter((item) => {
-      if (category === 'videos') {
-        const isVid = item.category === 'movie' || item.category === 'tv_show' || item.category === 'anime';
-        if (!isVid) return false;
-        if (videoSubFilter !== 'all' && item.category !== videoSubFilter) return false;
-        return true;
+  useEffect(() => {
+    const reqId = ++activeRequestKeyRef.current;
+    setPagedItems([]);
+    setPageCursor(null);
+    setHasMorePages(false);
+    setLoadingInitial(true);
+
+    fetchMediaPage({
+      pageSize: 48,
+      category: effectiveQueryCategory,
+    })
+      .then((res) => {
+        if (activeRequestKeyRef.current !== reqId) return;
+        setPagedItems(res.items);
+        setPageCursor(res.cursor);
+        setHasMorePages(res.hasMore);
+      })
+      .catch(() => {
+        if (activeRequestKeyRef.current !== reqId) return;
+        setPagedItems([]);
+        setPageCursor(null);
+        setHasMorePages(false);
+      })
+      .finally(() => {
+        if (activeRequestKeyRef.current === reqId) {
+          setLoadingInitial(false);
+        }
+      });
+  }, [effectiveQueryCategory]);
+
+  // Fetch metadata-only matches across full catalog when searching or filtering by genre
+  useEffect(() => {
+    const q = searchTerm.trim();
+    const hasGenre = selectedGenre !== 'all';
+    if (!q && !hasGenre) {
+      setRemoteFilterItems([]);
+      setLoadingRemoteFilter(false);
+      return;
+    }
+
+    const supportsMovieIndex =
+      effectiveQueryCategory === 'movie' || effectiveQueryCategory === 'videos';
+
+    if (!supportsMovieIndex && !q) {
+      setRemoteFilterItems([]);
+      return;
+    }
+
+    let cancelled = false;
+    setLoadingRemoteFilter(true);
+    const timer = window.setTimeout(async () => {
+      try {
+        const tasks: Promise<MediaItem[]>[] = [];
+        if (supportsMovieIndex) {
+          const params = new URLSearchParams();
+          if (q) params.set('q', q);
+          if (hasGenre) params.set('genre', selectedGenre);
+          params.set('limit', '60');
+          tasks.push(
+            fetch(`/api/catalog/search?${params.toString()}`)
+              .then((r) => (r.ok ? (r.json() as Promise<{ items?: MediaItem[] }>) : { items: [] }))
+              .then((d) => (Array.isArray(d.items) ? d.items : []))
+              .catch(() => [])
+          );
+        }
+        if (q) {
+          tasks.push(searchFirestoreMediaByPrefix(q, 24).catch(() => []));
+        }
+
+        const lists = await Promise.all(tasks);
+        if (cancelled) return;
+        const merged: MediaItem[] = [];
+        const seen = new Set<string>();
+        for (const list of lists) {
+          for (const item of list) {
+            if (!seen.has(item.id)) {
+              seen.add(item.id);
+              merged.push(item);
+            }
+          }
+        }
+        setRemoteFilterItems(merged);
+      } finally {
+        if (!cancelled) setLoadingRemoteFilter(false);
       }
-      return item.category === category;
-    });
-  }, [catalog, category, videoSubFilter]);
+    }, 220);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [searchTerm, selectedGenre, effectiveQueryCategory]);
+
+  const handleLoadMoreFromServer = useCallback(async () => {
+    if (loadingMore || !hasMorePages || !pageCursor) return;
+    setLoadingMore(true);
+    const reqId = activeRequestKeyRef.current;
+    try {
+      const res = await fetchMediaPage({
+        pageSize: 48,
+        cursor: pageCursor,
+        category: effectiveQueryCategory,
+      });
+      if (activeRequestKeyRef.current !== reqId) return;
+      setPagedItems((prev) => {
+        const seen = new Set(prev.map((p) => p.id));
+        const additions = res.items.filter((i) => !seen.has(i.id));
+        return [...prev, ...additions];
+      });
+      setPageCursor(res.cursor);
+      setHasMorePages(res.hasMore);
+      setVisibleCount((c) => c + 48);
+    } catch {
+      // ignore transient pagination error
+    } finally {
+      if (activeRequestKeyRef.current === reqId) {
+        setLoadingMore(false);
+      }
+    }
+  }, [loadingMore, hasMorePages, pageCursor, effectiveQueryCategory]);
+
+  const baseItems = useMemo(() => {
+    const merged: MediaItem[] = [];
+    const seenIds = new Set<string>();
+    const seenTmdb = new Set<number>();
+
+    const pushIfNew = (item: MediaItem) => {
+      if (category === 'videos') {
+        const isVid =
+          item.category === 'movie' || item.category === 'tv_show' || item.category === 'anime';
+        if (!isVid) return;
+        if (videoSubFilter !== 'all' && item.category !== videoSubFilter) return;
+      } else if (item.category !== category) {
+        return;
+      }
+      if (seenIds.has(item.id)) return;
+      if (item.tmdbId && seenTmdb.has(item.tmdbId)) return;
+      seenIds.add(item.id);
+      if (item.tmdbId) seenTmdb.add(item.tmdbId);
+      merged.push(item);
+    };
+
+    // Prioritize full Firestore paged items + pre-loaded catalog items, then metadata-only search hits
+    pagedItems.forEach(pushIfNew);
+    catalog.forEach(pushIfNew);
+    if (searchTerm.trim() || selectedGenre !== 'all') {
+      remoteFilterItems.forEach(pushIfNew);
+    }
+    return merged;
+  }, [pagedItems, catalog, remoteFilterItems, category, videoSubFilter, searchTerm, selectedGenre]);
 
   const availableGenres = useMemo(() => {
     const set = new Set<string>();
@@ -59,8 +218,9 @@ export const CategoryBrowseView: React.FC<CategoryBrowseViewProps> = ({
     categories
       .filter((c) => c.mediaType === 'all' || c.mediaType === category)
       .forEach((c) => set.add(c.name));
+    if (selectedGenre !== 'all') set.add(selectedGenre);
     return Array.from(set).sort((a, b) => a.localeCompare(b));
-  }, [baseItems, categories, category]);
+  }, [baseItems, categories, category, selectedGenre]);
 
   const genreOptions = useMemo(
     () => [
@@ -89,7 +249,10 @@ export const CategoryBrowseView: React.FC<CategoryBrowseViewProps> = ({
     const aliasMatches = aliases[q] || [];
 
     const list = baseItems.filter((item) => {
-      if (selectedGenre !== 'all' && !item.genres.some((g) => g.toLowerCase() === selectedGenre.toLowerCase())) {
+      if (
+        selectedGenre !== 'all' &&
+        !item.genres.some((g) => g.toLowerCase() === selectedGenre.toLowerCase())
+      ) {
         return false;
       }
       if (!q) return true;
@@ -112,6 +275,15 @@ export const CategoryBrowseView: React.FC<CategoryBrowseViewProps> = ({
     });
   }, [baseItems, searchTerm, selectedGenre, sortBy]);
 
+  const isFiltered = Boolean(searchTerm.trim() || selectedGenre !== 'all' || (category === 'videos' && videoSubFilter !== 'all'));
+  const displayCount =
+    !isFiltered && typeof totalCount === 'number' && totalCount > filteredItems.length
+      ? totalCount
+      : filteredItems.length;
+
+  const canLoadMoreLocal = filteredItems.length > visibleCount;
+  const canLoadMoreRemote = !searchTerm.trim() && selectedGenre === 'all' && hasMorePages;
+
   return (
     <div className="space-y-6 min-w-0 w-full">
       <div className="flex items-center justify-between gap-4">
@@ -129,7 +301,7 @@ export const CategoryBrowseView: React.FC<CategoryBrowseViewProps> = ({
               {categoryPluralLabel(category)}
             </h1>
             <p className="text-xs text-neutral-500 font-mono-tabular">
-              {filteredItems.length} {filteredItems.length === 1 ? 'item' : 'items'}
+              {displayCount} {displayCount === 1 ? 'item' : 'items'}
             </p>
           </div>
         </div>
@@ -181,10 +353,21 @@ export const CategoryBrowseView: React.FC<CategoryBrowseViewProps> = ({
         </div>
       )}
 
-      {filteredItems.length === 0 ? (
+      {loadingInitial && filteredItems.length === 0 ? (
+        <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4">
+          {[1, 2, 3, 4, 5, 6, 7, 8].map((n) => (
+            <div key={n} className="space-y-2">
+              <div className="aspect-[4/3] rounded-2xl bg-neutral-950 border border-neutral-900 animate-pulse" />
+              <div className="h-3.5 w-3/4 rounded bg-neutral-950 animate-pulse" />
+            </div>
+          ))}
+        </div>
+      ) : filteredItems.length === 0 ? (
         <div className="border border-neutral-800 rounded-2xl p-8 text-center">
           <p className="text-sm text-neutral-400">
-            No {categoryPluralLabel(category).toLowerCase()} match your current filter.
+            {loadingRemoteFilter
+              ? `Searching ${categoryPluralLabel(category).toLowerCase()}...`
+              : `No ${categoryPluralLabel(category).toLowerCase()} match your current filter.`}
           </p>
         </div>
       ) : (
@@ -197,7 +380,7 @@ export const CategoryBrowseView: React.FC<CategoryBrowseViewProps> = ({
                   key={item.id}
                   item={item}
                   libraryEntry={libraryMap[item.id]}
-                  onSelect={onSelectMedia}
+                  onSelect={(id) => onSelectMedia(id, item)}
                   onToggleBookmark={onToggleBookmark}
                   isLocked={lock?.locked}
                   requiredTierBadge={lock?.badge}
@@ -205,14 +388,21 @@ export const CategoryBrowseView: React.FC<CategoryBrowseViewProps> = ({
               );
             })}
           </div>
-          {filteredItems.length > visibleCount && (
+          {(canLoadMoreLocal || canLoadMoreRemote) && (
             <div className="text-center pt-2">
               <button
                 type="button"
-                onClick={() => setVisibleCount((c) => c + 48)}
-                className="h-10 px-6 rounded-full border border-neutral-800 text-xs font-medium text-white hover:bg-neutral-900"
+                disabled={loadingMore}
+                onClick={() => {
+                  if (canLoadMoreLocal) {
+                    setVisibleCount((c) => c + 48);
+                  } else {
+                    void handleLoadMoreFromServer();
+                  }
+                }}
+                className="h-10 px-6 rounded-full border border-neutral-800 text-xs font-medium text-white hover:bg-neutral-900 disabled:opacity-50"
               >
-                Show more ({filteredItems.length - visibleCount} remaining)
+                {loadingMore ? 'Loading...' : 'Load more'}
               </button>
             </div>
           )}
@@ -221,3 +411,4 @@ export const CategoryBrowseView: React.FC<CategoryBrowseViewProps> = ({
     </div>
   );
 };
+

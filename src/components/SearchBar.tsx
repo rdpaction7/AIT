@@ -10,6 +10,7 @@ interface SearchBarProps {
   onAiSearch: (q: string) => void;
   aiSearching: boolean;
   catalog: MediaItem[];
+  remoteSuggestions?: MediaItem[];
   searchHistory: SearchHistoryEntry[];
   onDeleteHistory?: (entryId: string) => void;
   onSelectMedia: (mediaId: string) => void;
@@ -22,6 +23,7 @@ export const SearchBar: React.FC<SearchBarProps> = ({
   onAiSearch,
   aiSearching,
   catalog,
+  remoteSuggestions = [],
   searchHistory,
   onDeleteHistory,
   onSelectMedia,
@@ -41,18 +43,33 @@ export const SearchBar: React.FC<SearchBarProps> = ({
       space: ['sci-fi', 'science fiction'],
     };
     const aliasMatches = aliases[trimmed] || [];
-    return catalog
-      .filter(
-        (item) =>
-          item.title.toLowerCase().includes(trimmed) ||
-          item.authorOrCreator.toLowerCase().includes(trimmed) ||
-          item.genres.some((g) => {
-            const gl = g.toLowerCase();
-            return gl.includes(trimmed) || aliasMatches.some((a) => gl.includes(a));
-          })
-      )
-      .slice(0, 6);
-  }, [catalog, query]);
+    const seen = new Set<string>();
+    const out: MediaItem[] = [];
+
+    const matchesItem = (item: MediaItem) =>
+      item.title.toLowerCase().includes(trimmed) ||
+      item.authorOrCreator.toLowerCase().includes(trimmed) ||
+      item.genres.some((g) => {
+        const gl = g.toLowerCase();
+        return gl.includes(trimmed) || aliasMatches.some((a) => gl.includes(a));
+      });
+
+    for (const item of catalog) {
+      if (out.length >= 6) break;
+      if (!seen.has(item.id) && matchesItem(item)) {
+        seen.add(item.id);
+        out.push(item);
+      }
+    }
+    for (const item of remoteSuggestions) {
+      if (out.length >= 6) break;
+      if (!seen.has(item.id) && matchesItem(item)) {
+        seen.add(item.id);
+        out.push(item);
+      }
+    }
+    return out;
+  }, [catalog, remoteSuggestions, query]);
 
   const recentItems = useMemo(
     () => (!query.trim() ? searchHistory.slice(0, 6) : []),

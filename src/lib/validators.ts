@@ -68,6 +68,10 @@ export function slugify(text: string): string {
     .slice(0, 80);
 }
 
+export function normalizeMediaTitleKey(title: string): string {
+  return (title || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
 export function formatDuration(seconds: number | null | undefined): string {
   if (!seconds || !Number.isFinite(seconds) || seconds <= 0) return '';
   const total = Math.floor(seconds);

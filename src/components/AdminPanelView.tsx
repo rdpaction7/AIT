@@ -40,7 +40,6 @@ import {
   fetchJellyfinLibraryItems,
 } from '../services/jellyfinService';
 import { categoryLabel, categoryPluralLabel, extractReadableError } from '../lib/validators';
-import { ensureRequestedUniversalMovies } from '../services/universalSeed';
 import type {
   CategoryItem,
   ExternalSource,
@@ -123,16 +122,18 @@ function isDirectStreamFileUrl(raw: string): boolean {
 
 export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
   user,
-  catalog,
+  catalog: initialCatalog,
   categories,
   externalSources,
   homepageConfig,
   aiConfig: _aiConfig,
   omdbConfig: _omdbConfig,
   onBack,
-  onRefreshData,
+  onRefreshData: onParentRefreshData,
   initialSection,
 }) => {
+  const [fullCatalog, setFullCatalog] = useState<MediaItem[] | null>(null);
+  const catalog = fullCatalog ?? initialCatalog;
   const [section, setSection] = useState<AdminSection>(
     () => (initialSection as AdminSection) || 'overview'
   );
@@ -219,6 +220,26 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
   };
 
   const authorized = isVerifiedAdminEmail(user);
+
+  const onRefreshData = async () => {
+    await Promise.all([
+      onParentRefreshData(),
+      authorized ? fetchAllMedia(4000).then(setFullCatalog).catch(() => {}) : Promise.resolve(),
+    ]);
+  };
+
+  useEffect(() => {
+    if (!authorized) return;
+    let active = true;
+    fetchAllMedia(4000)
+      .then((list) => {
+        if (active) setFullCatalog(list);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [authorized]);
 
   const selectSection = (nextSection: AdminSection) => {
     setSection(nextSection);
@@ -797,6 +818,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
               setBusy(true);
               setErrorMsg(null);
               try {
+                const { ensureRequestedUniversalMovies } = await import('../services/universalSeed');
                 const syncSummary = await ensureRequestedUniversalMovies(
                   catalog,
                   user.uid,
@@ -806,6 +828,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                 const latestCatalog = await fetchAllMedia(4000).catch(
                   () => syncSummary.survivingCatalog
                 );
+                setFullCatalog(latestCatalog);
                 const updated = await reSealAllAdminSources(latestCatalog);
                 await onRefreshData();
                 const totalSynced = syncSummary.added + syncSummary.updated;
