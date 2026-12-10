@@ -22,6 +22,8 @@ export interface MediaItem {
   imdbId?: string | null;
   tmdbId?: number | null;
   tmdbMediaType?: 'movie' | 'tv' | '';
+  anilistId?: number | null;
+  totalEpisodes?: number | null;
   createdBy: string;
   createdAt?: unknown;
   updatedAt?: unknown;
@@ -246,6 +248,9 @@ export interface TmdbEpisodePreview {
 
 export interface StreamProbeResult {
   status: 'ready' | 'error';
+  sessionId?: string;
+  streamUrl?: string;
+  subtitleUrl?: string;
   format?: string;
   rangeSupported?: boolean;
   transcoded?: boolean;
@@ -257,12 +262,32 @@ export interface StreamProbeResult {
   hasSubtitle?: boolean;
   embedUrl?: string;
   streamRef?: string;
-  directUrl?: string;
   playbackTicket?: string;
+  pauseTimeoutSeconds?: number;
   error?: string;
+  errorCode?: string;
   requiresPremium?: boolean;
   requiredTierId?: string;
   requiredTierName?: string;
+}
+
+export interface SeasonEpisodesResponse {
+  tmdbId: number;
+  mediaType: 'movie' | 'tv';
+  totalSeasons: number;
+  seasons: Array<{
+    seasonNumber: number;
+    name: string;
+    episodeCount: number;
+  }>;
+  activeSeason: number;
+  episodes: Array<{
+    episodeNumber: number;
+    seasonNumber: number;
+    title: string;
+    description: string;
+    durationSeconds: number | null;
+  }>;
 }
 
 export type TierValidityUnit = 'hours' | 'days';

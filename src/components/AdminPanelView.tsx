@@ -7,9 +7,9 @@ import {
   Film,
   Plus,
   RefreshCw,
+  Sparkles,
   Star,
   Trash2,
-  Zap,
 } from 'lucide-react';
 import type { User } from 'firebase/auth';
 import {
@@ -18,7 +18,6 @@ import {
   deleteExternalSource,
   deleteMediaItem,
   fetchAllMedia,
-  fetchAllMediaSourcesAdmin,
   fetchAllUsersAdmin,
   fetchMediaSourceSecret,
   isVerifiedAdminEmail,
@@ -29,15 +28,15 @@ import {
   syncGenreCategories,
 } from '../services/firestoreService';
 import {
-  fetchStreamOnDemand,
-  saveStreamToExternalStore,
-} from '../services/externalStreamStore';
-import { auth } from '../lib/firebase';
-import { fetchWith429Retry, safeParseJsonResponse } from '../lib/safeJson';
-import {
   fetchOmdbDetails,
+  lookupTmdbAutoMagicAdmin,
   parseImdbInput,
 } from '../services/omdbService';
+import {
+  ensureRequestedUniversalMovies,
+  getBundledCatalogItems,
+  mergeCatalogWithFirestore,
+} from '../services/universalSeed';
 import {
   authenticateJellyfin,
   fetchJellyfinLibraryItems,
@@ -50,7 +49,6 @@ import type {
   HomepageConfig,
   MediaCategory,
   MediaItem,
-  MediaSourceSecret,
   MediaSourceType,
   NvidiaAiConfig,
   OmdbApiConfig,
@@ -73,6 +71,7 @@ interface AdminPanelViewProps {
 }
 
 type AdminSection = 'overview' | 'content' | 'premium' | 'categories' | 'homepage' | 'sources' | 'users';
+type PublishMode = 'tmdb' | 'manual';
 
 const ALL_CATEGORIES: MediaCategory[] = ['movie', 'tv_show', 'anime', 'music', 'course', 'pdf'];
 
@@ -100,9 +99,26 @@ const SOURCE_KIND_OPTIONS: { value: ExternalSourceKind; label: string }[] = [
   { value: 'jellyfin', label: 'Jellyfin' },
 ];
 
-const SOURCE_TYPE_OPTIONS: { value: 'direct' | 'embed'; label: string }[] = [
-  { value: 'direct', label: 'Direct (Universal / Stream URL)' },
-  { value: 'embed', label: 'Embed URL' },
+const TMDB_CATEGORY_OPTIONS: { value: 'auto' | 'movie' | 'tv_show' | 'anime'; label: string }[] = [
+  { value: 'auto', label: 'Auto Detect' },
+  { value: 'movie', label: 'Movie' },
+  { value: 'tv_show', label: 'TV Show / Series' },
+  { value: 'anime', label: 'Anime' },
+];
+
+const MANUAL_CATEGORY_OPTIONS: { value: MediaCategory; label: string }[] = [
+  { value: 'movie', label: 'Movie' },
+  { value: 'tv_show', label: 'TV Show' },
+  { value: 'anime', label: 'Anime' },
+  { value: 'music', label: 'Music' },
+  { value: 'course', label: 'Course' },
+  { value: 'pdf', label: 'PDF Document' },
+];
+
+const MANUAL_SOURCE_OPTIONS: { value: 'direct' | 'embed' | 'pdf'; label: string }[] = [
+  { value: 'direct', label: 'Direct Media / Audio File URL' },
+  { value: 'embed', label: 'Embed Player URL' },
+  { value: 'pdf', label: 'PDF Document URL' },
 ];
 
 function isValidHttpUrl(raw: string): boolean {
@@ -112,15 +128,6 @@ function isValidHttpUrl(raw: string): boolean {
   } catch {
     return false;
   }
-}
-
-function isDirectStreamFileUrl(raw: string): boolean {
-  const lower = raw.trim().toLowerCase();
-  return (
-    /\.(m3u8|mp4|mkv|webm|mp3|m4a|ogg|aac|flac|pdf)(\?|$|#)/i.test(lower) ||
-    lower.includes('/api/stream/') ||
-    lower.includes('/manifest')
-  );
 }
 
 export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
@@ -144,8 +151,20 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
-  // Content form state (strictly Stream Selector + Single URL + Auto-Fetching IMDb/OMDb Metadata)
+  // Content Publisher state
+  const [publishMode, setPublishMode] = useState<PublishMode>('tmdb');
   const [editingId, setEditingId] = useState<string | undefined>(undefined);
+  const [editingIsBundled, setEditingIsBundled] = useState(false);
+
+  // TMDB Auto-Magic state
+  const [tmdbInput, setTmdbInput] = useState('');
+  const [tmdbCategoryHint, setTmdbCategoryHint] = useState<'auto' | 'movie' | 'tv_show' | 'anime'>('auto');
+  const [tmdbBusy, setTmdbBusy] = useState(false);
+  const [tmdbSeasonsSummary, setTmdbSeasonsSummary] = useState<number>(0);
+  const [tmdbEpisodesSummary, setTmdbEpisodesSummary] = useState<number | null>(null);
+  const lastAutoTmdbKeyRef = useRef<string>('');
+
+  // Shared Metadata & Manual URL fields
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
   const [category, setCategory] = useState<MediaCategory>('movie');
@@ -163,22 +182,17 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
   const [tmdbMediaType, setTmdbMediaType] = useState<'movie' | 'tv' | ''>('');
   const [featured, setFeatured] = useState(false);
 
+  // Secondary OMDb autofill helper (for Custom/Manual mode)
   const [omdbInput, setOmdbInput] = useState('');
   const [omdbBusy, setOmdbBusy] = useState(false);
   const lastAutoFetchedOmdbRef = useRef<string>('');
-  const bgExtractPromisesRef = useRef<Map<string, Promise<string | null>>>(new Map());
-  const extractedUrlCacheRef = useRef<Map<string, string>>(new Map());
-  const [bgExtractingUrl, setBgExtractingUrl] = useState<string | null>(null);
-  const [bgExtractNote, setBgExtractNote] = useState<string>('');
-  const [extractedStreamUrl, setExtractedStreamUrl] = useState<string>('');
-  const [lastExtractError, setLastExtractError] = useState<string | null>(null);
-  const [batchExtracting, setBatchExtracting] = useState(false);
-  const batchExtractAbortRef = useRef(false);
+
+  // Catalog table filter
   const [catalogSearch, setCatalogSearch] = useState('');
   const [catalogVisibleCount, setCatalogVisibleCount] = useState(50);
-  const lastExtractErrorRef = useRef<string | null>(null);
-  const sourceUrlInputRef = useRef<string>('');
-  sourceUrlInputRef.current = sourceUrlInput;
+
+  // Homepage Quick Featured filter
+  const [featuredSearch, setFeaturedSearch] = useState('');
 
   // Categories form
   const [catName, setCatName] = useState('');
@@ -227,18 +241,28 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
   const onRefreshData = async () => {
     await Promise.all([
       onParentRefreshData(),
-      authorized ? fetchAllMedia(4000, true).then(setFullCatalog).catch(() => {}) : Promise.resolve(),
+      authorized
+        ? fetchAllMedia(6000, true)
+            .then((fsItems) => setFullCatalog(mergeCatalogWithFirestore(getBundledCatalogItems(), fsItems)))
+            .catch(() => {})
+        : Promise.resolve(),
     ]);
   };
 
   useEffect(() => {
     if (!authorized) return;
     let active = true;
-    fetchAllMedia(4000)
-      .then((list) => {
-        if (active) setFullCatalog(list);
+    fetchAllMedia(6000)
+      .then((fsItems) => {
+        if (active) {
+          setFullCatalog(mergeCatalogWithFirestore(getBundledCatalogItems(), fsItems));
+        }
       })
-      .catch(() => {});
+      .catch(() => {
+        if (active) {
+          setFullCatalog(getBundledCatalogItems());
+        }
+      });
     return () => {
       active = false;
     };
@@ -343,6 +367,12 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
 
   const resetContentForm = () => {
     setEditingId(undefined);
+    setEditingIsBundled(false);
+    setTmdbInput('');
+    setTmdbCategoryHint('auto');
+    setTmdbSeasonsSummary(0);
+    setTmdbEpisodesSummary(null);
+    lastAutoTmdbKeyRef.current = '';
     setTitle('');
     setDescription('');
     setCategory('movie');
@@ -360,137 +390,58 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
     setTmdbMediaType('');
     setOmdbInput('');
     lastAutoFetchedOmdbRef.current = '';
-    setBgExtractingUrl(null);
-    setBgExtractNote('');
-    setExtractedStreamUrl('');
-    setLastExtractError(null);
     setFeatured(false);
   };
 
-  const triggerBackgroundExtraction = (targetUrl: string, force = false): Promise<string | null> => {
-    const cleanUrl = targetUrl.trim();
-    if (!cleanUrl || !isValidHttpUrl(cleanUrl) || isDirectStreamFileUrl(cleanUrl)) {
-      return Promise.resolve(null);
-    }
-    if (force) {
-      extractedUrlCacheRef.current.delete(cleanUrl);
-    } else {
-      const cached = extractedUrlCacheRef.current.get(cleanUrl);
-      if (cached) {
-        if (sourceUrlInputRef.current.trim() === cleanUrl) {
-          setExtractedStreamUrl(cached);
-          setBgExtractNote('Stream extracted & added.');
-        }
-        return Promise.resolve(cached);
-      }
-    }
-    const inFlight = bgExtractPromisesRef.current.get(cleanUrl);
-    if (inFlight && !force) return inFlight;
+  const runTmdbAutoMagicLookup = async (
+    rawInput: string,
+    hint: 'auto' | 'movie' | 'tv_show' | 'anime' = tmdbCategoryHint,
+    force = false
+  ) => {
+    const clean = rawInput.trim();
+    if (!clean) return;
+    const key = `${clean.toLowerCase()}::${hint}`;
+    if (!force && lastAutoTmdbKeyRef.current === key) return;
+    lastAutoTmdbKeyRef.current = key;
 
-    lastExtractErrorRef.current = null;
-    setLastExtractError(null);
-    setBgExtractingUrl(cleanUrl);
-    setBgExtractNote(force ? 'Extracting stream...' : 'Auto-extracting stream in background...');
-
-    const job = (async (): Promise<string | null> => {
-      try {
-        let token = '';
-        if (auth.currentUser) {
-          token = await auth.currentUser.getIdToken();
-        }
-        const res = await fetchWith429Retry('/api/admin/extract-hls', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            ...(token ? { Authorization: `Bearer ${token}` } : {}),
-          },
-          body: JSON.stringify({ targetUrl: cleanUrl, force }),
-        });
-        const data: {
-          streamUrl?: string;
-          detectedTitle?: string | null;
-          error?: string;
-        } = await safeParseJsonResponse<{
-          streamUrl?: string;
-          detectedTitle?: string | null;
-          error?: string;
-        }>(res, 'Failed to extract stream.').catch((parseErr) => ({
-          error:
-            parseErr instanceof Error
-              ? parseErr.message
-              : `Stream extraction failed (HTTP ${res.status}).`,
-        }));
-
-        const stillCurrent = sourceUrlInputRef.current.trim() === cleanUrl;
-        if (res.ok && data?.streamUrl) {
-          extractedUrlCacheRef.current.set(cleanUrl, data.streamUrl);
-          void saveStreamToExternalStore({
-            id: editingId || '',
-            universalUrl: cleanUrl,
-            streamUrl: data.streamUrl,
-            title: title.trim() || data.detectedTitle || undefined,
-          });
-          if (stillCurrent) {
-            setExtractedStreamUrl(data.streamUrl);
-            const derivedTitle = data.detectedTitle || parseImdbInput(cleanUrl)?.title || '';
-            if (derivedTitle) {
-              setOmdbInput((prev: string) => (prev.trim() ? prev : derivedTitle));
-            }
-            setBgExtractNote('Stream extracted & saved.');
-            lastExtractErrorRef.current = null;
-            setLastExtractError(null);
-          }
-          return data.streamUrl;
-        }
-        const errMessage =
-          data?.error ||
-          'No stream (.m3u8 or video file) could be extracted from this URL.';
-        lastExtractErrorRef.current = errMessage;
-        if (stillCurrent) {
-          setLastExtractError(errMessage);
-          setBgExtractNote(force ? errMessage : 'Resolves on play from external store.');
-        }
-        return null;
-      } catch (err) {
-        const errMessage =
-          err instanceof Error ? err.message : 'Stream extraction failed.';
-        lastExtractErrorRef.current = errMessage;
-        if (sourceUrlInputRef.current.trim() === cleanUrl) {
-          setLastExtractError(errMessage);
-          setBgExtractNote(force ? errMessage : 'Resolves on play from external store.');
-        }
-        return null;
-      } finally {
-        bgExtractPromisesRef.current.delete(cleanUrl);
-        setBgExtractingUrl((prev) => (prev === cleanUrl ? null : prev));
-      }
-    })();
-
-    bgExtractPromisesRef.current.set(cleanUrl, job);
-    return job;
-  };
-
-  const handleForceExtractFormUrl = async () => {
-    const clean = sourceUrlInput.trim();
-    if (!clean || !isValidHttpUrl(clean)) {
-      setErrorMsg('Please enter a valid URL to extract.');
-      return;
-    }
+    setTmdbBusy(true);
     setErrorMsg(null);
-    setStatusMsg('Extracting stream from URL...');
-    const stream = await triggerBackgroundExtraction(clean, true);
-    if (stream) {
-      setExtractedStreamUrl(stream);
-      setStatusMsg('Stream extracted & saved to external stream store!');
-    } else {
-      setStatusMsg(null);
-      setErrorMsg(
-        lastExtractErrorRef.current ||
-          lastExtractError ||
-          'No stream (.m3u8 or video file) could be extracted from this URL.'
-      );
+    try {
+      const res = await lookupTmdbAutoMagicAdmin(clean, hint);
+      setTmdbId(res.tmdbId);
+      setTmdbMediaType(res.tmdbMediaType);
+      setImdbId(res.imdbId || '');
+      setTitle(res.title || '');
+      setDescription(res.description || '');
+      setCategory(res.category || 'movie');
+      setGenresText((res.genres || []).join(', '));
+      setReleaseYear(res.releaseYear ? String(res.releaseYear) : '');
+      setThumbnailUrl(res.posterUrl || '');
+      setAuthorOrCreator(res.authorOrCreator || '');
+      setDurationSeconds(res.durationSeconds ? String(res.durationSeconds) : '');
+      setTmdbSeasonsSummary(res.totalSeasons || 0);
+      setTmdbEpisodesSummary(res.totalEpisodes ?? null);
+      setSourceType('direct');
+    } catch (err) {
+      setErrorMsg(extractReadableError(err, 'TMDB Auto-Magic lookup failed.'));
+    } finally {
+      setTmdbBusy(false);
     }
   };
+
+  // Auto-trigger TMDB Auto-Magic when admin enters numeric TMDB ID or URL
+  useEffect(() => {
+    if (publishMode !== 'tmdb' || editingId) return;
+    const trimmed = tmdbInput.trim();
+    if (!trimmed) return;
+    const looksLikeIdOrUrl = /^\d{1,10}$/.test(trimmed) || /themoviedb\.org\//i.test(trimmed);
+    if (!looksLikeIdOrUrl) return;
+
+    const timer = setTimeout(() => {
+      void runTmdbAutoMagicLookup(trimmed, tmdbCategoryHint, false);
+    }, 450);
+    return () => clearTimeout(timer);
+  }, [tmdbInput, tmdbCategoryHint, publishMode, editingId]);
 
   const runOmdbFetch = async (rawInput: string, force = false) => {
     const parsed = parseImdbInput(rawInput);
@@ -524,8 +475,8 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
     }
   };
 
-  // Auto-fetch OMDb details when admin enters or pastes an IMDb ID / URL or title
   useEffect(() => {
+    if (publishMode !== 'manual') return;
     const trimmed = omdbInput.trim();
     if (!trimmed) return;
     const parsed = parseImdbInput(trimmed);
@@ -533,112 +484,107 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
 
     const timer = setTimeout(() => {
       void runOmdbFetch(trimmed);
-    }, 400);
+    }, 450);
     return () => clearTimeout(timer);
-  }, [omdbInput]);
+  }, [omdbInput, publishMode]);
 
   const startEditItem = async (item: MediaItem) => {
     setErrorMsg(null);
-    setEditingId(item.id);
+    const isSystemBundled = item.createdBy === 'system';
+    setEditingId(isSystemBundled ? undefined : item.id);
+    setEditingIsBundled(isSystemBundled);
+    setPublishMode(item.tmdbId ? 'tmdb' : 'manual');
     setTitle(item.title);
     setDescription(item.description);
     setCategory(item.category);
     setGenresText(item.genres.join(', '));
     setReleaseYear(item.releaseYear ? String(item.releaseYear) : '');
     setThumbnailUrl(item.thumbnailUrl);
-    const activeMode: MediaSourceType = item.sourceType === 'embed' ? 'embed' : 'direct';
-    setSourceType(activeMode);
-    setDurationSeconds(item.durationSeconds ? String(item.durationSeconds) : '');
+    setSourceType(item.sourceType === 'embed' ? 'embed' : item.sourceType === 'pdf' ? 'pdf' : 'direct');
+    setDurationSeconds(item.durationSeconds && item.durationSeconds < 86400 ? String(item.durationSeconds) : '');
     setAuthorOrCreator(item.authorOrCreator);
     setImdbId(item.imdbId || '');
     setTmdbId(item.tmdbId ?? null);
     setTmdbMediaType(item.tmdbMediaType ?? '');
+    setTmdbInput(item.tmdbId ? String(item.tmdbId) : '');
+    setTmdbCategoryHint(
+      item.category === 'movie' || item.category === 'tv_show' || item.category === 'anime'
+        ? item.category
+        : 'auto'
+    );
     setOmdbInput(item.imdbId || item.title || '');
-    lastAutoFetchedOmdbRef.current = item.imdbId
-      ? `id:${item.imdbId}`
-      : item.title
-      ? `title:${item.title.toLowerCase()}`
-      : '';
+    lastAutoTmdbKeyRef.current = item.tmdbId ? `${item.tmdbId}::${item.category}` : '';
     setFeatured(item.featured);
     setSection('content');
     window.scrollTo({ top: 0, behavior: 'smooth' });
 
-    try {
-      const token = auth.currentUser ? await auth.currentUser.getIdToken().catch(() => '') : '';
-      const extStream =
-        activeMode === 'direct'
-          ? await fetchStreamOnDemand(item.id, undefined, token).catch(() => null)
-          : null;
-      const secret = await fetchMediaSourceSecret(item.id).catch(() => null);
-      if (activeMode === 'embed') {
-        setSourceUrlInput(secret?.embedUrl || '');
-        setExtractedStreamUrl('');
-      } else {
-        const univ = extStream?.universalUrl || secret?.universalUrl || '';
-        const med = extStream?.streamUrl || secret?.mediaUrl || '';
-        setSourceUrlInput(univ || med);
-        if (univ && med) {
-          extractedUrlCacheRef.current.set(univ.trim(), med.trim());
-          setExtractedStreamUrl(med.trim());
-          setBgExtractNote('Loaded from external stream store.');
-        } else if (med) {
-          setExtractedStreamUrl(med.trim());
-          setBgExtractNote('Loaded from external stream store.');
+    if (!isSystemBundled) {
+      try {
+        const secret = await fetchMediaSourceSecret(item.id).catch(() => null);
+        if (item.sourceType === 'embed') {
+          setSourceUrlInput(secret?.embedUrl || '');
         } else {
-          setExtractedStreamUrl('');
-          setBgExtractNote('');
+          setSourceUrlInput(secret?.mediaUrl || '');
         }
+        setSubtitleUrl(secret?.subtitleUrl || '');
+        setExternalSourceId(secret?.externalSourceId || '');
+        if (secret?.mediaUrl || secret?.embedUrl) {
+          setPublishMode('manual');
+        }
+      } catch {
+        setSourceUrlInput('');
+        setSubtitleUrl('');
+        setExternalSourceId('');
       }
-      setSubtitleUrl(secret?.subtitleUrl || '');
-      setExternalSourceId(secret?.externalSourceId || '');
-    } catch {
+    } else {
       setSourceUrlInput('');
-      setExtractedStreamUrl('');
       setSubtitleUrl('');
       setExternalSourceId('');
     }
   };
 
   const publishMediaItem = async () => {
-    const cleanUrl = sourceUrlInput.trim();
-    if (!title.trim()) {
-      setErrorMsg('Enter an IMDb ID or Title so metadata is fetched before publishing.');
-      return;
-    }
-    if (!cleanUrl || !isValidHttpUrl(cleanUrl)) {
-      setErrorMsg('Provide a valid http:// or https:// URL.');
-      return;
+    if (publishMode === 'tmdb') {
+      if (!tmdbId || !title.trim()) {
+        setErrorMsg('Enter a TMDB ID or link so TMDB Auto-Magic can populate the title.');
+        return;
+      }
+    } else {
+      const cleanUrl = sourceUrlInput.trim();
+      if (!title.trim()) {
+        setErrorMsg('Enter a title before publishing.');
+        return;
+      }
+      if (!cleanUrl || !isValidHttpUrl(cleanUrl)) {
+        setErrorMsg('Provide a valid http:// or https:// media, audio, PDF, or embed URL.');
+        return;
+      }
     }
 
-    const activeType: MediaSourceType = sourceType === 'embed' ? 'embed' : 'direct';
-    const isDirectFile = activeType === 'direct' && isDirectStreamFileUrl(cleanUrl);
-
-    const wasEditing = Boolean(editingId);
+    const wasEditing = Boolean(editingId) || editingIsBundled;
     setBusy(true);
     setErrorMsg(null);
+    setStatusMsg(null);
+
     try {
-      let resolvedExtracted =
-        activeType === 'direct' && !isDirectFile
-          ? extractedStreamUrl.trim() || extractedUrlCacheRef.current.get(cleanUrl) || ''
-          : '';
-
-      if (activeType === 'direct' && !isDirectFile && !resolvedExtracted) {
-        const autoStream = await triggerBackgroundExtraction(cleanUrl, false);
-        if (autoStream) {
-          resolvedExtracted = autoStream;
-          setExtractedStreamUrl(autoStream);
-        }
-      }
-
-      const cleanEmbed = activeType === 'embed' ? cleanUrl : '';
-      const cleanUniversal = activeType === 'direct' && !isDirectFile ? cleanUrl : '';
-      // Keep extracted stream links out of Firestore catalog/media_sources; direct files keep their URL
-      const cleanFirestoreDirect = activeType === 'direct' && isDirectFile ? cleanUrl : '';
+      const cleanUrl = sourceUrlInput.trim();
+      const activeType: MediaSourceType =
+        publishMode === 'tmdb'
+          ? 'direct'
+          : category === 'pdf' || sourceType === 'pdf'
+          ? 'pdf'
+          : sourceType === 'embed'
+          ? 'embed'
+          : 'direct';
 
       const parsedGenres = genresText
         .split(',')
         .map((g) => g.trim())
         .filter(Boolean);
+
+      const resolvedTmdbMediaType: 'movie' | 'tv' | '' =
+        tmdbMediaType ||
+        (category === 'tv_show' ? 'tv' : category === 'movie' ? 'movie' : '');
 
       const snapshotPayload = {
         id: editingId,
@@ -649,29 +595,20 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
         releaseYear: releaseYear ? Number(releaseYear) : null,
         thumbnailUrl,
         sourceType: activeType,
-        mediaUrl: cleanFirestoreDirect,
-        embedUrl: cleanEmbed,
-        universalUrl: cleanUniversal,
-        subtitleUrl,
+        mediaUrl: publishMode === 'manual' && activeType !== 'embed' ? cleanUrl : '',
+        embedUrl: publishMode === 'manual' && activeType === 'embed' ? cleanUrl : '',
+        universalUrl: '',
+        subtitleUrl: subtitleUrl.trim(),
         durationSeconds: durationSeconds ? Number(durationSeconds) : null,
         authorOrCreator,
         featured,
         externalSourceId,
         imdbId: imdbId.trim() || null,
-        tmdbId,
-        tmdbMediaType,
+        tmdbId: publishMode === 'tmdb' ? tmdbId : tmdbId || null,
+        tmdbMediaType: resolvedTmdbMediaType,
       };
 
-      const savedId = await saveMediaItem(snapshotPayload, user.uid);
-      const externalStream = resolvedExtracted || cleanFirestoreDirect;
-      if (activeType === 'direct' && externalStream) {
-        await saveStreamToExternalStore({
-          id: savedId,
-          streamUrl: externalStream,
-          universalUrl: cleanUniversal,
-          title: snapshotPayload.title,
-        });
-      }
+      await saveMediaItem(snapshotPayload, user.uid);
       if (parsedGenres.length > 0) {
         await syncGenreCategories(parsedGenres, category, categories).catch(() => {});
       }
@@ -679,8 +616,10 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
 
       setStatusMsg(
         wasEditing
-          ? `"${snapshotPayload.title}" updated successfully.`
-          : `"${snapshotPayload.title}" published to catalog!`
+          ? `"${snapshotPayload.title}" updated in catalog.`
+          : `"${snapshotPayload.title}" published cleanly via ${
+              publishMode === 'tmdb' ? 'TMDB Auto-Magic' : 'Manual Source'
+            }!`
       );
       resetContentForm();
     } catch (err) {
@@ -719,155 +658,32 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
         <div className="flex items-center gap-2 ml-auto shrink-0">
           <button
             type="button"
-            disabled={busy && !batchExtracting}
-            onClick={async () => {
-              if (batchExtracting) {
-                batchExtractAbortRef.current = true;
-                setStatusMsg('Stopping background HLS extraction...');
-                return;
-              }
-              batchExtractAbortRef.current = false;
-              setBatchExtracting(true);
-              setErrorMsg(null);
-              try {
-                const latestCatalog = await fetchAllMedia(4000).catch(() => catalog);
-                const { REQUESTED_UNIVERSAL_MOVIES } = await import('../services/universalSeed');
-                const univById = new Map<string, string>();
-                for (const req of REQUESTED_UNIVERSAL_MOVIES) {
-                  univById.set(`u_${req.tmdbId}`, req.universalUrl);
-                }
-                const extCacheResp = await fetch('/api/stream/cache')
-                  .then((r) => (r.ok ? r.json() : null))
-                  .catch(() => null) as { streams?: Record<string, { streamUrl?: string }> } | null;
-                const extStreams = extCacheResp?.streams || {};
-
-                let secretsMap: Record<string, MediaSourceSecret> = {};
-                const needsAdminSecrets = latestCatalog.some(
-                  (item) =>
-                    !item.isJellyfin &&
-                    !item.id.startsWith('jf_') &&
-                    item.sourceType !== 'embed' &&
-                    !univById.has(item.id)
-                );
-                if (needsAdminSecrets) {
-                  secretsMap = await fetchAllMediaSourcesAdmin(4000).catch(
-                    (): Record<string, MediaSourceSecret> => ({})
-                  );
-                }
-
-                const pending = latestCatalog.filter((item) => {
-                  if (item.isJellyfin || item.id.startsWith('jf_') || item.sourceType === 'embed') {
-                    return false;
-                  }
-                  const univ = (univById.get(item.id) || secretsMap[item.id]?.universalUrl || '').trim();
-                  if (!univ) return false;
-                  const alreadyInExt = Boolean(
-                    extStreams[item.id]?.streamUrl || extStreams[univ]?.streamUrl
-                  );
-                  return !alreadyInExt;
-                });
-
-                if (pending.length === 0) {
-                  setStatusMsg('All Universal URL movies already have extracted HLS streams in external store.');
-                  return;
-                }
-
-                const token = auth.currentUser ? await auth.currentUser.getIdToken() : '';
-                let doneCount = 0;
-                let extractedCount = 0;
-                for (const item of pending) {
-                  if (batchExtractAbortRef.current) break;
-                  const univ = (univById.get(item.id) || secretsMap[item.id]?.universalUrl || '').trim();
-                  doneCount += 1;
-                  setStatusMsg(
-                    `Extracting HLS (${doneCount}/${pending.length}): ${item.title}... (${extractedCount} saved)`
-                  );
-                  try {
-                    const extractRes = await fetchWith429Retry('/api/admin/extract-hls', {
-                      method: 'POST',
-                      headers: {
-                        'Content-Type': 'application/json',
-                        ...(token ? { Authorization: `Bearer ${token}` } : {}),
-                      },
-                      body: JSON.stringify({ targetUrl: univ, force: false }),
-                    });
-                    const extractData = await safeParseJsonResponse<{ streamUrl?: string }>(
-                      extractRes,
-                      'Extraction failed'
-                    ).catch(() => null);
-                    if (extractRes.ok && extractData?.streamUrl) {
-                      await saveStreamToExternalStore({
-                        id: item.id,
-                        universalUrl: univ,
-                        streamUrl: extractData.streamUrl,
-                        title: item.title,
-                      });
-                      extractedCount += 1;
-                    }
-                  } catch {
-                    // Continue remaining movies cleanly
-                  }
-                }
-                setStatusMsg(
-                  batchExtractAbortRef.current
-                    ? `Stopped HLS extraction (${extractedCount} stream URLs saved to external store).`
-                    : `Completed HLS extraction: saved ${extractedCount} stream URLs to external store.`
-                );
-              } catch (err) {
-                setErrorMsg(extractReadableError(err, 'Failed during batch HLS extraction.'));
-              } finally {
-                setBatchExtracting(false);
-              }
-            }}
-            className="h-9 px-3.5 rounded-full border border-neutral-800 text-xs text-white hover:bg-neutral-900 disabled:opacity-40 flex items-center gap-1.5"
-          >
-            <Zap className="w-3.5 h-3.5" />
-            <span>{batchExtracting ? 'Stop Extract' : 'Extract HLS'}</span>
-          </button>
-
-          <button
-            type="button"
-            disabled={busy || batchExtracting}
+            disabled={busy}
             onClick={async () => {
               setBusy(true);
               setErrorMsg(null);
               try {
-                const { ensureRequestedUniversalMovies } = await import('../services/universalSeed');
-                const syncSummary = await ensureRequestedUniversalMovies(
-                  catalog,
-                  user.uid,
-                  false
+                const { ensureRequestedUniversalMovies: cleanDups } = await import(
+                  '../services/universalSeed'
                 );
-
-                const latestCatalog = await fetchAllMedia(4000, true).catch(
-                  () => syncSummary.survivingCatalog
-                );
-                setFullCatalog(latestCatalog);
+                const summary = await cleanDups(catalog, user.uid, false);
+                setFullCatalog(summary.survivingCatalog);
                 await onRefreshData();
-                const totalSynced = syncSummary.added + syncSummary.updated;
-                const parts: string[] = [];
-                if (syncSummary.removedDuplicates > 0) {
-                  parts.push(
-                    `removed ${syncSummary.removedDuplicates} duplicate${syncSummary.removedDuplicates === 1 ? '' : 's'}`
-                  );
-                }
-                if (totalSynced > 0) {
-                  parts.push(
-                    `synced ${totalSynced} movie${totalSynced === 1 ? '' : 's'}`
-                  );
-                }
-                const summaryText = parts.length > 0 ? parts.join(', ') + '.' : 'Catalog metadata is up to date.';
-                setStatusMsg(summaryText.charAt(0).toUpperCase() + summaryText.slice(1));
+                setStatusMsg(
+                  summary.removedDuplicates > 0
+                    ? `Removed ${summary.removedDuplicates} duplicate entries. Catalog ready (${summary.survivingCatalog.length} titles).`
+                    : `Catalog verified (${summary.survivingCatalog.length} titles across Movies, TV Shows, and Anime).`
+                );
               } catch (err) {
-                setErrorMsg(extractReadableError(err, 'Failed to sync catalog metadata.'));
+                setErrorMsg(extractReadableError(err, 'Failed to refresh catalog.'));
               } finally {
                 setBusy(false);
               }
             }}
             className="h-9 px-3.5 rounded-full border border-neutral-800 text-xs text-white hover:bg-neutral-900 disabled:opacity-40 flex items-center gap-1.5"
           >
-            <RefreshCw className="w-3.5 h-3.5" />
-            <span>Sync Streams</span>
+            <RefreshCw className={`w-3.5 h-3.5 ${busy ? 'animate-spin' : ''}`} />
+            <span>Sync Catalog</span>
           </button>
         </div>
       </div>
@@ -983,189 +799,310 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
           >
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h2 className="text-base font-semibold text-white">
-                {editingId ? 'Edit Media Item' : 'Add Media Item'}
+                {editingId || editingIsBundled ? 'Edit Media Item' : 'Publish Media Item'}
               </h2>
-              {imdbId && (
-                <span className="px-2.5 py-0.5 rounded-full border border-neutral-800 text-[11px] font-mono text-neutral-300">
-                  {`IMDb #${imdbId}`}
-                </span>
-              )}
-            </div>
-
-            {/* 1. Stream Selector (Direct vs Embed — mutually exclusive) */}
-            <div>
-              <label className="block text-xs text-neutral-400 mb-1.5">Stream Selector *</label>
-              <CustomSelect
-                value={sourceType === 'embed' ? 'embed' : 'direct'}
-                options={SOURCE_TYPE_OPTIONS}
-                onChange={(val) => {
-                  setSourceType(val as MediaSourceType);
-                  setSourceUrlInput('');
-                  setBgExtractNote('');
-                }}
-                ariaLabel="Stream Selector"
-              />
-            </div>
-
-            {/* 2. Single URL Input (Universal/Direct OR Embed based on Stream Selector) */}
-            <div className="space-y-1.5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <label className="block text-xs text-neutral-400">
-                  {sourceType === 'embed' ? 'Embed URL *' : 'Universal URL *'}
-                </label>
-                {sourceType !== 'embed' && (bgExtractingUrl || bgExtractNote) && (
-                  <span className="text-[11px] text-neutral-400 flex items-center gap-1">
-                    {bgExtractingUrl && <RefreshCw className="w-3 h-3 animate-spin" />}
-                    <span>{bgExtractNote}</span>
+              <div className="flex items-center gap-2">
+                {tmdbId && (
+                  <span className="px-2.5 py-0.5 rounded-full border border-neutral-800 text-[11px] font-mono text-neutral-300">
+                    {`TMDB #${tmdbId}`}
+                  </span>
+                )}
+                {imdbId && (
+                  <span className="px-2.5 py-0.5 rounded-full border border-neutral-800 text-[11px] font-mono text-neutral-300">
+                    {imdbId}
                   </span>
                 )}
               </div>
-              <div className="space-y-2">
-                <input
-                  type="text"
-                  inputMode="url"
-                  value={sourceUrlInput}
-                  onChange={(e) => {
-                    const next = e.target.value;
-                    setSourceUrlInput(next);
-                    const trimmedNext = next.trim();
-                    const cached = trimmedNext ? extractedUrlCacheRef.current.get(trimmedNext) || '' : '';
-                    setExtractedStreamUrl(cached);
-                    setLastExtractError(null);
-                    if (!trimmedNext) setBgExtractNote('');
-                    if (sourceType !== 'embed' && trimmedNext) {
-                      const tmdbMatch = trimmedNext.match(
-                        /\/(m|s|tv)\/[a-z0-9-]+-(\d{1,10})(?:\/|$)/i
-                      );
-                      if (tmdbMatch) {
-                        const parsedId = Number(tmdbMatch[2]);
-                        if (Number.isInteger(parsedId) && parsedId > 0) {
-                          setTmdbId(parsedId);
-                          setTmdbMediaType(tmdbMatch[1].toLowerCase() === 'm' ? 'movie' : 'tv');
-                        }
-                      }
-                      if (!omdbInput.trim()) {
-                        const detected = parseImdbInput(next);
-                        if (detected?.imdbId) {
-                          setOmdbInput(detected.imdbId);
-                        } else if (detected?.title) {
-                          setOmdbInput(detected.title);
-                        }
-                      }
-                    }
-                  }}
-                  placeholder={
-                    sourceType === 'embed'
-                      ? 'https://...'
-                      : 'https://sleepy.lat/m/3-idiots-20453/w'
-                  }
-                  className="w-full h-11 px-3.5 rounded-xl bg-black border border-neutral-800 text-sm text-white focus:outline-none focus:border-neutral-500"
-                />
-                {sourceType !== 'embed' && (
-                  <button
-                    type="button"
-                    disabled={!sourceUrlInput.trim() || Boolean(bgExtractingUrl)}
-                    onClick={handleForceExtractFormUrl}
-                    className="w-full h-11 rounded-xl border border-neutral-700 bg-neutral-900 hover:bg-neutral-800 text-xs font-medium text-white flex items-center justify-center gap-1.5 disabled:opacity-40 transition-colors"
-                    title="Re-extract stream immediately"
-                  >
-                    {bgExtractingUrl ? (
-                      <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                    ) : (
-                      <Zap className="w-3.5 h-3.5 text-white" />
-                    )}
-                    <span>{bgExtractingUrl ? 'Extracting...' : 'Extract Stream URL'}</span>
-                  </button>
-                )}
-                {sourceType !== 'embed' &&
-                  sourceUrlInput.trim() &&
-                  !isDirectStreamFileUrl(sourceUrlInput) && (
-                    <div className="pt-1 space-y-1">
-                      <label className="block text-[11px] text-neutral-400">
-                        Extracted Stream URL (.m3u8 / Video)
-                      </label>
-                      <input
-                        type="text"
-                        inputMode="url"
-                        value={extractedStreamUrl}
-                        onChange={(e) => setExtractedStreamUrl(e.target.value)}
-                        placeholder={
-                          bgExtractingUrl
-                            ? 'Auto-extracting stream URL...'
-                            : 'Auto-populated once extracted (or paste .m3u8 / .mp4)'
-                        }
-                        className="w-full h-10 px-3 rounded-xl bg-black border border-neutral-800 text-xs font-mono text-neutral-200 focus:outline-none focus:border-neutral-500"
-                      />
-                    </div>
-                  )}
-              </div>
             </div>
 
-            {/* 3. IMDb ID or Title (Auto-Fetches Metadata via OMDb) */}
-            <div className="space-y-2.5">
-              <div className="flex items-center justify-between">
-                <label className="block text-xs text-neutral-400">
-                  IMDb ID or Title * (Auto-Fetches Metadata via OMDb)
-                </label>
-                {omdbBusy && (
-                  <span className="text-[11px] text-neutral-400 flex items-center gap-1">
-                    <RefreshCw className="w-3 h-3 animate-spin" />
-                    Fetching OMDb...
-                  </span>
-                )}
-              </div>
-              <input
-                type="text"
-                value={omdbInput}
-                onChange={(e) => setOmdbInput(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    e.preventDefault();
-                    void runOmdbFetch(omdbInput, true);
-                  }
-                }}
-                placeholder="e.g. tt1375666 or Inception or https://www.imdb.com/title/..."
-                className="w-full h-11 px-3.5 rounded-xl bg-black border border-neutral-800 text-sm font-mono text-white focus:outline-none focus:border-neutral-500"
-              />
+            {/* Publish Mode Switcher */}
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setPublishMode('tmdb')}
+                className={`h-9 px-4 rounded-full text-xs font-medium inline-flex items-center gap-1.5 transition-colors ${
+                  publishMode === 'tmdb'
+                    ? 'bg-white text-black'
+                    : 'border border-neutral-800 text-neutral-400 hover:text-white'
+                }`}
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                <span>TMDB Auto-Magic</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setPublishMode('manual')}
+                className={`h-9 px-4 rounded-full text-xs font-medium inline-flex items-center gap-1.5 transition-colors ${
+                  publishMode === 'manual'
+                    ? 'bg-white text-black'
+                    : 'border border-neutral-800 text-neutral-400 hover:text-white'
+                }`}
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>Custom File / Embed / PDF / Music</span>
+              </button>
+            </div>
 
-              {title && (
-                <div className="border border-neutral-800 rounded-xl p-3 bg-neutral-950 flex items-start gap-3">
-                  {thumbnailUrl ? (
-                    <img
-                      src={thumbnailUrl}
-                      alt={title}
-                      className="w-12 h-16 rounded-lg object-cover border border-neutral-800 shrink-0"
+            {publishMode === 'tmdb' ? (
+              <div className="space-y-4">
+                <p className="text-xs text-neutral-400 leading-relaxed">
+                  Enter any TMDB ID or themoviedb.org URL. Metadata, seasons, and protected on-demand playback are wired automatically with zero exposed stream links.
+                </p>
+
+                <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
+                  <div className="sm:col-span-6 space-y-1.5">
+                    <label className="block text-xs text-neutral-400">TMDB ID or Link *</label>
+                    <input
+                      type="text"
+                      value={tmdbInput}
+                      onChange={(e) => setTmdbInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          void runTmdbAutoMagicLookup(tmdbInput, tmdbCategoryHint, true);
+                        }
+                      }}
+                      placeholder="e.g. 27205, 1396, 1429, or themoviedb.org/tv/1396"
+                      className="w-full h-11 px-3.5 rounded-xl bg-black border border-neutral-800 text-sm font-mono text-white focus:outline-none focus:border-neutral-500"
                     />
-                  ) : (
-                    <div className="w-12 h-16 rounded-lg border border-neutral-800 bg-black flex items-center justify-center shrink-0">
-                      <Film className="w-4 h-4 text-neutral-600" />
-                    </div>
-                  )}
-                  <div className="min-w-0 flex-1 space-y-1">
-                    <div className="text-sm font-semibold text-white truncate">{title}</div>
-                    <div className="text-[11px] text-neutral-400">
-                      {categoryLabel(category)}
-                      {releaseYear ? ` · ${releaseYear}` : ''}
-                      {authorOrCreator ? ` · ${authorOrCreator}` : ''}
-                      {genresText ? ` · ${genresText}` : ''}
-                    </div>
-                    {description && (
-                      <p className="text-[11px] text-neutral-500 line-clamp-2">{description}</p>
-                    )}
+                  </div>
+
+                  <div className="sm:col-span-4 space-y-1.5">
+                    <label className="block text-xs text-neutral-400">Category</label>
+                    <CustomSelect
+                      value={tmdbCategoryHint}
+                      options={TMDB_CATEGORY_OPTIONS}
+                      onChange={(val) => {
+                        const next = val as 'auto' | 'movie' | 'tv_show' | 'anime';
+                        setTmdbCategoryHint(next);
+                        if (next !== 'auto') setCategory(next);
+                      }}
+                      ariaLabel="TMDB Category Hint"
+                    />
+                  </div>
+
+                  <div className="sm:col-span-2 flex items-end">
+                    <button
+                      type="button"
+                      disabled={tmdbBusy || !tmdbInput.trim()}
+                      onClick={() => void runTmdbAutoMagicLookup(tmdbInput, tmdbCategoryHint, true)}
+                      className="w-full h-11 px-4 rounded-xl border border-neutral-700 bg-neutral-900 hover:bg-neutral-800 text-xs font-medium text-white flex items-center justify-center gap-1.5 disabled:opacity-40"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${tmdbBusy ? 'animate-spin' : ''}`} />
+                      <span>{tmdbBusy ? 'Looking up...' : 'Lookup'}</span>
+                    </button>
                   </div>
                 </div>
-              )}
-            </div>
+              </div>
+            ) : (
+              <div className="space-y-4">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="space-y-1.5">
+                    <label className="block text-xs text-neutral-400">Category *</label>
+                    <CustomSelect
+                      value={category}
+                      options={MANUAL_CATEGORY_OPTIONS}
+                      onChange={(val) => {
+                        const c = val as MediaCategory;
+                        setCategory(c);
+                        if (c === 'pdf') setSourceType('pdf');
+                      }}
+                      ariaLabel="Media Category"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <label className="block text-xs text-neutral-400">Source Format *</label>
+                    <CustomSelect
+                      value={sourceType === 'embed' ? 'embed' : sourceType === 'pdf' ? 'pdf' : 'direct'}
+                      options={MANUAL_SOURCE_OPTIONS}
+                      onChange={(val) => setSourceType(val as MediaSourceType)}
+                      ariaLabel="Source Format"
+                    />
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="block text-xs text-neutral-400">
+                    {sourceType === 'embed'
+                      ? 'Embed Player URL *'
+                      : sourceType === 'pdf' || category === 'pdf'
+                      ? 'PDF File URL *'
+                      : 'Direct Media / Audio URL (.mp4, .m3u8, .mp3) *'}
+                  </label>
+                  <input
+                    type="text"
+                    inputMode="url"
+                    value={sourceUrlInput}
+                    onChange={(e) => setSourceUrlInput(e.target.value)}
+                    placeholder="https://..."
+                    className="w-full h-11 px-3.5 rounded-xl bg-black border border-neutral-800 text-sm text-white focus:outline-none focus:border-neutral-500"
+                  />
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between">
+                      <label className="block text-xs text-neutral-400">
+                        Optional IMDb / Title Autofill
+                      </label>
+                      {omdbBusy && (
+                        <span className="text-[11px] text-neutral-400">Fetching...</span>
+                      )}
+                    </div>
+                    <input
+                      type="text"
+                      value={omdbInput}
+                      onChange={(e) => setOmdbInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          void runOmdbFetch(omdbInput, true);
+                        }
+                      }}
+                      placeholder="e.g. tt1375666 or Inception"
+                      className="w-full h-11 px-3.5 rounded-xl bg-black border border-neutral-800 text-sm text-white focus:outline-none focus:border-neutral-500"
+                    />
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label className="block text-xs text-neutral-400">
+                      Subtitle URL (.vtt / .srt optional)
+                    </label>
+                    <input
+                      type="text"
+                      inputMode="url"
+                      value={subtitleUrl}
+                      onChange={(e) => setSubtitleUrl(e.target.value)}
+                      placeholder="https://..."
+                      className="w-full h-11 px-3.5 rounded-xl bg-black border border-neutral-800 text-sm text-white focus:outline-none focus:border-neutral-500"
+                    />
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* Metadata Preview + Editable Fields */}
+            {title && (
+              <div className="border border-neutral-800 rounded-xl p-3 bg-neutral-950 flex items-start gap-3">
+                {thumbnailUrl ? (
+                  <img
+                    src={thumbnailUrl}
+                    alt={title}
+                    className="w-14 h-20 rounded-lg object-cover border border-neutral-800 shrink-0"
+                  />
+                ) : (
+                  <div className="w-14 h-20 rounded-lg border border-neutral-800 bg-black flex items-center justify-center shrink-0">
+                    <Film className="w-4 h-4 text-neutral-600" />
+                  </div>
+                )}
+                <div className="min-w-0 flex-1 space-y-1">
+                  <div className="text-sm font-semibold text-white truncate">{title}</div>
+                  <div className="text-[11px] text-neutral-400">
+                    {categoryLabel(category)}
+                    {releaseYear ? ` · ${releaseYear}` : ''}
+                    {authorOrCreator ? ` · ${authorOrCreator}` : ''}
+                    {tmdbSeasonsSummary > 0 ? ` · ${tmdbSeasonsSummary} seasons` : ''}
+                    {tmdbEpisodesSummary ? ` · ${tmdbEpisodesSummary} eps` : ''}
+                  </div>
+                  {genresText && (
+                    <div className="text-[11px] text-neutral-500 truncate">{genresText}</div>
+                  )}
+                  {description && (
+                    <p className="text-[11px] text-neutral-500 line-clamp-2">{description}</p>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {(publishMode === 'manual' || Boolean(title)) && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                <input
+                  type="text"
+                  value={title}
+                  onChange={(e) => setTitle(e.target.value)}
+                  placeholder="Title *"
+                  className="h-10 px-3 rounded-xl bg-black border border-neutral-800 text-xs text-white focus:outline-none focus:border-neutral-500"
+                />
+                <input
+                  type="text"
+                  value={genresText}
+                  onChange={(e) => setGenresText(e.target.value)}
+                  placeholder="Genres (comma-separated)"
+                  className="h-10 px-3 rounded-xl bg-black border border-neutral-800 text-xs text-white focus:outline-none focus:border-neutral-500"
+                />
+                {publishMode === 'manual' && (
+                  <>
+                    <input
+                      type="text"
+                      value={authorOrCreator}
+                      onChange={(e) => setAuthorOrCreator(e.target.value)}
+                      placeholder="Creator / Artist / Author"
+                      className="h-10 px-3 rounded-xl bg-black border border-neutral-800 text-xs text-white focus:outline-none focus:border-neutral-500"
+                    />
+                    <input
+                      type="text"
+                      value={thumbnailUrl}
+                      onChange={(e) => setThumbnailUrl(e.target.value)}
+                      placeholder="Poster / Thumbnail URL"
+                      className="h-10 px-3 rounded-xl bg-black border border-neutral-800 text-xs text-white focus:outline-none focus:border-neutral-500"
+                    />
+                    <input
+                      type="number"
+                      value={releaseYear}
+                      onChange={(e) => setReleaseYear(e.target.value)}
+                      placeholder="Release year"
+                      className="h-10 px-3 rounded-xl bg-black border border-neutral-800 text-xs text-white focus:outline-none focus:border-neutral-500"
+                    />
+                    <input
+                      type="number"
+                      value={durationSeconds}
+                      onChange={(e) => setDurationSeconds(e.target.value)}
+                      placeholder="Duration (seconds)"
+                      className="h-10 px-3 rounded-xl bg-black border border-neutral-800 text-xs text-white focus:outline-none focus:border-neutral-500"
+                    />
+                    <textarea
+                      value={description}
+                      onChange={(e) => setDescription(e.target.value)}
+                      placeholder="Description"
+                      rows={2}
+                      className="sm:col-span-2 p-3 rounded-xl bg-black border border-neutral-800 text-xs text-white focus:outline-none focus:border-neutral-500"
+                    />
+                  </>
+                )}
+              </div>
+            )}
+
+            <label className="inline-flex items-center gap-2 text-xs text-neutral-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={featured}
+                onChange={(e) => setFeatured(e.target.checked)}
+                className="accent-white w-4 h-4"
+              />
+              <span>Feature on Homepage</span>
+            </label>
 
             <div className="flex items-center gap-3 pt-1">
               <button
                 type="submit"
-                disabled={busy || omdbBusy || !title.trim() || !sourceUrlInput.trim()}
+                disabled={
+                  busy ||
+                  tmdbBusy ||
+                  omdbBusy ||
+                  !title.trim() ||
+                  (publishMode === 'tmdb' ? !tmdbId : !sourceUrlInput.trim())
+                }
                 className="h-11 px-6 rounded-full bg-white text-black text-sm font-medium hover:bg-neutral-200 disabled:opacity-50 transition-colors"
               >
-                {busy ? 'Publishing...' : editingId ? 'Save Changes' : 'Publish Media'}
+                {busy
+                  ? 'Publishing...'
+                  : editingId || editingIsBundled
+                  ? 'Save Changes'
+                  : publishMode === 'tmdb'
+                  ? 'Publish Auto-Magic Title'
+                  : 'Publish Media'}
               </button>
-              {editingId && (
+              {(editingId || editingIsBundled) && (
                 <button
                   type="button"
                   onClick={resetContentForm}
@@ -1194,7 +1131,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
             return (
               <div className="border border-neutral-800 rounded-2xl overflow-hidden">
                 <div className="px-4 py-3 border-b border-neutral-900 flex flex-wrap items-center justify-between gap-2 text-xs text-neutral-400">
-                  <span>Existing Catalog ({filteredAdminCatalog.length})</span>
+                  <span>Catalog ({filteredAdminCatalog.length})</span>
                   <input
                     type="text"
                     value={catalogSearch}
@@ -1202,8 +1139,8 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                       setCatalogSearch(e.target.value);
                       setCatalogVisibleCount(50);
                     }}
-                    placeholder="Filter catalog..."
-                    className="h-8 px-3 rounded-full bg-black border border-neutral-800 text-xs text-white placeholder:text-neutral-500 focus:outline-none focus:border-neutral-500 w-44 sm:w-56"
+                    placeholder="Filter by title or TMDB ID..."
+                    className="h-8 px-3 rounded-full bg-black border border-neutral-800 text-xs text-white placeholder:text-neutral-500 focus:outline-none focus:border-neutral-500 w-48 sm:w-64"
                   />
                 </div>
                 {filteredAdminCatalog.length === 0 ? (
@@ -1220,37 +1157,44 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                         >
                           <div className="min-w-0">
                             <div className="text-sm font-medium text-white truncate">{item.title}</div>
+                            <div className="text-[11px] text-neutral-500 truncate">
+                              {categoryLabel(item.category)}
+                              {item.releaseYear ? ` · ${item.releaseYear}` : ''}
+                              {item.tmdbId ? ` · TMDB ${item.tmdbId}` : ''}
+                            </div>
                           </div>
                           <div className="flex items-center gap-1.5 shrink-0">
                             <button
                               type="button"
-                              onClick={() => startEditItem(item)}
+                              onClick={() => void startEditItem(item)}
                               className="min-w-[36px] min-h-[36px] rounded-full border border-neutral-800 flex items-center justify-center text-neutral-300 hover:text-white"
                               aria-label="Edit item"
                             >
                               <Edit3 className="w-3.5 h-3.5" />
                             </button>
-                            <button
-                              type="button"
-                              disabled={busy}
-                              onClick={async () => {
-                                setBusy(true);
-                                setErrorMsg(null);
-                                try {
-                                  await deleteMediaItem(item.id);
-                                  await onRefreshData();
-                                  setStatusMsg(`Deleted "${item.title}".`);
-                                } catch (err) {
-                                  setErrorMsg(extractReadableError(err, 'Failed to delete media item.'));
-                                } finally {
-                                  setBusy(false);
-                                }
-                              }}
-                              className="min-w-[36px] min-h-[36px] rounded-full border border-neutral-800 flex items-center justify-center text-neutral-300 hover:text-white disabled:opacity-40"
-                              aria-label="Delete item"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
+                            {item.createdBy !== 'system' && (
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={async () => {
+                                  setBusy(true);
+                                  setErrorMsg(null);
+                                  try {
+                                    await deleteMediaItem(item.id);
+                                    await onRefreshData();
+                                    setStatusMsg(`Deleted "${item.title}".`);
+                                  } catch (err) {
+                                    setErrorMsg(extractReadableError(err, 'Failed to delete media item.'));
+                                  } finally {
+                                    setBusy(false);
+                                  }
+                                }}
+                                className="min-w-[36px] min-h-[36px] rounded-full border border-neutral-800 flex items-center justify-center text-neutral-300 hover:text-white disabled:opacity-40"
+                                aria-label="Delete item"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            )}
                           </div>
                         </div>
                       ))}
@@ -1397,17 +1341,6 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
               })}
             </div>
 
-            {statusMsg && (
-              <div className="border border-neutral-700 rounded-xl px-3.5 py-2.5 text-xs text-neutral-200 bg-neutral-950">
-                {statusMsg}
-              </div>
-            )}
-            {errorMsg && (
-              <div className="border border-white/50 rounded-xl px-3.5 py-2.5 text-xs text-white bg-neutral-950">
-                {errorMsg}
-              </div>
-            )}
-
             <button
               type="button"
               disabled={busy}
@@ -1433,72 +1366,95 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
           </div>
 
           <div className="border border-neutral-800 rounded-2xl p-5 space-y-3">
-            <h2 className="text-base font-semibold text-white">Quick Featured Toggle</h2>
-            {catalog.length === 0 ? (
-              <p className="text-sm text-neutral-500">No media items available to feature.</p>
-            ) : (
-              <div className="divide-y divide-neutral-900">
-                {catalog.map((item) => (
-                  <div key={item.id} className="py-2.5 flex items-center justify-between">
-                    <span className="text-sm text-white truncate">{item.title}</span>
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={async () => {
-                        setBusy(true);
-                        setErrorMsg(null);
-                        setStatusMsg(null);
-                        try {
-                          const secret = await fetchMediaSourceSecret(item.id);
-                          await saveMediaItem(
-                            {
-                              id: item.id,
-                              title: item.title,
-                              description: item.description,
-                              category: item.category,
-                              genres: item.genres,
-                              releaseYear: item.releaseYear,
-                              thumbnailUrl: item.thumbnailUrl,
-                              sourceType: item.sourceType,
-                              mediaUrl: secret?.mediaUrl || '',
-                              embedUrl: secret?.embedUrl || '',
-                              universalUrl: secret?.universalUrl || '',
-                              subtitleUrl: secret?.subtitleUrl || '',
-                              durationSeconds: item.durationSeconds,
-                              authorOrCreator: item.authorOrCreator,
-                              featured: !item.featured,
-                              externalSourceId: secret?.externalSourceId || '',
-                              imdbId: item.imdbId ?? null,
-                              tmdbId: item.tmdbId ?? null,
-                              tmdbMediaType: item.tmdbMediaType ?? '',
-                            },
-                            user.uid
-                          );
-                          await onRefreshData();
-                          setStatusMsg(
-                            `${!item.featured ? 'Featured' : 'Unfeatured'} "${item.title}".`
-                          );
-                        } catch (err) {
-                          setErrorMsg(
-                            extractReadableError(err, 'Failed to toggle featured state.')
-                          );
-                        } finally {
-                          setBusy(false);
-                        }
-                      }}
-                      className={`h-8 px-3 rounded-full border text-xs flex items-center gap-1.5 disabled:opacity-40 ${
-                        item.featured
-                          ? 'bg-white text-black border-white'
-                          : 'border-neutral-800 text-neutral-400 hover:text-white'
-                      }`}
-                    >
-                      <Star className="w-3.5 h-3.5" fill={item.featured ? '#000000' : 'none'} />
-                      <span>{item.featured ? 'Featured' : 'Feature'}</span>
-                    </button>
-                  </div>
-                ))}
-              </div>
-            )}
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-base font-semibold text-white">Quick Featured Toggle</h2>
+              <input
+                type="text"
+                value={featuredSearch}
+                onChange={(e) => setFeaturedSearch(e.target.value)}
+                placeholder="Search title to feature..."
+                className="h-8 px-3 rounded-full bg-black border border-neutral-800 text-xs text-white placeholder:text-neutral-500 focus:outline-none focus:border-neutral-500 w-48 sm:w-60"
+              />
+            </div>
+            {(() => {
+              const fq = featuredSearch.trim().toLowerCase();
+              const filteredFeatured = (fq
+                ? catalog.filter((item) => item.title.toLowerCase().includes(fq))
+                : catalog
+              ).slice(0, 40);
+
+              if (filteredFeatured.length === 0) {
+                return (
+                  <p className="text-sm text-neutral-500">No matching media items found.</p>
+                );
+              }
+              return (
+                <div className="divide-y divide-neutral-900">
+                  {filteredFeatured.map((item) => (
+                    <div key={item.id} className="py-2.5 flex items-center justify-between gap-3">
+                      <span className="text-sm text-white truncate">{item.title}</span>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={async () => {
+                          setBusy(true);
+                          setErrorMsg(null);
+                          setStatusMsg(null);
+                          try {
+                            const isBundled = item.createdBy === 'system';
+                            const secret = isBundled
+                              ? null
+                              : await fetchMediaSourceSecret(item.id).catch(() => null);
+                            await saveMediaItem(
+                              {
+                                id: isBundled ? undefined : item.id,
+                                title: item.title,
+                                description: item.description,
+                                category: item.category,
+                                genres: item.genres,
+                                releaseYear: item.releaseYear,
+                                thumbnailUrl: item.thumbnailUrl,
+                                sourceType: item.sourceType,
+                                mediaUrl: secret?.mediaUrl || '',
+                                embedUrl: secret?.embedUrl || '',
+                                universalUrl: '',
+                                subtitleUrl: secret?.subtitleUrl || '',
+                                durationSeconds: item.durationSeconds,
+                                authorOrCreator: item.authorOrCreator,
+                                featured: !item.featured,
+                                externalSourceId: secret?.externalSourceId || '',
+                                imdbId: item.imdbId ?? null,
+                                tmdbId: item.tmdbId ?? null,
+                                tmdbMediaType: item.tmdbMediaType ?? '',
+                              },
+                              user.uid
+                            );
+                            await onRefreshData();
+                            setStatusMsg(
+                              `${!item.featured ? 'Featured' : 'Unfeatured'} "${item.title}".`
+                            );
+                          } catch (err) {
+                            setErrorMsg(
+                              extractReadableError(err, 'Failed to toggle featured state.')
+                            );
+                          } finally {
+                            setBusy(false);
+                          }
+                        }}
+                        className={`h-8 px-3 rounded-full border text-xs flex items-center gap-1.5 disabled:opacity-40 shrink-0 ${
+                          item.featured
+                            ? 'bg-white text-black border-white'
+                            : 'border-neutral-800 text-neutral-400 hover:text-white'
+                        }`}
+                      >
+                        <Star className="w-3.5 h-3.5" fill={item.featured ? '#000000' : 'none'} />
+                        <span>{item.featured ? 'Featured' : 'Feature'}</span>
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              );
+            })()}
           </div>
         </div>
       )}
@@ -1507,7 +1463,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
       {section === 'sources' && (
         <div className="space-y-6">
           <div className="border border-neutral-800 rounded-2xl px-4 py-3 text-xs text-neutral-400 leading-relaxed">
-            Providers saved here remain <span className="text-white">admin-only</span> so regular users cannot see real source URLs. To make titles visible to all users, publish content via <span className="text-white">Import / Use Source</span> or sync a Jellyfin library below—streams are automatically sealed before publishing.
+            Providers saved here remain <span className="text-white">admin-only</span> so regular users cannot see upstream URLs.
           </div>
 
           <form
@@ -1568,11 +1524,6 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                 ariaLabel="Source Kind"
               />
             </div>
-            {srcKind === 'omdb_embed' && (
-              <p className="text-xs text-neutral-500">
-                Template placeholders supported: <span className="text-neutral-300">{'{type}'}</span> (movie/tv), <span className="text-neutral-300">{'{id}'}</span> or <span className="text-neutral-300">{'{imdb}'}</span> (IMDb ID), <span className="text-neutral-300">{'{season}'}</span>, <span className="text-neutral-300">{'{episode}'}</span>.
-              </p>
-            )}
             <input
               type="text"
               placeholder="Notes or licensing details"
@@ -1580,16 +1531,6 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
               onChange={(e) => setSrcNotes(e.target.value)}
               className="w-full h-11 px-3.5 rounded-xl bg-black border border-neutral-800 text-sm text-white"
             />
-            {statusMsg && (
-              <div className="border border-neutral-700 rounded-xl px-3.5 py-2.5 text-xs text-neutral-200 bg-neutral-950">
-                {statusMsg}
-              </div>
-            )}
-            {errorMsg && (
-              <div className="border border-white/50 rounded-xl px-3.5 py-2.5 text-xs text-white bg-neutral-950">
-                {errorMsg}
-              </div>
-            )}
             <button
               type="submit"
               disabled={busy}
@@ -1721,6 +1662,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                         type="button"
                         onClick={() => {
                           setExternalSourceId(src.id);
+                          setPublishMode('manual');
                           setSourceType(
                             src.sourceKind === 'pdf'
                               ? 'pdf'
@@ -1850,9 +1792,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
       )}
 
       {/* AIT PREMIUM MANAGER */}
-      {section === 'premium' && (
-        <AdminPremiumManager catalog={catalog} />
-      )}
+      {section === 'premium' && <AdminPremiumManager catalog={catalog} />}
 
       {/* Floating Save Feedback Toast */}
       {(statusMsg || errorMsg) && (

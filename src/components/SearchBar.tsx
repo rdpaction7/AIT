@@ -148,7 +148,7 @@ export const SearchBar: React.FC<SearchBarProps> = ({
             setFocused(true);
             onQueryChange(e.target.value);
           }}
-          placeholder="Search movies, music, courses, PDFs, or ask AI..."
+          placeholder="Search movies, TV shows, anime, music, courses, PDFs..."
           className="flex-1 bg-transparent text-sm sm:text-base text-white placeholder:text-neutral-500 focus:outline-none min-w-0"
         />
         {query && (

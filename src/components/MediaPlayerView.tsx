@@ -21,11 +21,7 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import { fetchEpisodes } from '../services/firestoreService';
-import {
-  fetchStreamOnDemand,
-  getCachedStream,
-  setCachedStream,
-} from '../services/externalStreamStore';
+import { fetchSeasonEpisodesPublic } from '../services/omdbService';
 import { categoryLabel, formatDuration } from '../lib/validators';
 import { auth } from '../lib/firebase';
 import type {
@@ -52,9 +48,24 @@ interface MediaPlayerViewProps {
   onStartAudioTrack: (item: MediaItem, startAtSeconds?: number) => void;
   onSelectEpisode: (episodeId: string) => void;
   onOpenPremium?: () => void;
+  isSignedIn?: boolean;
+  authReady?: boolean;
+  userUid?: string;
+  onSignIn?: () => void;
 }
 
 const SPEED_VALUES = [0.5, 0.75, 1, 1.25, 1.5, 2];
+const DEFAULT_PAUSE_TIMEOUT_MS = 30 * 60 * 1000;
+
+function parseTmdbEpisodeId(epId?: string): { season: number; episode: number } | null {
+  if (!epId) return null;
+  const m = epId.match(/^tmdb:(\d+):(\d+)$/i);
+  if (!m) return null;
+  return {
+    season: Math.max(1, Number(m[1]) || 1),
+    episode: Math.max(1, Number(m[2]) || 1),
+  };
+}
 
 export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
   item,
@@ -66,19 +77,33 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
   onStartAudioTrack,
   onSelectEpisode,
   onOpenPremium,
+  isSignedIn = true,
+  authReady = true,
+  userUid = '',
+  onSignIn,
 }) => {
   const [episodes, setEpisodes] = useState<EpisodeItem[]>([]);
+  const [hasFirestoreEpisodes, setHasFirestoreEpisodes] = useState(false);
+  const [tmdbSeasons, setTmdbSeasons] = useState<
+    Array<{ seasonNumber: number; name: string; episodeCount: number }>
+  >([]);
+  const [selectedSeason, setSelectedSeason] = useState<number>(() => {
+    const parsed = parseTmdbEpisodeId(initialEpisodeId);
+    return parsed ? parsed.season : 1;
+  });
   const [activeEpisodeId, setActiveEpisodeId] = useState<string>(initialEpisodeId || '');
+  const [animeDub, setAnimeDub] = useState<'sub' | 'dub'>('sub');
   const [probe, setProbe] = useState<StreamProbeResult | null>(null);
   const [probing, setProbing] = useState(false);
   const [probeNonce, setProbeNonce] = useState(0);
   const [mediaError, setMediaError] = useState<string | null>(null);
+  const [authRequired, setAuthRequired] = useState(false);
+  const [sessionExpiredError, setSessionExpiredError] = useState(false);
   const [restrictionError, setRestrictionError] = useState<{
     code: 'PREMIUM_REQUIRED' | 'DAILY_LIMIT_EXCEEDED';
     message: string;
     tierName?: string;
   } | null>(null);
-  const [authToken, setAuthToken] = useState<string>('');
   const [buffering, setBuffering] = useState(false);
   const [hasFirstFrame, setHasFirstFrame] = useState(false);
 
@@ -121,6 +146,14 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
   const [pdfZoom, setPdfZoom] = useState<number>(100);
   const pdfContainerRef = useRef<HTMLDivElement>(null);
 
+  // Playback security, 30m pause expiry & recovery state
+  const sessionIdRef = useRef<string>('');
+  const pausedAtRef = useRef<number | null>(null);
+  const pauseTimeoutMsRef = useRef<number>(DEFAULT_PAUSE_TIMEOUT_MS);
+  const sessionExpiredRef = useRef<boolean>(false);
+  const heartbeatIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const pauseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
   const lastSavedRef = useRef<number>(0);
   const shouldAutoPlayOnLoadRef = useRef<boolean>(false);
   const initialResumeDoneRef = useRef<boolean>(false);
@@ -132,18 +165,131 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
   const forceRefreshOnProbeRef = useRef<boolean>(false);
   const recoverySeekRef = useRef<number>(0);
 
+  const isTmdbEpisodic =
+    (item.category === 'tv_show' || item.category === 'anime') &&
+    Boolean(item.tmdbId) &&
+    item.tmdbMediaType !== 'movie';
+
+  const clearSecurityTimers = useCallback(() => {
+    if (heartbeatIntervalRef.current) {
+      clearInterval(heartbeatIntervalRef.current);
+      heartbeatIntervalRef.current = null;
+    }
+    if (pauseTimerRef.current) {
+      clearTimeout(pauseTimerRef.current);
+      pauseTimerRef.current = null;
+    }
+  }, []);
+
+  const revokePlayerSession = useCallback((sidToRevoke: string, useBeacon = false) => {
+    if (!sidToRevoke) return;
+    if (sessionIdRef.current === sidToRevoke) {
+      sessionIdRef.current = '';
+    }
+    if (useBeacon && typeof navigator !== 'undefined' && navigator.sendBeacon) {
+      try {
+        navigator.sendBeacon(
+          '/api/player/revoke',
+          new Blob([JSON.stringify({ sid: sidToRevoke })], { type: 'text/plain' })
+        );
+        return;
+      } catch {}
+    }
+    void fetch('/api/player/revoke', {
+      method: 'POST',
+      credentials: 'include',
+      keepalive: true,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sid: sidToRevoke }),
+    }).catch(() => {});
+  }, []);
+
+  const handleSessionExpired = useCallback(
+    (msg: string) => {
+      sessionExpiredRef.current = true;
+      setSessionExpiredError(true);
+      clearSecurityTimers();
+
+      const sid = sessionIdRef.current;
+      if (sid) revokePlayerSession(sid, false);
+
+      if (hlsRef.current) {
+        hlsRef.current.destroy();
+        hlsRef.current = null;
+      }
+      const v = videoRef.current;
+      if (v) {
+        v.pause();
+        v.removeAttribute('src');
+        v.load();
+      }
+      setIsPlaying(false);
+      setBuffering(false);
+      setProbe(null);
+      setMediaError(msg);
+    },
+    [clearSecurityTimers, revokePlayerSession]
+  );
+
   useEffect(() => {
-    setActiveEpisodeId(initialEpisodeId || '');
+    const nextEp = initialEpisodeId || '';
+    setActiveEpisodeId(nextEp);
+    const parsed = parseTmdbEpisodeId(nextEp);
+    if (parsed) setSelectedSeason(parsed.season);
   }, [initialEpisodeId]);
 
   useEffect(() => {
+    setHasFirestoreEpisodes(false);
+    setTmdbSeasons([]);
+  }, [item.id]);
+
+  // Fetch Firestore episodes or fallback to public TMDB seasons/episodes API
+  useEffect(() => {
     let active = true;
     fetchEpisodes(item.id)
-      .then((list) => {
+      .then(async (list) => {
         if (!active) return;
-        setEpisodes(list);
-        if (!activeEpisodeId && list.length > 0) {
-          setActiveEpisodeId(list[0].id);
+        if (list.length > 0) {
+          setHasFirestoreEpisodes(true);
+          setEpisodes(list);
+          setTmdbSeasons([]);
+          if (!activeEpisodeId) {
+            setActiveEpisodeId(list[0].id);
+          }
+          return;
+        }
+        setHasFirestoreEpisodes(false);
+        if (isTmdbEpisodic && item.tmdbId) {
+          try {
+            const seasonData = await fetchSeasonEpisodesPublic({
+              tmdbId: item.tmdbId,
+              category: item.category,
+              mediaType: item.tmdbMediaType === 'movie' ? 'movie' : 'tv',
+              season: selectedSeason,
+              imdbId: item.imdbId,
+            });
+            if (!active) return;
+            setTmdbSeasons(seasonData.seasons || []);
+            const mapped: EpisodeItem[] = (seasonData.episodes || []).map((ep) => ({
+              id: `tmdb:${ep.seasonNumber}:${ep.episodeNumber}`,
+              title: ep.title,
+              episodeNumber: ep.episodeNumber,
+              seasonNumber: ep.seasonNumber,
+              description: ep.description || '',
+              sourceType: 'direct',
+              streamRef: '',
+              hasSubtitle: true,
+              durationSeconds: ep.durationSeconds,
+            }));
+            setEpisodes(mapped);
+            if (!activeEpisodeId && mapped.length > 0) {
+              setActiveEpisodeId(mapped[0].id);
+            }
+          } catch {
+            if (active) setEpisodes([]);
+          }
+        } else {
+          setEpisodes([]);
         }
       })
       .catch(() => {
@@ -152,7 +298,26 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
     return () => {
       active = false;
     };
-  }, [item.id]);
+  }, [item.id, item.category, item.tmdbId, item.tmdbMediaType, item.imdbId, isTmdbEpisodic, selectedSeason]);
+
+  // Tab-close / pagehide / beforeunload revocation
+  useEffect(() => {
+    const onPageHide = () => {
+      if (sessionIdRef.current) {
+        revokePlayerSession(sessionIdRef.current, true);
+      }
+    };
+    window.addEventListener('pagehide', onPageHide);
+    window.addEventListener('beforeunload', onPageHide);
+    return () => {
+      window.removeEventListener('pagehide', onPageHide);
+      window.removeEventListener('beforeunload', onPageHide);
+      clearSecurityTimers();
+      if (sessionIdRef.current) {
+        revokePlayerSession(sessionIdRef.current, true);
+      }
+    };
+  }, [clearSecurityTimers, revokePlayerSession]);
 
   useEffect(() => {
     const syncViewport = () => {
@@ -207,27 +372,37 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
     [episodes, activeEpisodeId]
   );
 
+  const parsedTmdbEp = useMemo(
+    () => parseTmdbEpisodeId(activeEpisodeId),
+    [activeEpisodeId]
+  );
+
+  const resolvedSeason =
+    activeEpisode?.seasonNumber || parsedTmdbEp?.season || (isTmdbEpisodic ? selectedSeason : 1);
+  const resolvedEpisode =
+    activeEpisode?.episodeNumber || parsedTmdbEp?.episode || 1;
+
   const nextEpisode = useMemo(() => {
     if (!activeEpisode || episodes.length === 0) return null;
     const idx = episodes.findIndex((e) => e.id === activeEpisode.id);
     return idx >= 0 && idx < episodes.length - 1 ? episodes[idx + 1] : null;
   }, [episodes, activeEpisode]);
 
-  const [resolvedStreamRef, setResolvedStreamRef] = useState<string>(() => {
-    const cached = getCachedStream(item.id);
-    return cached?.streamRef || '';
-  });
-
-  useEffect(() => {
-    const cached = getCachedStream(item.id);
-    setResolvedStreamRef(cached?.streamRef || '');
-  }, [item.id]);
-
-  const effectiveSourceType = activeEpisode?.sourceType || item.sourceType;
-  const effectiveStreamRef = activeEpisode?.streamRef || resolvedStreamRef || item.streamRef;
-  const effectiveHasSubtitle = activeEpisode ? activeEpisode.hasSubtitle : item.hasSubtitle;
+  const effectiveSourceType =
+    (activeEpisode && hasFirestoreEpisodes ? activeEpisode.sourceType : undefined) ||
+    item.sourceType;
+  const effectiveStreamRef =
+    (activeEpisode && hasFirestoreEpisodes ? activeEpisode.streamRef : undefined) ||
+    item.streamRef;
+  const effectiveHasSubtitle = Boolean(
+    probe?.hasSubtitle ||
+      probe?.subtitleUrl ||
+      (activeEpisode ? activeEpisode.hasSubtitle : item.hasSubtitle)
+  );
   const effectiveTitle = activeEpisode
     ? `${item.title} — S${activeEpisode.seasonNumber}·E${activeEpisode.episodeNumber}: ${activeEpisode.title}`
+    : isTmdbEpisodic && parsedTmdbEp
+    ? `${item.title} — S${parsedTmdbEp.season}·E${parsedTmdbEp.episode}`
     : item.title;
 
   const isPdf = item.category === 'pdf' || effectiveSourceType === 'pdf';
@@ -239,51 +414,123 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
   const streamPlayUrl = useMemo(() => {
     if (isJellyfin) return item.jellyfinStreamUrl || '';
     if (!probe || probe.status !== 'ready') return '';
-    if (probe.directUrl) return probe.directUrl;
-    if (!effectiveStreamRef || !probe.playbackTicket) {
-      return '';
-    }
-    const params = new URLSearchParams({
-      ref: effectiveStreamRef,
-      mediaId: item.id,
-      category: item.category,
-      pt: probe.playbackTicket,
-    });
-    if (activeEpisode?.id) params.set('episodeId', activeEpisode.id);
-    if (authToken) params.set('token', authToken);
-    if (probe.transcoded) params.set('transcode', '1');
-    if (probe.transcoded && streamOffsetSeconds > 0) {
-      params.set('start', String(Math.floor(streamOffsetSeconds)));
-    }
-    return `/api/stream/play?${params.toString()}`;
-  }, [
-    isJellyfin,
-    item.jellyfinStreamUrl,
-    item.id,
-    item.category,
-    effectiveStreamRef,
-    activeEpisode?.id,
-    authToken,
-    probe?.status,
-    probe?.directUrl,
-    probe?.playbackTicket,
-    probe?.transcoded,
-    streamOffsetSeconds,
-  ]);
+    return probe.streamUrl || '';
+  }, [isJellyfin, item.jellyfinStreamUrl, probe]);
 
   const subtitleProxyUrl = useMemo(() => {
-    if (!effectiveHasSubtitle || !effectiveStreamRef || !probe?.playbackTicket) return '';
-    return `/api/stream/sub?ref=${encodeURIComponent(effectiveStreamRef)}&pt=${encodeURIComponent(probe.playbackTicket)}`;
-  }, [effectiveHasSubtitle, effectiveStreamRef, probe?.playbackTicket]);
+    if (!effectiveHasSubtitle || !probe || probe.status !== 'ready') return '';
+    return probe.subtitleUrl || '';
+  }, [effectiveHasSubtitle, probe]);
 
-  // On-Demand "Load on Play" + Probe stream format, premium entitlement, and HTTP Range support
+  // Active-only 25s Heartbeat + 30-Minute Pause Expiry Enforcement
+  useEffect(() => {
+    if (isJellyfin || isPdf || isMusic || probe?.format === 'embed') return;
+
+    if (isPlaying && sessionIdRef.current && !sessionExpiredRef.current) {
+      if (
+        pausedAtRef.current !== null &&
+        Date.now() - pausedAtRef.current >= pauseTimeoutMsRef.current
+      ) {
+        handleSessionExpired(
+          'Playback session expired after 30 minutes paused. Reload stream to continue.'
+        );
+        return;
+      }
+
+      pausedAtRef.current = null;
+      if (pauseTimerRef.current) {
+        clearTimeout(pauseTimerRef.current);
+        pauseTimerRef.current = null;
+      }
+
+      const sendHeartbeat = async () => {
+        const sid = sessionIdRef.current;
+        if (!sid || sessionExpiredRef.current) return;
+        try {
+          const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+          if (auth.currentUser) {
+            try {
+              const t = await auth.currentUser.getIdToken();
+              if (t) headers.Authorization = `Bearer ${t}`;
+            } catch {}
+          }
+          const res = await fetch('/api/player/heartbeat', {
+            method: 'POST',
+            credentials: 'include',
+            headers,
+            body: JSON.stringify({ sid }),
+          });
+          if (res.status === 401) {
+            setAuthRequired(true);
+            handleSessionExpired('Sign in required to continue streaming.');
+            return;
+          }
+          if (res.status === 410 || res.status === 403) {
+            handleSessionExpired(
+              'Playback session expired while paused. Reload stream to continue.'
+            );
+          }
+        } catch {}
+      };
+
+      void sendHeartbeat();
+      heartbeatIntervalRef.current = setInterval(() => {
+        void sendHeartbeat();
+      }, 25000);
+    } else {
+      if (heartbeatIntervalRef.current) {
+        clearInterval(heartbeatIntervalRef.current);
+        heartbeatIntervalRef.current = null;
+      }
+      if (sessionIdRef.current && !sessionExpiredRef.current && !probing) {
+        if (pausedAtRef.current === null) {
+          pausedAtRef.current = Date.now();
+        }
+        const elapsed = Date.now() - pausedAtRef.current;
+        const remaining = Math.max(0, pauseTimeoutMsRef.current - elapsed);
+        if (pauseTimerRef.current) clearTimeout(pauseTimerRef.current);
+        pauseTimerRef.current = setTimeout(() => {
+          handleSessionExpired(
+            'Paused for 30 minutes — secure playback URL expired. Click Reload Stream to continue.'
+          );
+        }, remaining);
+      }
+    }
+
+    return () => {
+      if (heartbeatIntervalRef.current) {
+        clearInterval(heartbeatIntervalRef.current);
+        heartbeatIntervalRef.current = null;
+      }
+    };
+  }, [isPlaying, isJellyfin, isPdf, isMusic, probe?.format, probing, handleSessionExpired]);
+
+  // Mint opaque session-locked playback lease from /api/player/session (ONLY when signed in)
   useEffect(() => {
     setMediaError(null);
+    setAuthRequired(false);
+    setSessionExpiredError(false);
     setRestrictionError(null);
     setProbe(null);
     setBuffering(false);
     setHasFirstFrame(false);
     setIsPlaying(false);
+    sessionExpiredRef.current = false;
+    pausedAtRef.current = null;
+    clearSecurityTimers();
+    if (sessionIdRef.current) {
+      revokePlayerSession(sessionIdRef.current, false);
+    }
+    if (hlsRef.current) {
+      hlsRef.current.destroy();
+      hlsRef.current = null;
+    }
+    if (videoRef.current) {
+      videoRef.current.pause();
+      videoRef.current.removeAttribute('src');
+      videoRef.current.load();
+    }
+
     hlsRecoveryInFlightRef.current = false;
     setStreamOffsetSeconds(0);
     setCurrentTime(0);
@@ -295,7 +542,20 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
     setQualityMenuOpen(false);
     initialResumeDoneRef.current = false;
 
+    if (!authReady) {
+      setProbing(true);
+      return;
+    }
+
+    if (!isSignedIn || !userUid || !auth.currentUser) {
+      setAuthRequired(true);
+      setProbing(false);
+      setMediaError('Sign in required to load and play this stream.');
+      return;
+    }
+
     if (isJellyfin) {
+      setProbing(false);
       setProbe({
         status: 'ready',
         format: isMusic ? 'audio' : 'mp4',
@@ -307,7 +567,7 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
     let cancelled = false;
     setProbing(true);
 
-    const runProbeAttempt = async (attempt = 0): Promise<void> => {
+    const requestSession = async (attempt = 0): Promise<void> => {
       let token = '';
       if (auth.currentUser) {
         try {
@@ -317,77 +577,46 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
         }
       }
       if (cancelled) return;
-      setAuthToken(token);
-
-      // Step 1: On-Demand "Load on Play" resolution (In-memory session cache -> Supabase stream store)
-      let activeRef = effectiveStreamRef;
-      let resolvedDirectUrl = '';
-      let resolvedUnivUrl = '';
-      const shouldResolveExternally =
-        !activeEpisode?.streamRef && effectiveSourceType !== 'embed' && !isPdf;
-
-      if (shouldResolveExternally) {
-        const memCached = getCachedStream(item.id);
-        if (memCached?.streamUrl && !forceRefreshOnProbeRef.current) {
-          resolvedDirectUrl = memCached.streamUrl;
-          resolvedUnivUrl = memCached.universalUrl || '';
-          if (memCached.streamRef) activeRef = memCached.streamRef;
-        } else {
-          const onDemand = await fetchStreamOnDemand(item.id, undefined, token);
-          if (cancelled) return;
-          if (onDemand?.streamUrl) {
-            resolvedDirectUrl = onDemand.streamUrl;
-            resolvedUnivUrl = onDemand.universalUrl || '';
-          }
-          if (onDemand?.streamRef) {
-            activeRef = onDemand.streamRef;
-            setResolvedStreamRef(onDemand.streamRef);
-          }
-        }
-      } else if (!activeEpisode?.streamRef && !activeRef) {
-        const onDemand = await fetchStreamOnDemand(item.id, undefined, token);
-        if (cancelled) return;
-        if (onDemand?.streamUrl) {
-          resolvedDirectUrl = onDemand.streamUrl;
-          resolvedUnivUrl = onDemand.universalUrl || '';
-        }
-        if (onDemand?.streamRef) {
-          activeRef = onDemand.streamRef;
-          setResolvedStreamRef(onDemand.streamRef);
-        }
-      }
-
-      if (!activeRef && !resolvedDirectUrl && !item.id) {
-        setProbe({
-          status: 'error',
-          error: 'No extracted stream link found for this title yet. Run the extractor or check back shortly.',
-        });
-        setMediaError('No extracted stream link found for this title yet. Run the extractor or check back shortly.');
+      if (!token) {
+        setAuthRequired(true);
+        setMediaError('Sign in required to load and play this stream.');
         return;
       }
 
-      const params = new URLSearchParams({
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      };
+
+      const payload = {
         mediaId: item.id,
         category: item.category,
-      });
-      if (activeRef) params.set('ref', activeRef);
-      if (resolvedUnivUrl) params.set('universalUrl', resolvedUnivUrl);
-      if (activeEpisode?.id) params.set('episodeId', activeEpisode.id);
-      if (forceRefreshOnProbeRef.current) {
-        params.set('refresh', '1');
-        forceRefreshOnProbeRef.current = false;
-      }
-
-      const headers: Record<string, string> = {};
-      if (token) headers.Authorization = `Bearer ${token}`;
+        tmdbId: item.tmdbId ?? null,
+        tmdbMediaType:
+          item.tmdbMediaType ||
+          (item.category === 'tv_show' ? 'tv' : item.category === 'movie' ? 'movie' : ''),
+        anilistId: item.anilistId ?? null,
+        season: resolvedSeason,
+        episode: resolvedEpisode,
+        dub: animeDub,
+        episodeId: activeEpisodeId || undefined,
+        streamRef: effectiveStreamRef || undefined,
+        forceRefresh: forceRefreshOnProbeRef.current,
+      };
+      forceRefreshOnProbeRef.current = false;
 
       let res: Response;
       try {
-        res = await fetch(`/api/stream/probe?${params.toString()}`, { headers });
+        res = await fetch('/api/player/session', {
+          method: 'POST',
+          credentials: 'include',
+          headers,
+          body: JSON.stringify(payload),
+        });
       } catch (networkErr) {
         if (attempt < 2 && !cancelled) {
           await new Promise((r) => setTimeout(r, 800 * (attempt + 1)));
-          return runProbeAttempt(attempt + 1);
+          return requestSession(attempt + 1);
         }
         throw networkErr;
       }
@@ -406,37 +635,20 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
       }
 
       if (!data) {
-        // Fallback: if /api/stream/probe returned 404 (unconfigured proxy) and we have a direct CORS-playable URL
-        if (res.status === 404 && resolvedDirectUrl) {
-          const isRefererProtected = /nap\.sleepy\.lat/i.test(resolvedDirectUrl);
-          if (!isRefererProtected) {
-            const isHls = /\.m3u8(\?|$)/i.test(resolvedDirectUrl);
-            setProbe({
-              status: 'ready',
-              format: isHls ? 'hls' : isMusic ? 'audio' : 'mp4',
-              rangeSupported: true,
-              directUrl: resolvedDirectUrl,
-            });
-            return;
-          }
-          const proxyMsg =
-            'Streaming proxy (/api/stream/probe) returned HTTP 404. Redeploy with /api/index.ts enabled to stream this source.';
-          setProbe({ status: 'error', error: proxyMsg });
-          setMediaError(proxyMsg);
-          return;
+        if ((res.status === 429 || res.status >= 502) && attempt < 2 && !cancelled) {
+          await new Promise((r) => setTimeout(r, 1000 * (attempt + 1)));
+          return requestSession(attempt + 1);
         }
-
-        const isRateLimited =
-          res.status === 429 || /rate\s*exceeded|too\s*many\s*requests/i.test(rawText);
-        if ((isRateLimited || res.status >= 502) && attempt < 3 && !cancelled) {
-          await new Promise((r) => setTimeout(r, isRateLimited ? 1100 * (attempt + 1) : 700));
-          return runProbeAttempt(attempt + 1);
-        }
-        const msg = isRateLimited
-          ? 'Stream server is temporarily busy. Click Retry to connect.'
-          : `Streaming proxy returned an unexpected response (HTTP ${res.status}).`;
+        const msg = `Streaming session returned an unexpected response (HTTP ${res.status}).`;
         setProbe({ status: 'error', error: msg });
         setMediaError(msg);
+        return;
+      }
+
+      if (res.status === 401 || (data as { errorCode?: string })?.errorCode === 'AUTH_REQUIRED') {
+        setAuthRequired(true);
+        setMediaError(data.error || 'Sign in required to load and play this stream.');
+        setProbe({ status: 'error', error: data.error || 'Sign in required.' });
         return;
       }
 
@@ -452,33 +664,24 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
         return;
       }
 
-      if (data.streamRef) {
-        setResolvedStreamRef(data.streamRef);
-        if (resolvedDirectUrl) {
-          setCachedStream(
-            item.id,
-            {
-              streamUrl: resolvedDirectUrl,
-              streamRef: data.streamRef,
-              universalUrl: resolvedUnivUrl || undefined,
-              cachedAt: Date.now(),
-            },
-            resolvedUnivUrl || undefined
-          );
-        }
+      if (!res.ok || data.status !== 'ready') {
+        if (data.sessionId) revokePlayerSession(data.sessionId, false);
+        setProbe(data);
+        setMediaError(data.message || data.error || 'No playable stream is currently available.');
+        return;
       }
 
+      sessionIdRef.current = data.sessionId || '';
+      pauseTimeoutMsRef.current = (data.pauseTimeoutSeconds || 1800) * 1000;
+      pausedAtRef.current = null;
       setProbe(data);
-      if (!res.ok || data.status === 'error') {
-        setMediaError(data.error || data.message || 'External media source is unavailable.');
-      }
     };
 
-    runProbeAttempt(0)
+    requestSession(0)
       .catch(() => {
         if (!cancelled) {
-          setProbe({ status: 'error', error: 'Unable to reach streaming proxy.' });
-          setMediaError('Unable to reach streaming proxy. Check server connection and retry.');
+          setProbe({ status: 'error', error: 'Unable to establish secure playback session.' });
+          setMediaError('Unable to reach streaming server. Check connection and retry.');
         }
       })
       .finally(() => {
@@ -487,8 +690,30 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
 
     return () => {
       cancelled = true;
+      if (sessionIdRef.current) {
+        revokePlayerSession(sessionIdRef.current, false);
+      }
     };
-  }, [effectiveStreamRef, isJellyfin, isMusic, item.id, item.category, activeEpisode?.id, probeNonce]);
+  }, [
+    item.id,
+    item.category,
+    item.tmdbId,
+    item.tmdbMediaType,
+    item.anilistId,
+    effectiveStreamRef,
+    resolvedSeason,
+    resolvedEpisode,
+    animeDub,
+    activeEpisodeId,
+    isJellyfin,
+    isMusic,
+    probeNonce,
+    isSignedIn,
+    authReady,
+    userUid,
+    clearSecurityTimers,
+    revokePlayerSession,
+  ]);
 
   // Hand off music tracks to persistent background audio player
   useEffect(() => {
@@ -510,7 +735,7 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
     }
   }, [isMusic, probe?.status, effectiveStreamRef, activeEpisode?.id]);
 
-  // Initialize HLS.js or progressive HTML5 video stream
+  // Initialize HLS.js or progressive HTML5 video stream with HttpOnly credentials
   useEffect(() => {
     if (isPdf || isMusic || !probe || probe.status !== 'ready' || probe.format === 'embed') {
       return;
@@ -539,6 +764,9 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
           maxMaxBufferLength: 35,
           maxBufferSize: 25 * 1000 * 1000,
           backBufferLength: 25,
+          xhrSetup: (xhr) => {
+            xhr.withCredentials = true;
+          },
           fragLoadPolicy: {
             default: {
               maxTimeToFirstByteMs: 12000,
@@ -617,11 +845,22 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
           if (hlsRecoveryInFlightRef.current) return;
 
           const httpCode = Number(data.response?.code || 0);
+          const pausedTooLong =
+            pausedAtRef.current !== null &&
+            Date.now() - pausedAtRef.current >= pauseTimeoutMsRef.current;
+
+          // NEVER bypass 410 (session expired/revoked) or 30-min pause expiry
+          if (httpCode === 410 || pausedTooLong || sessionExpiredRef.current) {
+            handleSessionExpired(
+              'Playback session expired after 30 minutes paused or closed. Reload stream to continue.'
+            );
+            return;
+          }
+
           const isDefiniteExpiry =
             httpCode === 401 ||
             httpCode === 403 ||
             httpCode === 404 ||
-            httpCode === 410 ||
             httpCode === 415;
           const isExpiredOrManifestError =
             isDefiniteExpiry ||
@@ -631,21 +870,20 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
             data.details === Hls.ErrorDetails.LEVEL_LOAD_ERROR;
 
           const triggerAutoRefresh = () => {
-            if (hlsRecoveryInFlightRef.current || hlsAutoRecoveryRef.current >= 3) return false;
+            if (hlsRecoveryInFlightRef.current || hlsAutoRecoveryRef.current >= 2) return false;
             hlsRecoveryInFlightRef.current = true;
             hlsAutoRecoveryRef.current += 1;
             lastAutoRecoveryAtRef.current = Date.now();
             recoverySeekRef.current = video.currentTime || recoverySeekRef.current || 0;
             shouldAutoPlayOnLoadRef.current = !video.paused || isPlaying || buffering;
             forceRefreshOnProbeRef.current = true;
-            setSeekNotice('Refreshing expired stream...');
+            setSeekNotice('Reconnecting stream...');
             hls.destroy();
             hlsRef.current = null;
             setProbeNonce((n) => n + 1);
             return true;
           };
 
-          // Refresh immediately on 401/403/404/410 even before hls.js exhausts fragment retries
           if (isDefiniteExpiry && triggerAutoRefresh()) {
             return;
           }
@@ -693,7 +931,7 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
         hlsRef.current = null;
       }
     };
-  }, [probe, streamPlayUrl, isPdf, isMusic]);
+  }, [probe, streamPlayUrl, isPdf, isMusic, handleSessionExpired]);
 
   const scheduleHideControls = useCallback(() => {
     if (hideControlsTimerRef.current) {
@@ -723,6 +961,16 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
     };
   }, [isPlaying, speedMenuOpen, qualityMenuOpen, isScrubbing, scheduleHideControls]);
 
+  const effectiveDuration = probe?.transcoded
+    ? probe.durationSeconds ||
+      item.durationSeconds ||
+      (Number.isFinite(duration) && duration > 0 ? duration : 0)
+    : Number.isFinite(duration) && duration > 0
+    ? duration
+    : probe?.durationSeconds ||
+      (item.durationSeconds && item.durationSeconds < 86400 ? item.durationSeconds : 0) ||
+      0;
+
   const handleLoadedMetadata = () => {
     const v = videoRef.current;
     if (!v) return;
@@ -736,13 +984,6 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
       const targetResume = recoverySeekRef.current;
       recoverySeekRef.current = 0;
       setSeekNotice(null);
-      if (probe?.transcoded && probe.seekSupported && streamOffsetSeconds === 0) {
-        setBuffering(true);
-        setStreamOffsetSeconds(Math.floor(targetResume));
-        setCurrentTime(0);
-        initialResumeDoneRef.current = true;
-        return;
-      }
       if (Number.isFinite(v.duration) && targetResume < v.duration && Math.abs(v.currentTime - targetResume) > 1.5) {
         v.currentTime = targetResume;
         setCurrentTime(targetResume);
@@ -762,29 +1003,21 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
       libraryEntry &&
       !libraryEntry.completed &&
       libraryEntry.progressSeconds > 3 &&
-      (!activeEpisode || libraryEntry.lastEpisodeId === activeEpisode.id)
+      (!activeEpisodeId || libraryEntry.lastEpisodeId === activeEpisodeId)
     ) {
       initialResumeDoneRef.current = true;
-      const totalDur = effectiveDuration;
-      if (totalDur <= 0 || libraryEntry.progressSeconds < totalDur - 5) {
-        if (probe?.transcoded && probe.seekSupported && libraryEntry.progressSeconds > 8) {
-          setBuffering(true);
-          setStreamOffsetSeconds(Math.floor(libraryEntry.progressSeconds));
-          setCurrentTime(0);
-          return;
-        }
-        const canSeekSaved =
-          probe?.rangeSupported ||
-          (v.seekable.length > 0 && libraryEntry.progressSeconds <= v.seekable.end(v.seekable.length - 1));
-        if (
-          canSeekSaved &&
-          Number.isFinite(v.duration) &&
-          v.duration > 0 &&
-          libraryEntry.progressSeconds < v.duration - 5
-        ) {
-          v.currentTime = libraryEntry.progressSeconds;
-          setCurrentTime(libraryEntry.progressSeconds);
-        }
+      const canSeekSaved =
+        probe?.rangeSupported ||
+        probe?.format === 'hls' ||
+        (v.seekable.length > 0 && libraryEntry.progressSeconds <= v.seekable.end(v.seekable.length - 1));
+      if (
+        canSeekSaved &&
+        Number.isFinite(v.duration) &&
+        v.duration > 0 &&
+        libraryEntry.progressSeconds < v.duration - 5
+      ) {
+        v.currentTime = libraryEntry.progressSeconds;
+        setCurrentTime(libraryEntry.progressSeconds);
       }
     } else {
       initialResumeDoneRef.current = true;
@@ -797,18 +1030,16 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
     const now = Date.now();
     if (!force && now - lastSavedRef.current < 5000) return;
     lastSavedRef.current = now;
-    const dur = probe?.transcoded
-      ? probe.durationSeconds ||
-        item.durationSeconds ||
-        (Number.isFinite(v.duration) && v.duration > 0 ? v.duration : 0)
-      : Number.isFinite(v.duration) && v.duration > 0
-      ? v.duration
-      : probe?.durationSeconds || item.durationSeconds || 0;
+    const dur =
+      Number.isFinite(v.duration) && v.duration > 0
+        ? v.duration
+        : probe?.durationSeconds ||
+          (item.durationSeconds && item.durationSeconds < 86400 ? item.durationSeconds : 0);
     onSaveProgress(
       item,
       streamOffsetSeconds + (v.currentTime || 0),
       dur,
-      activeEpisode?.id || '',
+      activeEpisodeId || '',
       0
     );
   };
@@ -817,37 +1048,43 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
     return () => {
       if (videoRef.current && videoRef.current.currentTime > 0) {
         const v = videoRef.current;
-        const dur = probe?.transcoded
-          ? probe.durationSeconds ||
-            item.durationSeconds ||
-            (Number.isFinite(v.duration) ? v.duration : 0)
-          : Number.isFinite(v.duration)
-          ? v.duration
-          : probe?.durationSeconds || item.durationSeconds || 0;
+        const dur =
+          Number.isFinite(v.duration) && v.duration > 0
+            ? v.duration
+            : probe?.durationSeconds || 0;
         onSaveProgress(
           item,
           streamOffsetSeconds + v.currentTime,
           dur,
-          activeEpisode?.id || '',
+          activeEpisodeId || '',
           0
         );
       }
     };
-  }, [item.id, activeEpisode?.id]);
+  }, [item.id, activeEpisodeId]);
 
   const togglePlay = () => {
     const v = videoRef.current;
     if (!v) return;
     scheduleHideControls();
+
+    if (
+      sessionExpiredRef.current ||
+      (pausedAtRef.current !== null && Date.now() - pausedAtRef.current >= pauseTimeoutMsRef.current)
+    ) {
+      handleSessionExpired(
+        'Playback session expired after 30 minutes paused. Click Reload Stream to continue.'
+      );
+      return;
+    }
+
     if (v.paused) {
       if (v.readyState < 2) {
         setBuffering(true);
       }
       void v.play().catch((err: unknown) => {
         const errName = err instanceof DOMException ? err.name : '';
-        if (errName === 'AbortError') {
-          return;
-        }
+        if (errName === 'AbortError') return;
         if (errName === 'NotAllowedError') {
           v.muted = true;
           setMuted(true);
@@ -878,16 +1115,6 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
     seekNoticeTimerRef.current = setTimeout(() => setSeekNotice(null), 2600);
   };
 
-  // On transcoded fragmented MP4 streams, browser video.duration starts at Infinity or grows per fragment;
-  // always prefer ffprobe's true movie durationSeconds when transcoded.
-  const effectiveDuration = probe?.transcoded
-    ? probe.durationSeconds ||
-      item.durationSeconds ||
-      (Number.isFinite(duration) && duration > 0 ? duration : 0)
-    : Number.isFinite(duration) && duration > 0
-    ? duration
-    : probe?.durationSeconds || item.durationSeconds || 0;
-
   const displayTime = scrubPreviewTime !== null ? scrubPreviewTime : streamOffsetSeconds + currentTime;
 
   const commitSeek = (targetTotalRaw: number) => {
@@ -897,7 +1124,6 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
 
     const maxD = effectiveDuration > 0 ? effectiveDuration : Number.MAX_SAFE_INTEGER;
     const targetTotal = Math.max(0, Math.min(maxD, targetTotalRaw));
-    const localTarget = targetTotal - streamOffsetSeconds;
     const bufMax = v.buffered.length > 0 ? v.buffered.end(v.buffered.length - 1) : 0;
     const hasSeekable = v.seekable.length > 0;
     const seekableStart = hasSeekable ? v.seekable.start(0) : 0;
@@ -908,24 +1134,6 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
         : seekableEnd
       : 0;
 
-    if (probe?.transcoded) {
-      if (hasSeekable && localTarget >= seekableStart && localTarget <= safeLocalMax && safeLocalMax > 0.2) {
-        v.currentTime = localTarget;
-        setCurrentTime(localTarget);
-        return;
-      }
-      if (probe.seekSupported) {
-        shouldAutoPlayOnLoadRef.current = !v.paused;
-        setBuffering(true);
-        setStreamOffsetSeconds(Math.floor(targetTotal));
-        setCurrentTime(0);
-        return;
-      }
-      showSeekNotice('This host only allows scrubbing within buffered playback.');
-      return;
-    }
-
-    // Non-transcoded progressive/HLS stream
     if (probe?.rangeSupported || probe?.format === 'hls') {
       v.currentTime = targetTotal;
       setCurrentTime(targetTotal);
@@ -936,7 +1144,7 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
       v.currentTime = targetTotal;
       setCurrentTime(targetTotal);
     } else {
-      showSeekNotice('This host only allows scrubbing within buffered playback.');
+      showSeekNotice('Seeking available within buffered playback.');
     }
   };
 
@@ -980,9 +1188,7 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
 
     if (el?.requestFullscreen) {
       el.requestFullscreen()
-        .then(() => {
-          lockLandscapeOrientation();
-        })
+        .then(() => lockLandscapeOrientation())
         .catch(() => {
           setSimulatedFullscreen(true);
           lockLandscapeOrientation();
@@ -1013,16 +1219,16 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
     (probing || (!hasFirstFrame && Boolean(streamPlayUrl)));
 
   const streamingStatusText = useMemo(() => {
-    if (probing) return 'Loading stream';
+    if (probing) return 'Securing stream';
+    if (sessionExpiredError) return 'Session Expired (30m Pause)';
     if (mediaError) return 'Unavailable';
     if (!probe || probe.status !== 'ready') return 'Connecting';
     if (probe.format === 'embed') return 'External Embed';
-    if (probe.transcoded) {
-      return probe.seekSupported ? 'MKV · Seekable Stream' : 'MKV · Live Stream';
-    }
     const fmt = (probe.format || 'stream').toUpperCase();
-    return probe.rangeSupported ? `${fmt} · Seekable` : `${fmt} · Direct Stream`;
-  }, [probing, mediaError, probe]);
+    return probe.rangeSupported || probe.format === 'hls'
+      ? `${fmt} · Protected Session`
+      : `${fmt} · Direct Session`;
+  }, [probing, sessionExpiredError, mediaError, probe]);
 
   const progressPct = effectiveDuration > 0 ? Math.min(100, (displayTime / effectiveDuration) * 100) : 0;
   const bufferedPct =
@@ -1051,19 +1257,46 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
           </div>
         </div>
 
-        {nextEpisode && (
-          <button
-            type="button"
-            onClick={() => {
-              setActiveEpisodeId(nextEpisode.id);
-              onSelectEpisode(nextEpisode.id);
-            }}
-            className="h-9 px-3.5 rounded-full bg-white text-black text-xs font-medium hover:bg-neutral-200 transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0"
-          >
-            <span>Next Ep</span>
-            <SkipForward className="w-3.5 h-3.5" strokeWidth={1.75} />
-          </button>
-        )}
+        <div className="flex items-center gap-2 shrink-0">
+          {item.category === 'anime' && (
+            <div className="inline-flex rounded-full border border-neutral-800 bg-neutral-950 p-0.5">
+              {(['sub', 'dub'] as const).map((mode) => (
+                <button
+                  key={mode}
+                  type="button"
+                  onClick={() => {
+                    if (animeDub === mode) return;
+                    recoverySeekRef.current =
+                      streamOffsetSeconds + (videoRef.current?.currentTime || 0);
+                    shouldAutoPlayOnLoadRef.current = true;
+                    setAnimeDub(mode);
+                  }}
+                  className={`h-7 px-3 rounded-full text-xs font-medium uppercase transition-colors ${
+                    animeDub === mode
+                      ? 'bg-white text-black'
+                      : 'text-neutral-400 hover:text-white'
+                  }`}
+                >
+                  {mode}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {nextEpisode && (
+            <button
+              type="button"
+              onClick={() => {
+                setActiveEpisodeId(nextEpisode.id);
+                onSelectEpisode(nextEpisode.id);
+              }}
+              className="h-9 px-3.5 rounded-full bg-white text-black text-xs font-medium hover:bg-neutral-200 transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0"
+            >
+              <span>Next Ep</span>
+              <SkipForward className="w-3.5 h-3.5" strokeWidth={1.75} />
+            </button>
+          )}
+        </div>
       </div>
 
       {/* Player Surface */}
@@ -1087,105 +1320,117 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
                 : 'w-full flex flex-col bg-black'
             }
           >
-          <div className="flex items-center justify-between gap-2 px-3 py-2.5 border-b border-neutral-900 bg-black shrink-0">
-            <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => updatePdfPage(pdfPage - 1)}
-                disabled={pdfPage <= 1}
-                className="min-w-[40px] min-h-[40px] rounded-full flex items-center justify-center text-white disabled:opacity-35 hover:bg-neutral-900"
-                aria-label="Previous page"
-              >
-                <ChevronLeft className="w-4 h-4" />
-              </button>
-              <span className="text-xs font-mono-tabular text-neutral-300 px-1.5 whitespace-nowrap">
-                Page {pdfPage}
-              </span>
-              <button
-                type="button"
-                onClick={() => updatePdfPage(pdfPage + 1)}
-                className="min-w-[40px] min-h-[40px] rounded-full flex items-center justify-center text-white hover:bg-neutral-900"
-                aria-label="Next page"
-              >
-                <ChevronRight className="w-4 h-4" />
-              </button>
-            </div>
-
-            <div className="flex items-center gap-1">
-              <button
-                type="button"
-                onClick={() => setPdfZoom((z) => Math.max(50, z - 25))}
-                className="min-w-[40px] min-h-[40px] rounded-full flex items-center justify-center text-white hover:bg-neutral-900"
-                aria-label="Zoom out"
-              >
-                <ZoomOut className="w-4 h-4" />
-              </button>
-              <span className="text-xs font-mono-tabular text-neutral-300 w-11 text-center">
-                {pdfZoom}%
-              </span>
-              <button
-                type="button"
-                onClick={() => setPdfZoom((z) => Math.min(200, z + 25))}
-                className="min-w-[40px] min-h-[40px] rounded-full flex items-center justify-center text-white hover:bg-neutral-900"
-                aria-label="Zoom in"
-              >
-                <ZoomIn className="w-4 h-4" />
-              </button>
-              <button
-                type="button"
-                onClick={toggleFullscreen}
-                className="min-w-[40px] min-h-[40px] rounded-full flex items-center justify-center text-white hover:bg-neutral-900"
-                aria-label="Fullscreen PDF"
-              >
-                {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
-              </button>
-            </div>
-          </div>
-
-          {probing ? (
-            <div className="h-[55vh] flex flex-col items-center justify-center gap-3">
-              <Loader2 className="w-6 h-6 text-white animate-spin" />
-              <p className="text-xs text-neutral-400">Loading document stream...</p>
-            </div>
-          ) : pdfViewerUrl && !mediaError ? (
-            <iframe
-              key={`${pdfPage}-${pdfZoom}`}
-              src={pdfViewerUrl}
-              title={effectiveTitle}
-              className={isFullscreen ? 'w-full flex-1 bg-neutral-950' : 'w-full h-[70vh] bg-neutral-950'}
-            />
-          ) : (
-            <div className="h-[46vh] flex flex-col items-center justify-center p-6 text-center space-y-3">
-              {restrictionError ? (
-                <div className="w-11 h-11 rounded-full bg-neutral-950 border border-neutral-800 flex items-center justify-center text-white">
-                  <Lock className="w-5 h-5" />
-                </div>
-              ) : (
-                <AlertCircle className="w-7 h-7 text-neutral-500" strokeWidth={1.5} />
-              )}
-              <p className="text-sm text-neutral-300 max-w-md">
-                {mediaError || 'No valid PDF source configured.'}
-              </p>
-              {restrictionError && onOpenPremium ? (
+            <div className="flex items-center justify-between gap-2 px-3 py-2.5 border-b border-neutral-900 bg-black shrink-0">
+              <div className="flex items-center gap-1.5">
                 <button
                   type="button"
-                  onClick={onOpenPremium}
-                  className="h-9 px-5 rounded-full bg-white text-black text-xs font-medium hover:bg-neutral-200 transition-colors"
+                  onClick={() => updatePdfPage(pdfPage - 1)}
+                  disabled={pdfPage <= 1}
+                  className="min-w-[40px] min-h-[40px] rounded-full flex items-center justify-center text-white disabled:opacity-35 hover:bg-neutral-900"
+                  aria-label="Previous page"
                 >
-                  Open AIT Premium
+                  <ChevronLeft className="w-4 h-4" />
                 </button>
-              ) : (
+                <span className="text-xs font-mono-tabular text-neutral-300 px-1.5 whitespace-nowrap">
+                  Page {pdfPage}
+                </span>
                 <button
                   type="button"
-                  onClick={() => setProbeNonce((n) => n + 1)}
-                  className="h-9 px-4 rounded-full border border-neutral-800 text-xs text-white hover:bg-neutral-900 inline-flex items-center gap-1.5"
+                  onClick={() => updatePdfPage(pdfPage + 1)}
+                  className="min-w-[40px] min-h-[40px] rounded-full flex items-center justify-center text-white hover:bg-neutral-900"
+                  aria-label="Next page"
                 >
-                  <RotateCcw className="w-3.5 h-3.5" />
-                  <span>Retry</span>
+                  <ChevronRight className="w-4 h-4" />
                 </button>
-              )}
+              </div>
+
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => setPdfZoom((z) => Math.max(50, z - 25))}
+                  className="min-w-[40px] min-h-[40px] rounded-full flex items-center justify-center text-white hover:bg-neutral-900"
+                  aria-label="Zoom out"
+                >
+                  <ZoomOut className="w-4 h-4" />
+                </button>
+                <span className="text-xs font-mono-tabular text-neutral-300 w-11 text-center">
+                  {pdfZoom}%
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setPdfZoom((z) => Math.min(200, z + 25))}
+                  className="min-w-[40px] min-h-[40px] rounded-full flex items-center justify-center text-white hover:bg-neutral-900"
+                  aria-label="Zoom in"
+                >
+                  <ZoomIn className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={toggleFullscreen}
+                  className="min-w-[40px] min-h-[40px] rounded-full flex items-center justify-center text-white hover:bg-neutral-900"
+                  aria-label="Fullscreen PDF"
+                >
+                  {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
+                </button>
+              </div>
             </div>
-          )}
+
+            {probing ? (
+              <div className="h-[55vh] flex flex-col items-center justify-center gap-3">
+                <Loader2 className="w-6 h-6 text-white animate-spin" />
+                <p className="text-xs text-neutral-400">Loading document stream...</p>
+              </div>
+            ) : pdfViewerUrl && !mediaError ? (
+              <iframe
+                key={`${pdfPage}-${pdfZoom}`}
+                src={pdfViewerUrl}
+                title={effectiveTitle}
+                className={isFullscreen ? 'w-full flex-1 bg-neutral-950' : 'w-full h-[70vh] bg-neutral-950'}
+              />
+            ) : (
+              <div className="h-[46vh] flex flex-col items-center justify-center p-6 text-center space-y-3">
+                {authRequired || restrictionError ? (
+                  <div className="w-11 h-11 rounded-full bg-neutral-950 border border-neutral-800 flex items-center justify-center text-white">
+                    <Lock className="w-5 h-5" />
+                  </div>
+                ) : (
+                  <AlertCircle className="w-7 h-7 text-neutral-500" strokeWidth={1.5} />
+                )}
+                <p className="text-sm text-neutral-300 max-w-md">
+                  {mediaError || 'No valid PDF source configured.'}
+                </p>
+                {authRequired && onSignIn ? (
+                  <button
+                    type="button"
+                    onClick={onSignIn}
+                    className="h-9 px-5 rounded-full bg-white text-black text-xs font-medium hover:bg-neutral-200 transition-colors"
+                  >
+                    Sign in to Continue
+                  </button>
+                ) : restrictionError && onOpenPremium ? (
+                  <button
+                    type="button"
+                    onClick={onOpenPremium}
+                    className="h-9 px-5 rounded-full bg-white text-black text-xs font-medium hover:bg-neutral-200 transition-colors"
+                  >
+                    Open AIT Premium
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      sessionExpiredRef.current = false;
+                      pausedAtRef.current = null;
+                      setProbeNonce((n) => n + 1);
+                    }}
+                    className="h-9 px-4 rounded-full border border-neutral-800 text-xs text-white hover:bg-neutral-900 inline-flex items-center gap-1.5"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>Retry</span>
+                  </button>
+                )}
+              </div>
+            )}
           </div>
         </div>
       ) : isMusic ? (
@@ -1196,14 +1441,22 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
           {mediaError && (
             <div className="flex flex-wrap items-center justify-between gap-3 p-4 rounded-xl border border-neutral-800 bg-neutral-950">
               <div className="flex items-center gap-2 text-sm text-neutral-300">
-                {restrictionError ? (
+                {authRequired || restrictionError ? (
                   <Lock className="w-4 h-4 text-white shrink-0" />
                 ) : (
                   <AlertCircle className="w-4 h-4 text-neutral-500 shrink-0" />
                 )}
                 <span>{mediaError}</span>
               </div>
-              {restrictionError && onOpenPremium ? (
+              {authRequired && onSignIn ? (
+                <button
+                  type="button"
+                  onClick={onSignIn}
+                  className="h-9 px-4 rounded-full bg-white text-black text-xs font-medium hover:bg-neutral-200 transition-colors"
+                >
+                  Sign in to Continue
+                </button>
+              ) : restrictionError && onOpenPremium ? (
                 <button
                   type="button"
                   onClick={onOpenPremium}
@@ -1214,7 +1467,11 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
               ) : (
                 <button
                   type="button"
-                  onClick={() => setProbeNonce((n) => n + 1)}
+                  onClick={() => {
+                    sessionExpiredRef.current = false;
+                    pausedAtRef.current = null;
+                    setProbeNonce((n) => n + 1);
+                  }}
                   className="h-9 px-4 rounded-full border border-neutral-800 text-xs text-white hover:bg-neutral-900"
                 >
                   Retry
@@ -1298,7 +1555,7 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
                 <video
                   ref={videoRef}
                   playsInline
-                  preload={probe?.transcoded ? 'auto' : 'metadata'}
+                  preload="metadata"
                   controlsList="nodownload noplaybackrate noremoteplayback"
                   disablePictureInPicture
                   disableRemotePlayback
@@ -1378,26 +1635,28 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
                   }}
                   onError={() => {
                     setBuffering(false);
-                    if (hlsAutoRecoveryRef.current < 3 && probe?.format !== 'embed') {
+                    const pausedTooLong =
+                      pausedAtRef.current !== null &&
+                      Date.now() - pausedAtRef.current >= pauseTimeoutMsRef.current;
+                    if (pausedTooLong || sessionExpiredRef.current) {
+                      handleSessionExpired(
+                        'Playback session expired after 30 minutes paused. Click Reload Stream to continue.'
+                      );
+                      return;
+                    }
+                    if (hlsAutoRecoveryRef.current < 2 && probe?.format !== 'embed') {
                       hlsAutoRecoveryRef.current += 1;
                       lastAutoRecoveryAtRef.current = Date.now();
                       recoverySeekRef.current = streamOffsetSeconds + (videoRef.current?.currentTime || 0);
                       shouldAutoPlayOnLoadRef.current = isPlaying || !videoRef.current?.paused;
                       forceRefreshOnProbeRef.current = true;
-                      setSeekNotice('Refreshing expired stream...');
+                      setSeekNotice('Reconnecting stream...');
                       setProbeNonce((n) => n + 1);
                       return;
                     }
-                    const errCode = videoRef.current?.error?.code;
-                    if (probe?.format === 'mkv' && errCode === 4) {
-                      setMediaError(
-                        'This MKV stream or audio track is not supported by your current browser. Try Chrome on desktop/Android or an MP4/HLS source.'
-                      );
-                    } else {
-                      setMediaError(
-                        'Stream playback failed. The external link may have expired or blocked browser streaming.'
-                      );
-                    }
+                    setMediaError(
+                      'Stream playback failed or this session expired. Click Reload Stream to retry.'
+                    );
                   }}
                   className="w-full h-full max-h-full max-w-full object-contain bg-black cursor-pointer"
                 >
@@ -1412,21 +1671,18 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
                   )}
                 </video>
 
-                {/* Non-intrusive seek hint toast */}
                 {seekNotice && (
                   <div className="pointer-events-none absolute top-3 left-1/2 -translate-x-1/2 z-30 px-3 py-1.5 rounded-lg bg-black/85 border border-neutral-800 text-[11px] text-neutral-200 whitespace-nowrap max-w-[90%] truncate">
                     {seekNotice}
                   </div>
                 )}
 
-                {/* Buffering indicator (after initial stream has started) */}
                 {buffering && hasFirstFrame && (
                   <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/35">
                     <Loader2 className="w-8 h-8 text-white animate-spin" />
                   </div>
                 )}
 
-                {/* Center Cinema Transport (visible when paused or tapping) */}
                 {hasFirstFrame && !buffering && (controlsVisible || !isPlaying) && (
                   <div
                     className={`pointer-events-none absolute inset-0 flex items-center justify-center gap-6 transition-opacity duration-200 ${
@@ -1475,7 +1731,7 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
                   </div>
                 )}
 
-                {/* Sleek Overlaid Bottom Control Bar (Single Line, Zero Native Sliders) */}
+                {/* Bottom Controls */}
                 <div
                   onClick={(e) => e.stopPropagation()}
                   onPointerDown={scheduleHideControls}
@@ -1485,7 +1741,6 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
                       : 'opacity-0 pointer-events-none'
                   }`}
                 >
-                  {/* Custom Precision Progress Track */}
                   <div
                     ref={scrubTrackRef}
                     role="slider"
@@ -1532,7 +1787,6 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
                     />
                   </div>
 
-                  {/* Single Clean Control Row */}
                   <div className="flex items-center justify-between gap-2 h-9">
                     <div className="flex items-center gap-1 sm:gap-2 min-w-0">
                       <button
@@ -1566,7 +1820,6 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
                         )}
                       </button>
 
-                      {/* Clean inline volume track on sm+ only (keeps mobile uncluttered) */}
                       <div
                         role="slider"
                         aria-label="Volume"
@@ -1739,9 +1992,8 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
                 </div>
               </>
             ) : !probing ? (
-              /* Clean Minimal Error State inside 16:9 Stage (zero dangling dead sliders below) */
               <div className="w-full h-full flex flex-col items-center justify-center p-5 text-center bg-black space-y-3">
-                {restrictionError ? (
+                {authRequired || restrictionError ? (
                   <div className="w-10 h-10 rounded-full bg-neutral-950 border border-neutral-800 flex items-center justify-center text-white">
                     <Lock className="w-4 h-4" />
                   </div>
@@ -1751,7 +2003,15 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
                 <p className="text-xs sm:text-sm text-neutral-300 max-w-md leading-relaxed">
                   {mediaError || 'No streamable source available.'}
                 </p>
-                {restrictionError && onOpenPremium ? (
+                {authRequired && onSignIn ? (
+                  <button
+                    type="button"
+                    onClick={onSignIn}
+                    className="h-9 px-5 rounded-full bg-white text-black text-xs font-medium hover:bg-neutral-200 transition-colors"
+                  >
+                    Sign in to Watch
+                  </button>
+                ) : restrictionError && onOpenPremium ? (
                   <button
                     type="button"
                     onClick={onOpenPremium}
@@ -1764,17 +2024,23 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
                 ) : (
                   <button
                     type="button"
-                    onClick={() => setProbeNonce((n) => n + 1)}
+                    onClick={() => {
+                      sessionExpiredRef.current = false;
+                      setSessionExpiredError(false);
+                      pausedAtRef.current = null;
+                      recoverySeekRef.current = currentTime;
+                      shouldAutoPlayOnLoadRef.current = true;
+                      setProbeNonce((n) => n + 1);
+                    }}
                     className="h-9 px-4 rounded-full border border-neutral-800 text-xs text-white hover:bg-neutral-900 transition-colors inline-flex items-center gap-1.5"
                   >
                     <RotateCcw className="w-3.5 h-3.5" />
-                    <span>Retry</span>
+                    <span>{sessionExpiredError ? 'Reload Stream' : 'Retry'}</span>
                   </button>
                 )}
               </div>
             ) : null}
 
-            {/* Minimal Monochrome Loading Spinner (zero fake progress / server switcher) */}
             {isInitialStageLoading && (
               <div className="pointer-events-none absolute inset-0 z-20 bg-black flex items-center justify-center">
                 <Loader2 className="w-7 h-7 text-white animate-spin" />
@@ -1817,10 +2083,28 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
       )}
 
       {/* Episode Switcher inside player */}
-      {episodes.length > 0 && (
+      {(episodes.length > 0 || tmdbSeasons.length > 1) && (
         <div className="border border-neutral-900 rounded-2xl overflow-hidden bg-black">
-          <div className="px-4 py-3 border-b border-neutral-900 text-xs text-neutral-400">
-            Episodes ({episodes.length})
+          <div className="px-4 py-3 border-b border-neutral-900 flex flex-wrap items-center justify-between gap-2 text-xs text-neutral-400">
+            <span>Episodes ({episodes.length})</span>
+            {!hasFirestoreEpisodes && tmdbSeasons.length > 1 && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                {tmdbSeasons.map((s) => (
+                  <button
+                    key={s.seasonNumber}
+                    type="button"
+                    onClick={() => setSelectedSeason(s.seasonNumber)}
+                    className={`h-7 px-2.5 rounded-full text-[11px] font-medium transition-colors ${
+                      selectedSeason === s.seasonNumber
+                        ? 'bg-white text-black'
+                        : 'border border-neutral-800 text-neutral-300 hover:bg-neutral-900'
+                    }`}
+                  >
+                    {s.name || `S${s.seasonNumber}`}
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
           <div className="divide-y divide-neutral-900 max-h-64 overflow-y-auto">
             {episodes.map((ep) => {

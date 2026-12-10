@@ -192,7 +192,7 @@ export function invalidateCatalogMetadataCache(): void {
 
 // --- Media Catalog ---
 
-export async function fetchAllMedia(maxItems = 4000, force = false): Promise<MediaItem[]> {
+export async function fetchAllMedia(maxItems = 6000, force = false): Promise<MediaItem[]> {
   if (!force) {
     const cached = getCachedCatalogMetadata();
     if (cached && cached.length > 0) {
@@ -216,7 +216,7 @@ export async function fetchAllMedia(maxItems = 4000, force = false): Promise<Med
 export function subscribeToCatalog(
   onData: (items: MediaItem[]) => void,
   onError: (error: Error) => void,
-  maxItems = 4000
+  maxItems = 6000
 ): () => void {
   // Immediately emit cached metadata to avoid blank screen or waiting
   const cached = getCachedCatalogMetadata();
@@ -448,7 +448,7 @@ export async function fetchMediaSourceSecret(
 }
 
 export async function fetchAllMediaSourcesAdmin(
-  maxItems = 4000
+  maxItems = 6000
 ): Promise<Record<string, MediaSourceSecret>> {
   const path = 'media_sources';
   try {
@@ -785,12 +785,21 @@ export async function fetchEpisodes(mediaId: string): Promise<EpisodeItem[]> {
   if (mediaId.startsWith('jf_')) return [];
   const path = `media/${mediaId}/episodes`;
   try {
+    if (mediaId.startsWith('u_')) {
+      const parentSnap = await getDoc(doc(db, 'media', mediaId));
+      if (!parentSnap.exists()) return [];
+    }
     const q = query(collection(db, 'media', mediaId, 'episodes'), limit(150));
     const snap = await getDocs(q);
     return snap.docs
       .map((d) => ({ id: d.id, ...(d.data() as Omit<EpisodeItem, 'id'>) }))
       .sort((a, b) => a.seasonNumber - b.seasonNumber || a.episodeNumber - b.episodeNumber);
   } catch (error) {
+    const code = (error as { code?: string })?.code || '';
+    const msg = error instanceof Error ? error.message : String(error);
+    if (code === 'permission-denied' || msg.includes('Missing or insufficient permissions')) {
+      return [];
+    }
     handleFirestoreError(error, OperationType.LIST, path);
   }
 }
@@ -895,7 +904,7 @@ export async function reSealAllAdminSources(catalog: MediaItem[]): Promise<numbe
   const firestoreItems = catalog.filter((item) => !item.isJellyfin && !item.id.startsWith('jf_'));
   if (firestoreItems.length === 0) return 0;
 
-  const secretsMap = await fetchAllMediaSourcesAdmin(Math.max(4000, firestoreItems.length + 100));
+  const secretsMap = await fetchAllMediaSourcesAdmin(Math.max(6000, firestoreItems.length + 100));
   const pendingUpdates: Array<{
     mediaId: string;
     mediaUrl: string;

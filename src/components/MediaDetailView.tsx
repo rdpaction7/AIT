@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { ArrowLeft, Bookmark, BookOpen, Heart, ListMusic, Lock, Play } from 'lucide-react';
 import { fetchEpisodes } from '../services/firestoreService';
+import { fetchSeasonEpisodesPublic } from '../services/omdbService';
 import { categoryLabel, formatDuration } from '../lib/validators';
 import type { EpisodeItem, MediaItem, PremiumTier, UserLibraryEntry } from '../types';
 import { MediaCard } from './MediaCard';
@@ -18,6 +19,14 @@ interface MediaDetailViewProps {
   isLocked?: boolean;
   requiredTier?: PremiumTier;
   onUnlockTier?: (tier: PremiumTier) => void;
+  isSignedIn?: boolean;
+  onSignIn?: () => void;
+}
+
+function parseInitialSeasonFromEpisodeId(epId?: string): number {
+  if (!epId) return 1;
+  const m = epId.match(/^tmdb:(\d+):(\d+)$/i);
+  return m ? Math.max(1, Number(m[1]) || 1) : 1;
 }
 
 export const MediaDetailView: React.FC<MediaDetailViewProps> = ({
@@ -33,10 +42,29 @@ export const MediaDetailView: React.FC<MediaDetailViewProps> = ({
   isLocked,
   requiredTier,
   onUnlockTier,
+  isSignedIn = true,
 }) => {
   const [episodes, setEpisodes] = useState<EpisodeItem[]>([]);
   const [loadingEpisodes, setLoadingEpisodes] = useState(false);
+  const [tmdbSeasons, setTmdbSeasons] = useState<
+    Array<{ seasonNumber: number; name: string; episodeCount: number }>
+  >([]);
+  const [selectedSeason, setSelectedSeason] = useState<number>(() =>
+    parseInitialSeasonFromEpisodeId(libraryEntry?.lastEpisodeId)
+  );
+  const [hasFirestoreEpisodes, setHasFirestoreEpisodes] = useState(false);
   const [imgFailed, setImgFailed] = useState(false);
+
+  const isTmdbEpisodic =
+    (item.category === 'tv_show' || item.category === 'anime') &&
+    Boolean(item.tmdbId) &&
+    item.tmdbMediaType !== 'movie';
+
+  useEffect(() => {
+    setSelectedSeason(parseInitialSeasonFromEpisodeId(libraryEntry?.lastEpisodeId));
+    setHasFirestoreEpisodes(false);
+    setTmdbSeasons([]);
+  }, [item.id]);
 
   useEffect(() => {
     let active = true;
@@ -48,8 +76,45 @@ export const MediaDetailView: React.FC<MediaDetailViewProps> = ({
     ) {
       setLoadingEpisodes(true);
       fetchEpisodes(item.id)
-        .then((list) => {
-          if (active) setEpisodes(list);
+        .then(async (list) => {
+          if (!active) return;
+          if (list.length > 0) {
+            setHasFirestoreEpisodes(true);
+            setEpisodes(list);
+            setTmdbSeasons([]);
+            return;
+          }
+          setHasFirestoreEpisodes(false);
+          if (isTmdbEpisodic && item.tmdbId) {
+            try {
+              const seasonData = await fetchSeasonEpisodesPublic({
+                tmdbId: item.tmdbId,
+                category: item.category,
+                mediaType: item.tmdbMediaType === 'movie' ? 'movie' : 'tv',
+                season: selectedSeason,
+                imdbId: item.imdbId,
+              });
+              if (!active) return;
+              setTmdbSeasons(seasonData.seasons || []);
+              setEpisodes(
+                (seasonData.episodes || []).map((ep) => ({
+                  id: `tmdb:${ep.seasonNumber}:${ep.episodeNumber}`,
+                  title: ep.title,
+                  episodeNumber: ep.episodeNumber,
+                  seasonNumber: ep.seasonNumber,
+                  description: ep.description || '',
+                  sourceType: 'direct',
+                  streamRef: '',
+                  hasSubtitle: true,
+                  durationSeconds: ep.durationSeconds,
+                }))
+              );
+            } catch {
+              if (active) setEpisodes([]);
+            }
+          } else {
+            setEpisodes([]);
+          }
         })
         .catch(() => {
           if (active) setEpisodes([]);
@@ -59,11 +124,12 @@ export const MediaDetailView: React.FC<MediaDetailViewProps> = ({
         });
     } else {
       setEpisodes([]);
+      setTmdbSeasons([]);
     }
     return () => {
       active = false;
     };
-  }, [item.id, item.category]);
+  }, [item.id, item.category, item.tmdbId, item.tmdbMediaType, item.imdbId, isTmdbEpisodic, selectedSeason]);
 
   const related = useMemo(() => {
     return catalog
@@ -80,6 +146,11 @@ export const MediaDetailView: React.FC<MediaDetailViewProps> = ({
   const hasResume = Boolean(
     libraryEntry && libraryEntry.progressPercent > 0 && !libraryEntry.completed
   );
+
+  const defaultPlayEpisodeId =
+    libraryEntry?.lastEpisodeId ||
+    episodes[0]?.id ||
+    (isTmdbEpisodic ? `tmdb:${selectedSeason}:1` : undefined);
 
   return (
     <div className="space-y-8" onContextMenu={(e) => e.preventDefault()}>
@@ -134,7 +205,7 @@ export const MediaDetailView: React.FC<MediaDetailViewProps> = ({
                   <span>{item.authorOrCreator}</span>
                 </>
               )}
-              {item.durationSeconds ? (
+              {item.durationSeconds && item.durationSeconds < 86400 ? (
                 <>
                   <span aria-hidden="true">·</span>
                   <span className="font-mono-tabular">{formatDuration(item.durationSeconds)}</span>
@@ -162,7 +233,7 @@ export const MediaDetailView: React.FC<MediaDetailViewProps> = ({
                 ? 'Integrated Document Viewer'
                 : item.sourceType === 'jellyfin'
                 ? 'Jellyfin Stream'
-                : 'Progressive Stream'}
+                : 'Protected Session Stream'}
             </span>
           </div>
 
@@ -182,7 +253,8 @@ export const MediaDetailView: React.FC<MediaDetailViewProps> = ({
                     </span>
                   </div>
                   <p className="text-xs text-neutral-400">
-                    Watch {requiredTier.adsRequired} verified ads to unlock access for {requiredTier.validityDuration} {requiredTier.validityUnit}.
+                    Watch {requiredTier.adsRequired} verified ads to unlock access for{' '}
+                    {requiredTier.validityDuration} {requiredTier.validityUnit}.
                   </p>
                 </div>
               </div>
@@ -203,16 +275,24 @@ export const MediaDetailView: React.FC<MediaDetailViewProps> = ({
           <div className="flex flex-wrap items-center gap-3 pt-1">
             <button
               type="button"
-              onClick={() => onPlay(item.id, libraryEntry?.lastEpisodeId || episodes[0]?.id)}
+              onClick={() => onPlay(item.id, defaultPlayEpisodeId)}
               className="h-11 px-6 rounded-full bg-white text-black text-sm font-medium hover:bg-neutral-200 transition-colors flex items-center gap-2"
             >
-              {isPdf ? (
+              {!isSignedIn ? (
+                <Lock className="w-4 h-4" strokeWidth={1.75} />
+              ) : isPdf ? (
                 <BookOpen className="w-4 h-4" strokeWidth={1.75} />
               ) : (
                 <Play className="w-4 h-4" strokeWidth={1.75} fill="#000000" />
               )}
               <span>
-                {isPdf
+                {!isSignedIn
+                  ? isPdf
+                    ? 'Sign in to Read'
+                    : item.category === 'music'
+                    ? 'Sign in to Listen'
+                    : 'Sign in to Watch'
+                  : isPdf
                   ? libraryEntry?.lastPage
                     ? `Resume Reading (p. ${libraryEntry.lastPage})`
                     : 'Read Document'
@@ -280,15 +360,38 @@ export const MediaDetailView: React.FC<MediaDetailViewProps> = ({
       {/* Episodes / Tracks / Course Modules */}
       {(loadingEpisodes || episodes.length > 0) && (
         <section className="space-y-3 pt-2 border-t border-neutral-900">
-          <h2 className="text-base font-semibold text-white">
-            {item.category === 'course'
-              ? 'Lessons'
-              : item.category === 'music'
-              ? 'Tracks'
-              : 'Episodes'}
-          </h2>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <h2 className="text-base font-semibold text-white">
+              {item.category === 'course'
+                ? 'Lessons'
+                : item.category === 'music'
+                ? 'Tracks'
+                : 'Episodes'}
+            </h2>
+
+            {!hasFirestoreEpisodes && tmdbSeasons.length > 1 && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                {tmdbSeasons.map((s) => (
+                  <button
+                    key={s.seasonNumber}
+                    type="button"
+                    onClick={() => setSelectedSeason(s.seasonNumber)}
+                    className={`h-8 px-3 rounded-full text-xs font-medium transition-colors ${
+                      selectedSeason === s.seasonNumber
+                        ? 'bg-white text-black'
+                        : 'border border-neutral-800 text-neutral-300 hover:bg-neutral-900'
+                    }`}
+                  >
+                    {s.name || `Season ${s.seasonNumber}`}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
           {loadingEpisodes ? (
             <div className="space-y-2">
+              <div className="h-14 rounded-xl bg-neutral-950 border border-neutral-900 animate-pulse" />
               <div className="h-14 rounded-xl bg-neutral-950 border border-neutral-900 animate-pulse" />
               <div className="h-14 rounded-xl bg-neutral-950 border border-neutral-900 animate-pulse" />
             </div>

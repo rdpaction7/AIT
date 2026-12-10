@@ -47,9 +47,9 @@ import {
 } from './services/premiumService';
 import { categoryPluralLabel, matchesTopPill } from './lib/validators';
 import {
-  ensureRequestedUniversalMovies,
+  getBundledCatalogItems,
+  mergeCatalogWithFirestore,
   normalizeMediaTitleKey,
-  REQUESTED_UNIVERSAL_MOVIES,
 } from './services/universalSeed';
 import type {
   ActiveTab,
@@ -107,17 +107,6 @@ export const OMDB_API_CONFIG: OmdbApiConfig = {
   apiKey: '493ad2ce',
   apiKeys: ['493ad2ce', '74ec3cf3', 'e6de6623'],
   endpoint: 'https://www.omdbapi.com/',
-};
-
-// ============================================================================
-// SUPABASE EXTERNAL STREAM STORE CONFIGURATION
-// Extracted stream links are stored in Supabase Postgres `streams` table,
-// NOT committed to the GitHub repository and NOT read from Firestore.
-// ============================================================================
-export const SUPABASE_CONFIG = {
-  url: 'https://ufmkryifvrcxxggpeogm.supabase.co',
-  anonKey: 'sb_publishable_-GqYOLrNTMcHJ8MH4CKmGQ_Zr7RpYtw',
-  table: 'streams',
 };
 
 const TOP_PILLS: { key: TopFilterPill; label: string }[] = [
@@ -220,7 +209,6 @@ export default function App() {
   const [audioStartSeconds, setAudioStartSeconds] = useState(0);
 
   const isAdmin = isVerifiedAdminEmail(user);
-  const universalSeedAttemptedRef = useRef(false);
 
   const refreshPremiumState = useCallback(async () => {
     try {
@@ -248,27 +236,33 @@ export default function App() {
     [isAdmin, userEntitlement, premiumTiers]
   );
 
-  // Combined catalog (Firestore catalog + synced Jellyfin items), deduplicated on display
+  // Combined catalog (bundled 5,000+ catalog + Firestore overrides + synced Jellyfin items), deduplicated per category
   const combinedCatalog = useMemo(() => {
     const raw = jellyfinItems.length === 0 ? catalog : [...catalog, ...jellyfinItems];
     const seenImdb = new Map<string, number>();
-    const seenTmdb = new Map<number, number>();
+    const seenTmdb = new Map<string, number>();
     const seenTitleCat = new Map<string, number>();
     const result: MediaItem[] = [];
 
     const itemRichness = (m: MediaItem) =>
-      (m.tmdbId ? 4 : 0) + (m.imdbId ? 3 : 0) + (m.thumbnailUrl ? 2 : 0) + (m.description ? 1 : 0);
+      (m.createdBy !== 'system' ? 10 : 0) +
+      (m.tmdbId ? 4 : 0) +
+      (m.imdbId ? 3 : 0) +
+      (m.thumbnailUrl ? 2 : 0) +
+      (m.description ? 1 : 0);
 
     for (const item of raw) {
       const imdb = (item.imdbId || '').trim().toLowerCase();
+      const imdbKey = imdb ? `${item.category}:${imdb}` : '';
       const tmdb = item.tmdbId || 0;
+      const tmdbKey = tmdb ? `${item.category}:${tmdb}` : '';
       const titleKey = `${item.category}:${normalizeMediaTitleKey(item.title)}`;
 
       let matchIdx: number | undefined;
-      if (imdb && seenImdb.has(imdb)) {
-        matchIdx = seenImdb.get(imdb);
-      } else if (tmdb && seenTmdb.has(tmdb)) {
-        matchIdx = seenTmdb.get(tmdb);
+      if (imdbKey && seenImdb.has(imdbKey)) {
+        matchIdx = seenImdb.get(imdbKey);
+      } else if (tmdbKey && seenTmdb.has(tmdbKey)) {
+        matchIdx = seenTmdb.get(tmdbKey);
       } else if (titleKey && seenTitleCat.has(titleKey)) {
         const candidateIdx = seenTitleCat.get(titleKey)!;
         const existing = result[candidateIdx];
@@ -284,16 +278,16 @@ export default function App() {
       if (matchIdx !== undefined) {
         if (itemRichness(item) > itemRichness(result[matchIdx])) {
           result[matchIdx] = item;
-          if (imdb) seenImdb.set(imdb, matchIdx);
-          if (tmdb) seenTmdb.set(tmdb, matchIdx);
+          if (imdbKey) seenImdb.set(imdbKey, matchIdx);
+          if (tmdbKey) seenTmdb.set(tmdbKey, matchIdx);
         }
         continue;
       }
 
       const idx = result.length;
       result.push(item);
-      if (imdb) seenImdb.set(imdb, idx);
-      if (tmdb) seenTmdb.set(tmdb, idx);
+      if (imdbKey) seenImdb.set(imdbKey, idx);
+      if (tmdbKey) seenTmdb.set(tmdbKey, idx);
       if (titleKey && !seenTitleCat.has(titleKey)) seenTitleCat.set(titleKey, idx);
     }
     return result;
@@ -310,22 +304,27 @@ export default function App() {
   const loadCatalogData = useCallback(async (force = false) => {
     setLoadingCatalog(true);
     setCatalogError(null);
+    const bundled = getBundledCatalogItems();
     try {
       const [mediaList, cats, hpConfig] = await Promise.all([
-        fetchAllMedia(4000, force),
-        fetchCategories(),
-        fetchHomepageConfig(),
+        fetchAllMedia(6000, force).catch(() => [] as MediaItem[]),
+        fetchCategories().catch(() => [] as CategoryItem[]),
+        fetchHomepageConfig().catch(() => ({
+          featuredIds: [],
+          enabledSections: DEFAULT_HOMEPAGE_SECTIONS,
+        })),
       ]);
-      setCatalog(mediaList);
+      setCatalog(mergeCatalogWithFirestore(bundled, mediaList));
       setCategories(cats);
       setHomepageConfig(hpConfig);
       if (isVerifiedAdminEmail(auth.currentUser)) {
-        const sources = await fetchExternalSources();
+        const sources = await fetchExternalSources().catch(() => []);
         setExternalSources(sources);
       } else {
         setExternalSources([]);
       }
     } catch (err) {
+      setCatalog(bundled);
       setCatalogError(
         err instanceof Error ? err.message : 'Unable to load media catalog.'
       );
@@ -389,42 +388,14 @@ export default function App() {
         setJellyfinConfig(null);
         setExternalSources([]);
         setUserEntitlement(null);
+        setAudioQueue([]);
+        setAudioIndex(0);
+        void fetch('/api/player/revoke', { method: 'POST', credentials: 'include' }).catch(() => {});
       }
       void refreshPremiumState();
     });
     return unsub;
   }, [loadUserData, refreshPremiumState]);
-
-  useEffect(() => {
-    if (!authReady || loadingCatalog || !user || !isVerifiedAdminEmail(user)) return;
-    if (universalSeedAttemptedRef.current) return;
-
-    const SEED_CACHE_KEY = 'ait_universal_seed_v5';
-    try {
-      if (
-        localStorage.getItem(SEED_CACHE_KEY) === 'done' &&
-        catalog.length >= REQUESTED_UNIVERSAL_MOVIES.length
-      ) {
-        universalSeedAttemptedRef.current = true;
-        return;
-      }
-    } catch {}
-
-    universalSeedAttemptedRef.current = true;
-    void ensureRequestedUniversalMovies(catalog, user.uid, false)
-      .then((res) => {
-        try {
-          localStorage.setItem(SEED_CACHE_KEY, 'done');
-        } catch {}
-        if (res.added > 0 || res.updated > 0 || res.removedDuplicates > 0) {
-          void loadCatalogData(true);
-        }
-      })
-      .catch((err) => {
-        console.error('Failed to ensure requested universal movies:', err);
-        universalSeedAttemptedRef.current = false;
-      });
-  }, [authReady, loadingCatalog, user, catalog, loadCatalogData]);
 
   useEffect(() => {
     const handlePopState = () => {
@@ -541,6 +512,9 @@ export default function App() {
   };
 
   const handleSignOut = async () => {
+    setAudioQueue([]);
+    setAudioIndex(0);
+    await fetch('/api/player/revoke', { method: 'POST', credentials: 'include' }).catch(() => {});
     await signOut(auth);
     switchTab('home');
   };
@@ -602,6 +576,11 @@ export default function App() {
   );
 
   const handleOpenPlayer = (mediaId: string, episodeId?: string) => {
+    if (!user) {
+      void handleSignIn();
+      navigateTo({ name: 'player', mediaId, episodeId });
+      return;
+    }
     const item = combinedCatalog.find((m) => m.id === mediaId);
     if (item && user) {
       void incrementMediaViewCount(item.id);
@@ -616,6 +595,10 @@ export default function App() {
 
   const handleStartAudioTrack = useCallback(
     (item: MediaItem, startAtSeconds = 0) => {
+      if (!auth.currentUser) {
+        void handleSignIn();
+        return;
+      }
       setAudioStartSeconds(startAtSeconds);
       setAudioQueue((prev) => {
         const existingIdx = prev.findIndex((t) => t.id === item.id && t.title === item.title);
@@ -632,6 +615,10 @@ export default function App() {
   );
 
   const handleAddToQueue = (item: MediaItem) => {
+    if (!user) {
+      void handleSignIn();
+      return;
+    }
     setAudioQueue((prev) => {
       if (prev.some((t) => t.id === item.id)) return prev;
       return [...prev, item];
@@ -887,6 +874,8 @@ export default function App() {
           item={found}
           catalog={combinedCatalog}
           libraryEntry={libraryMap[found.id]}
+          isSignedIn={Boolean(user)}
+          onSignIn={() => void handleSignIn()}
           onBack={navigateBack}
           onPlay={handleOpenPlayer}
           onSelectRelated={(id) => navigateTo({ name: 'detail', mediaId: id })}
@@ -928,6 +917,10 @@ export default function App() {
           initialEpisodeId={view.episodeId}
           libraryEntry={libraryMap[found.id]}
           preferences={profile?.preferences || DEFAULT_PREFERENCES}
+          isSignedIn={Boolean(user)}
+          authReady={authReady}
+          userUid={user?.uid || ''}
+          onSignIn={() => void handleSignIn()}
           onBack={navigateBack}
           onSaveProgress={(item, prog, dur, epId, page) => {
             void handleSaveProgress(item, prog, dur, epId, page);
@@ -1644,6 +1637,9 @@ export default function App() {
           queue={audioQueue}
           currentIndex={audioIndex}
           startAtSeconds={audioStartSeconds}
+          authReady={authReady}
+          userUid={user?.uid || ''}
+          onSignIn={() => void handleSignIn()}
           onChangeIndex={(idx) => setAudioIndex(idx)}
           onRemoveFromQueue={(idx) => {
             setAudioQueue((prev) => {

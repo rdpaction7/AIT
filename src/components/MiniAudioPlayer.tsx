@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ChevronDown,
   ListMusic,
@@ -13,23 +13,30 @@ import {
 } from 'lucide-react';
 import { auth } from '../lib/firebase';
 import { formatDuration } from '../lib/validators';
-import { fetchStreamOnDemand } from '../services/externalStreamStore';
 import type { MediaItem } from '../types';
 
 interface MiniAudioPlayerProps {
   queue: MediaItem[];
   currentIndex: number;
   startAtSeconds?: number;
+  authReady?: boolean;
+  userUid?: string;
+  onSignIn?: () => void;
   onChangeIndex: (index: number) => void;
   onRemoveFromQueue: (index: number) => void;
   onClearQueue: () => void;
   onSaveProgress: (item: MediaItem, currentTime: number, duration: number) => void;
 }
 
+const DEFAULT_PAUSE_TIMEOUT_MS = 30 * 60 * 1000;
+
 export const MiniAudioPlayer: React.FC<MiniAudioPlayerProps> = ({
   queue,
   currentIndex,
   startAtSeconds = 0,
+  authReady = true,
+  userUid = '',
+  onSignIn,
   onChangeIndex,
   onRemoveFromQueue,
   onClearQueue,
@@ -44,93 +51,255 @@ export const MiniAudioPlayer: React.FC<MiniAudioPlayerProps> = ({
   const [showQueue, setShowQueue] = useState(false);
   const [audioError, setAudioError] = useState<string | null>(null);
   const [refreshNonce, setRefreshNonce] = useState(0);
+
   const lastSavedRef = useRef<number>(0);
   const autoRecoveryCountRef = useRef<number>(0);
   const forceRefreshRef = useRef<boolean>(false);
   const resumeAtRef = useRef<number>(0);
 
+  const sessionIdRef = useRef<string>('');
+  const pausedAtRef = useRef<number | null>(null);
+  const pauseTimeoutMsRef = useRef<number>(DEFAULT_PAUSE_TIMEOUT_MS);
+  const sessionExpiredRef = useRef<boolean>(false);
+  const heartbeatIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const pauseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
   const track = queue[currentIndex] || null;
   const directJellyfinUrl =
     track && track.isJellyfin && track.jellyfinStreamUrl ? track.jellyfinStreamUrl : '';
 
+  const clearTimers = useCallback(() => {
+    if (heartbeatIntervalRef.current) {
+      clearInterval(heartbeatIntervalRef.current);
+      heartbeatIntervalRef.current = null;
+    }
+    if (pauseTimerRef.current) {
+      clearTimeout(pauseTimerRef.current);
+      pauseTimerRef.current = null;
+    }
+  }, []);
+
+  const revokeAudioSession = useCallback((sidToRevoke: string, useBeacon = false) => {
+    if (!sidToRevoke) return;
+    if (sessionIdRef.current === sidToRevoke) {
+      sessionIdRef.current = '';
+    }
+    if (useBeacon && typeof navigator !== 'undefined' && navigator.sendBeacon) {
+      try {
+        navigator.sendBeacon(
+          '/api/player/revoke',
+          new Blob([JSON.stringify({ sid: sidToRevoke })], { type: 'text/plain' })
+        );
+        return;
+      } catch {}
+    }
+    void fetch('/api/player/revoke', {
+      method: 'POST',
+      credentials: 'include',
+      keepalive: true,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sid: sidToRevoke }),
+    }).catch(() => {});
+  }, []);
+
+  const expireAudioSession = useCallback(
+    (msg: string) => {
+      sessionExpiredRef.current = true;
+      clearTimers();
+      const sid = sessionIdRef.current;
+      if (sid) revokeAudioSession(sid, false);
+      const a = audioRef.current;
+      if (a) {
+        a.pause();
+        a.removeAttribute('src');
+        a.load();
+      }
+      setPlaying(false);
+      setAudioError(msg);
+    },
+    [clearTimers, revokeAudioSession]
+  );
+
+  // Revoke audio session immediately when tab/window closes
+  useEffect(() => {
+    const onPageHide = () => {
+      if (sessionIdRef.current) {
+        revokeAudioSession(sessionIdRef.current, true);
+      }
+    };
+    window.addEventListener('pagehide', onPageHide);
+    window.addEventListener('beforeunload', onPageHide);
+    return () => {
+      window.removeEventListener('pagehide', onPageHide);
+      window.removeEventListener('beforeunload', onPageHide);
+      clearTimers();
+      if (sessionIdRef.current) {
+        revokeAudioSession(sessionIdRef.current, true);
+      }
+    };
+  }, [clearTimers, revokeAudioSession]);
+
+  // Manage active-only heartbeat & 30-minute pause expiry
+  useEffect(() => {
+    if (directJellyfinUrl || !track) return;
+
+    if (playing && sessionIdRef.current && !sessionExpiredRef.current) {
+      if (
+        pausedAtRef.current !== null &&
+        Date.now() - pausedAtRef.current >= pauseTimeoutMsRef.current
+      ) {
+        expireAudioSession('Paused for 30 minutes — session expired. Tap Play to reload.');
+        return;
+      }
+      pausedAtRef.current = null;
+      if (pauseTimerRef.current) {
+        clearTimeout(pauseTimerRef.current);
+        pauseTimerRef.current = null;
+      }
+
+      const sendBeat = async () => {
+        const sid = sessionIdRef.current;
+        if (!sid || sessionExpiredRef.current) return;
+        try {
+          const r = await fetch('/api/player/heartbeat', {
+            method: 'POST',
+            credentials: 'include',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ sid }),
+          });
+          if (r.status === 410 || r.status === 403) {
+            expireAudioSession('Session expired while paused. Tap Play to reload.');
+          }
+        } catch {}
+      };
+
+      void sendBeat();
+      heartbeatIntervalRef.current = setInterval(() => {
+        void sendBeat();
+      }, 25000);
+    } else {
+      if (heartbeatIntervalRef.current) {
+        clearInterval(heartbeatIntervalRef.current);
+        heartbeatIntervalRef.current = null;
+      }
+      if (sessionIdRef.current && !sessionExpiredRef.current) {
+        if (pausedAtRef.current === null) {
+          pausedAtRef.current = Date.now();
+        }
+        const elapsed = Date.now() - pausedAtRef.current;
+        const remaining = Math.max(0, pauseTimeoutMsRef.current - elapsed);
+        if (pauseTimerRef.current) clearTimeout(pauseTimerRef.current);
+        pauseTimerRef.current = setTimeout(() => {
+          expireAudioSession('Paused for 30 minutes — session expired.');
+        }, remaining);
+      }
+    }
+
+    return () => {
+      if (heartbeatIntervalRef.current) {
+        clearInterval(heartbeatIntervalRef.current);
+        heartbeatIntervalRef.current = null;
+      }
+    };
+  }, [playing, directJellyfinUrl, track?.id, expireAudioSession]);
+
   useEffect(() => {
     setAudioError(null);
+    sessionExpiredRef.current = false;
+    pausedAtRef.current = null;
+    clearTimers();
+    if (sessionIdRef.current) {
+      revokeAudioSession(sessionIdRef.current, false);
+    }
+
     if (!track || !audioRef.current) return;
     const audio = audioRef.current;
+
+    if (!authReady) return;
+    if (!userUid || !auth.currentUser) {
+      audio.pause();
+      audio.removeAttribute('src');
+      audio.load();
+      setPlaying(false);
+      setAudioError('Sign in required to play audio.');
+      return;
+    }
+
     let cancelled = false;
 
     const loadAudio = async () => {
       let resolvedUrl = directJellyfinUrl;
-      let activeRef = track.streamRef;
-      let token = '';
-      if (!resolvedUrl && auth.currentUser) {
-        try {
-          token = await auth.currentUser.getIdToken();
-        } catch {
-          token = '';
-        }
-      }
-      let directFallbackUrl = '';
-      if (!resolvedUrl && track.sourceType !== 'embed') {
-        const onDemand = await fetchStreamOnDemand(track.id, undefined, token);
-        if (onDemand?.streamUrl) directFallbackUrl = onDemand.streamUrl;
-        if (onDemand?.streamRef) {
-          activeRef = onDemand.streamRef;
-        }
-      }
-      if (!resolvedUrl && !activeRef && !directFallbackUrl && !track.id) {
-        if (!cancelled) {
-          setAudioError('No extracted stream link found for this audio track yet.');
-        }
-        return;
-      }
-      if (!resolvedUrl && (activeRef || track.id)) {
-        const probeParams = new URLSearchParams({
-          mediaId: track.id,
-          category: track.category,
-        });
-        if (activeRef) probeParams.set('ref', activeRef);
-        if (forceRefreshRef.current) {
-          probeParams.set('refresh', '1');
-          forceRefreshRef.current = false;
-        }
-        const headers: Record<string, string> = {};
-        if (token) headers.Authorization = `Bearer ${token}`;
 
-        const probeRes = await fetch(`/api/stream/probe?${probeParams.toString()}`, { headers });
-        const probeData = (await probeRes.json().catch(() => null)) as {
+      if (!resolvedUrl) {
+        let token = '';
+        if (auth.currentUser) {
+          try {
+            token = await auth.currentUser.getIdToken();
+          } catch {
+            token = '';
+          }
+        }
+        if (cancelled) return;
+        if (!token) {
+          setAudioError('Sign in required to play audio.');
+          return;
+        }
+
+        const headers: Record<string, string> = {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        };
+
+        const sessionRes = await fetch('/api/player/session', {
+          method: 'POST',
+          credentials: 'include',
+          headers,
+          body: JSON.stringify({
+            mediaId: track.id,
+            category: track.category,
+            tmdbId: track.tmdbId ?? null,
+            tmdbMediaType: track.tmdbMediaType || '',
+            streamRef: track.streamRef || undefined,
+            forceRefresh: forceRefreshRef.current,
+          }),
+        });
+        forceRefreshRef.current = false;
+
+        const sessionData = (await sessionRes.json().catch(() => null)) as {
           status?: string;
-          streamRef?: string;
-          playbackTicket?: string;
+          sessionId?: string;
+          streamUrl?: string;
+          pauseTimeoutSeconds?: number;
+          errorCode?: string;
           error?: string;
           message?: string;
         } | null;
 
-        if (!probeData) {
-          if (probeRes.status === 404 && directFallbackUrl && !/nap\.sleepy\.lat/i.test(directFallbackUrl)) {
-            resolvedUrl = directFallbackUrl;
-          } else {
-            if (!cancelled) {
-              setAudioError(`Streaming proxy returned HTTP ${probeRes.status}.`);
-            }
-            return;
-          }
-        } else if (!probeRes.ok || probeData.status === 'error' || !probeData.playbackTicket) {
-          if (!cancelled) {
-            setAudioError(probeData.message || probeData.error || 'Audio source unavailable.');
+        if (cancelled) {
+          if (sessionData?.sessionId) {
+            revokeAudioSession(sessionData.sessionId, false);
           }
           return;
-        } else {
-          const finalRef = probeData.streamRef || activeRef || '';
-          const playParams = new URLSearchParams({
-            ref: finalRef,
-            mediaId: track.id,
-            category: track.category,
-            pt: probeData.playbackTicket,
-          });
-          if (token) playParams.set('token', token);
-          resolvedUrl = `/api/stream/play?${playParams.toString()}`;
         }
+
+        if (sessionRes.status === 401 || sessionData?.errorCode === 'AUTH_REQUIRED') {
+          setAudioError('Sign in required to play audio.');
+          return;
+        }
+
+        if (!sessionData || !sessionRes.ok || sessionData.status !== 'ready' || !sessionData.streamUrl) {
+          setAudioError(
+            sessionData?.message ||
+              sessionData?.error ||
+              `Audio source unavailable (HTTP ${sessionRes.status}).`
+          );
+          return;
+        }
+
+        sessionIdRef.current = sessionData.sessionId || '';
+        pauseTimeoutMsRef.current =
+          (sessionData.pauseTimeoutSeconds || 1800) * 1000;
+        resolvedUrl = sessionData.streamUrl;
       }
 
       if (cancelled || !resolvedUrl) return;
@@ -154,6 +323,10 @@ export const MiniAudioPlayer: React.FC<MiniAudioPlayerProps> = ({
         artwork: track.thumbnailUrl ? [{ src: track.thumbnailUrl }] : [],
       });
       navigator.mediaSession.setActionHandler('play', () => {
+        if (sessionExpiredRef.current) {
+          setRefreshNonce((n) => n + 1);
+          return;
+        }
         void audio.play();
         setPlaying(true);
       });
@@ -171,14 +344,36 @@ export const MiniAudioPlayer: React.FC<MiniAudioPlayerProps> = ({
 
     return () => {
       cancelled = true;
+      if (sessionIdRef.current) {
+        revokeAudioSession(sessionIdRef.current, false);
+      }
     };
-  }, [track?.id, track?.streamRef, directJellyfinUrl, refreshNonce]);
+  }, [
+    track?.id,
+    track?.streamRef,
+    directJellyfinUrl,
+    refreshNonce,
+    authReady,
+    userUid,
+    clearTimers,
+    revokeAudioSession,
+  ]);
 
   if (!track) return null;
 
   const handleToggle = () => {
     const audio = audioRef.current;
     if (!audio) return;
+
+    if (
+      sessionExpiredRef.current ||
+      (pausedAtRef.current !== null && Date.now() - pausedAtRef.current >= pauseTimeoutMsRef.current)
+    ) {
+      resumeAtRef.current = currentTime;
+      setRefreshNonce((n) => n + 1);
+      return;
+    }
+
     if (audio.paused) {
       void audio
         .play()
@@ -211,6 +406,10 @@ export const MiniAudioPlayer: React.FC<MiniAudioPlayerProps> = ({
         }}
         onPlaying={() => {
           autoRecoveryCountRef.current = 0;
+          setPlaying(true);
+        }}
+        onPause={() => {
+          setPlaying(false);
         }}
         onTimeUpdate={() => {
           const a = audioRef.current;
@@ -234,11 +433,19 @@ export const MiniAudioPlayer: React.FC<MiniAudioPlayerProps> = ({
         }}
         onError={() => {
           setPlaying(false);
-          if (!directJellyfinUrl && track.streamRef && autoRecoveryCountRef.current < 2) {
+          const pausedExpired =
+            sessionExpiredRef.current ||
+            (pausedAtRef.current !== null &&
+              Date.now() - pausedAtRef.current >= pauseTimeoutMsRef.current);
+          if (pausedExpired) {
+            expireAudioSession('Paused for 30 minutes — session expired. Tap Play to reload.');
+            return;
+          }
+          if (!directJellyfinUrl && autoRecoveryCountRef.current < 2) {
             autoRecoveryCountRef.current += 1;
             resumeAtRef.current = audioRef.current?.currentTime || 0;
             forceRefreshRef.current = true;
-            setAudioError('Refreshing expired stream...');
+            setAudioError('Refreshing stream session...');
             setRefreshNonce((n) => n + 1);
             return;
           }
@@ -321,8 +528,19 @@ export const MiniAudioPlayer: React.FC<MiniAudioPlayerProps> = ({
       <div className="px-4 py-2.5 flex items-center justify-between gap-3">
         <div className="min-w-0 flex-1">
           <div className="text-sm font-medium text-white truncate">{track.title}</div>
-          <div className="text-xs text-neutral-500 truncate font-mono-tabular">
-            {audioError || `${formatDuration(currentTime) || '0:00'} / ${formatDuration(duration) || '0:00'}`}
+          <div className="flex items-center gap-2 text-xs text-neutral-500 truncate font-mono-tabular">
+            <span className="truncate">
+              {audioError || `${formatDuration(currentTime) || '0:00'} / ${formatDuration(duration) || '0:00'}`}
+            </span>
+            {!userUid && onSignIn && (
+              <button
+                type="button"
+                onClick={onSignIn}
+                className="text-white underline hover:text-neutral-200 shrink-0 font-sans"
+              >
+                Sign in
+              </button>
+            )}
           </div>
         </div>
 
@@ -400,7 +618,10 @@ export const MiniAudioPlayer: React.FC<MiniAudioPlayerProps> = ({
 
           <button
             type="button"
-            onClick={onClearQueue}
+            onClick={() => {
+              if (sessionIdRef.current) revokeAudioSession(sessionIdRef.current, false);
+              onClearQueue();
+            }}
             className="min-w-[36px] min-h-[36px] rounded-full flex items-center justify-center text-neutral-400 hover:text-white"
             aria-label="Close audio player"
           >

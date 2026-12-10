@@ -42,7 +42,7 @@ export function parseImdbInput(raw: string): {
     return { imdbId: match[1].toLowerCase() };
   }
 
-  // Check if raw is a sleepy or other universal URL with title slug:
+  // Check if raw is a web URL containing a title slug:
   try {
     const u = new URL(clean);
     const slugMatch = u.pathname.match(/\/(?:m|s|tv)\/([a-z0-9-]+?)(?:-\d{1,10})?(?:\/|$)/i);
@@ -53,6 +53,70 @@ export function parseImdbInput(raw: string): {
   } catch {}
 
   return { title: clean };
+}
+
+export interface TmdbAutoMagicResponse {
+  tmdbId: number;
+  tmdbMediaType: 'movie' | 'tv';
+  imdbId: string | null;
+  title: string;
+  description: string;
+  releaseYear: number | null;
+  posterUrl: string;
+  durationSeconds: number | null;
+  authorOrCreator: string;
+  genres: string[];
+  category: 'movie' | 'tv_show' | 'anime';
+  totalSeasons: number;
+  totalEpisodes?: number | null;
+  seasons: Array<{ seasonNumber: number; name: string; episodeCount: number }>;
+  matchedFromCatalog?: boolean;
+}
+
+export async function lookupTmdbAutoMagicAdmin(
+  input: string,
+  category: 'auto' | 'movie' | 'tv_show' | 'anime' = 'auto'
+): Promise<TmdbAutoMagicResponse> {
+  const headers = await getAdminAuthHeaders();
+  const res = await fetchWith429Retry('/api/admin/tmdb-lookup', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ input: input.trim(), category }),
+  });
+
+  const data = await safeParseJsonResponse<TmdbAutoMagicResponse & { error?: string }>(
+    res,
+    'TMDB Auto-Magic lookup failed.'
+  );
+  if (!res.ok) {
+    throw new Error(data.error || 'TMDB Auto-Magic lookup failed.');
+  }
+  return data;
+}
+
+export async function fetchSeasonEpisodesPublic(params: {
+  tmdbId: number;
+  category: string;
+  mediaType?: 'movie' | 'tv';
+  season?: number;
+  imdbId?: string | null;
+}): Promise<import('../types').SeasonEpisodesResponse> {
+  const qs = new URLSearchParams({
+    tmdbId: String(params.tmdbId),
+    category: params.category,
+    mediaType: params.mediaType || (params.category === 'movie' ? 'movie' : 'tv'),
+    season: String(Math.max(1, params.season || 1)),
+  });
+  if (params.imdbId) qs.set('imdbId', params.imdbId);
+
+  const res = await fetchWith429Retry(`/api/tmdb/seasons?${qs.toString()}`);
+  const data = await safeParseJsonResponse<
+    import('../types').SeasonEpisodesResponse & { error?: string }
+  >(res, 'Unable to load seasons and episodes.');
+  if (!res.ok) {
+    throw new Error(data.error || 'Unable to load seasons and episodes.');
+  }
+  return data;
 }
 
 /**

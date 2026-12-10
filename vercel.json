@@ -5,7 +5,7 @@
   "functions": {
     "api/index.ts": {
       "maxDuration": 30,
-      "includeFiles": "{src/data/popularCatalog3000.json,firebase-applet-config.json}"
+      "includeFiles": "{src/data/popularCatalog5000.json,firebase-applet-config.json}"
     }
   },
   "rewrites": [

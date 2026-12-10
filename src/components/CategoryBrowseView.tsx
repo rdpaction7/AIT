@@ -101,10 +101,13 @@ export const CategoryBrowseView: React.FC<CategoryBrowseViewProps> = ({
       return;
     }
 
-    const supportsMovieIndex =
-      effectiveQueryCategory === 'movie' || effectiveQueryCategory === 'videos';
+    const supportsCatalogApi =
+      effectiveQueryCategory === 'movie' ||
+      effectiveQueryCategory === 'tv_show' ||
+      effectiveQueryCategory === 'anime' ||
+      effectiveQueryCategory === 'videos';
 
-    if (!supportsMovieIndex && !q) {
+    if (!supportsCatalogApi && !q) {
       setRemoteFilterItems([]);
       return;
     }
@@ -114,11 +117,12 @@ export const CategoryBrowseView: React.FC<CategoryBrowseViewProps> = ({
     const timer = window.setTimeout(async () => {
       try {
         const tasks: Promise<MediaItem[]>[] = [];
-        if (supportsMovieIndex) {
+        if (supportsCatalogApi) {
           const params = new URLSearchParams();
           if (q) params.set('q', q);
+          params.set('category', effectiveQueryCategory);
           if (hasGenre) params.set('genre', selectedGenre);
-          params.set('limit', '60');
+          params.set('limit', '80');
           tasks.push(
             fetch(`/api/catalog/search?${params.toString()}`)
               .then((r) => (r.ok ? (r.json() as Promise<{ items?: MediaItem[] }>) : { items: [] }))
@@ -185,7 +189,7 @@ export const CategoryBrowseView: React.FC<CategoryBrowseViewProps> = ({
   const baseItems = useMemo(() => {
     const merged: MediaItem[] = [];
     const seenIds = new Set<string>();
-    const seenTmdb = new Set<number>();
+    const seenTmdb = new Set<string>();
 
     const pushIfNew = (item: MediaItem) => {
       if (category === 'videos') {
@@ -197,9 +201,10 @@ export const CategoryBrowseView: React.FC<CategoryBrowseViewProps> = ({
         return;
       }
       if (seenIds.has(item.id)) return;
-      if (item.tmdbId && seenTmdb.has(item.tmdbId)) return;
+      const tmdbKey = item.tmdbId ? `${item.category}:${item.tmdbId}` : '';
+      if (tmdbKey && seenTmdb.has(tmdbKey)) return;
       seenIds.add(item.id);
-      if (item.tmdbId) seenTmdb.add(item.tmdbId);
+      if (tmdbKey) seenTmdb.add(tmdbKey);
       merged.push(item);
     };
 
