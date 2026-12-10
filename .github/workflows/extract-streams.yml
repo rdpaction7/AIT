@@ -14,14 +14,16 @@ on:
         default: '200'
         type: string
       priority:
-        description: Extraction priority order
+        description: Order priority (catalog_order, newest_to_oldest, oldest_to_newest; temporary_to_permanent and permanent_to_temporary verify streams only)
         required: true
-        default: newest_releases
+        default: catalog_order
         type: choice
         options:
-          - newest_releases
-          - newly_added_reverse
           - catalog_order
+          - newest_to_oldest
+          - oldest_to_newest
+          - temporary_to_permanent
+          - permanent_to_temporary
       verify_only:
         description: Only check existing extracted URLs and remove expired ones (no browser extraction)
         required: false

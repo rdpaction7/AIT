@@ -8,12 +8,23 @@ const __dirname = path.dirname(__filename);
 const ROOT_DIR = path.resolve(__dirname, '..');
 const CATALOG_PATH = path.resolve(ROOT_DIR, 'src/data/popularCatalog3000.json');
 
-const BATCH_SIZE = Math.max(0, Number.parseInt(process.env.BATCH_SIZE || '25', 10) || 25);
-const CHECK_EXISTING_LIMIT = Math.max(
-  0,
-  Number.parseInt(process.env.CHECK_EXISTING_LIMIT || '200', 10) || 200
-);
-const PRIORITY = (process.env.PRIORITY || 'newest_releases').trim();
+const BATCH_SIZE =
+  process.env.BATCH_SIZE !== undefined
+    ? Math.max(0, Number.parseInt(process.env.BATCH_SIZE, 10) || 0)
+    : 25;
+const CHECK_EXISTING_LIMIT =
+  process.env.CHECK_EXISTING_LIMIT !== undefined
+    ? Math.max(0, Number.parseInt(process.env.CHECK_EXISTING_LIMIT, 10) || 0)
+    : 200;
+const RAW_PRIORITY = (process.env.PRIORITY || 'catalog_order').trim().toLowerCase();
+const PRIORITY =
+  RAW_PRIORITY === 'newest_releases' ? 'newest_to_oldest' : RAW_PRIORITY;
+
+// Temporary/permanent modes are strictly for verification (no browser extraction)
+const IS_PERMANENCE_CHECK =
+  PRIORITY === 'temporary_to_permanent' || PRIORITY === 'permanent_to_temporary';
+const VERIFY_ONLY =
+  String(process.env.VERIFY_ONLY || 'false').toLowerCase() === 'true' || IS_PERMANENCE_CHECK;
 const MAX_RUN_MINUTES = Math.max(
   5,
   Number.parseInt(process.env.MAX_RUN_MINUTES || '40', 10) || 40
@@ -22,7 +33,47 @@ const RETRY_FAILED_HOURS = Math.max(
   1,
   Number.parseInt(process.env.RETRY_FAILED_HOURS || '72', 10) || 72
 );
-const VERIFY_ONLY = String(process.env.VERIFY_ONLY || 'false').toLowerCase() === 'true';
+
+function getStreamPermanenceScore(url) {
+  if (!url) return 0;
+  const lower = String(url).toLowerCase();
+  let score = 0;
+
+  // High permanent indicators (stable CDNs and clean master playlists without expiring tokens):
+  if (
+    lower.includes('cookiebakers') ||
+    lower.includes('finepulfe') ||
+    lower.includes('aoneroom') ||
+    lower.includes('macdn')
+  ) {
+    score += 150;
+  }
+  if (!lower.includes('?') && (lower.endsWith('.m3u8') || lower.endsWith('.mp4') || lower.endsWith('.mkv'))) {
+    score += 50;
+  }
+
+  // Temporary / token / expiring session indicators (e.g. long signed URLs):
+  if (/[?&](sign|sig|token|expires|exp|auth|key\d+|t)=\w+/i.test(lower)) {
+    score -= 100;
+  }
+  if (lower.includes('shegu.net') || lower.includes('doze.sleepy.lat')) {
+    score -= 100;
+  }
+  if (lower.length > 120) {
+    score -= Math.min(100, Math.floor((lower.length - 120) / 2));
+  }
+
+  return score;
+}
+
+function getWebsiteUploadOrder(movie, index) {
+  // If explicitly tagged with an upload or addition timestamp, use it
+  if (typeof movie.uploadedAt === 'number') return movie.uploadedAt;
+  if (typeof movie.addedAt === 'number') return movie.addedAt;
+  if (typeof movie.createdAt === 'number') return movie.createdAt;
+  // Position in the catalog corresponds to upload sequence to the website (higher index = more recently uploaded)
+  return index;
+}
 
 const BROWSER_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -768,15 +819,63 @@ async function main() {
   const maxRunMs = MAX_RUN_MINUTES * 60 * 1000;
   const catalog = JSON.parse(fs.readFileSync(CATALOG_PATH, 'utf8'));
 
+  if (IS_PERMANENCE_CHECK) {
+    console.log(
+      `[MODE] Priority '${PRIORITY}' active: verifying existing streams only (extraction disabled for permanence checks).`
+    );
+  } else {
+    console.log(`[MODE] Priority '${PRIORITY}' active. Verify only: ${VERIFY_ONLY}`);
+  }
+
   // 1. Check existing extracted URLs to detect expired/broken links
+  const sortStreamsForVerification = (a, b) => {
+    const aChecked = a.movie.verifiedAt || a.movie.extractedAt || 0;
+    const bChecked = b.movie.verifiedAt || b.movie.extractedAt || 0;
+
+    if (PRIORITY === 'temporary_to_permanent') {
+      // Check temporary / short-lived (long signed query token) streams first, permanent last
+      const diff =
+        getStreamPermanenceScore(a.movie.mediaUrl) -
+        getStreamPermanenceScore(b.movie.mediaUrl);
+      if (diff !== 0) return diff;
+      const lenDiff = (b.movie.mediaUrl?.length || 0) - (a.movie.mediaUrl?.length || 0);
+      return lenDiff !== 0 ? lenDiff : aChecked - bChecked;
+    }
+
+    if (PRIORITY === 'permanent_to_temporary') {
+      // Check permanent (cookiebakers / direct / master) streams first, temporary last
+      const diff =
+        getStreamPermanenceScore(b.movie.mediaUrl) -
+        getStreamPermanenceScore(a.movie.mediaUrl);
+      if (diff !== 0) return diff;
+      const lenDiff = (a.movie.mediaUrl?.length || 0) - (b.movie.mediaUrl?.length || 0);
+      return lenDiff !== 0 ? lenDiff : aChecked - bChecked;
+    }
+
+    if (PRIORITY === 'newest_to_oldest') {
+      // Newest upload to website first
+      const uploadDiff =
+        getWebsiteUploadOrder(b.movie, b.index) -
+        getWebsiteUploadOrder(a.movie, a.index);
+      return uploadDiff !== 0 ? uploadDiff : aChecked - bChecked;
+    }
+
+    if (PRIORITY === 'oldest_to_newest') {
+      // Oldest upload to website first
+      const uploadDiff =
+        getWebsiteUploadOrder(a.movie, a.index) -
+        getWebsiteUploadOrder(b.movie, b.index);
+      return uploadDiff !== 0 ? uploadDiff : aChecked - bChecked;
+    }
+
+    // Default 'catalog_order'
+    return a.index - b.index;
+  };
+
   const withStreams = catalog
     .map((movie, index) => ({ movie, index }))
     .filter(({ movie }) => Boolean(movie.mediaUrl && movie.mediaUrl.trim()))
-    .sort((a, b) => {
-      const aChecked = a.movie.verifiedAt || a.movie.extractedAt || 0;
-      const bChecked = b.movie.verifiedAt || b.movie.extractedAt || 0;
-      return aChecked - bChecked;
-    });
+    .sort(sortStreamsForVerification);
 
   const toVerify = CHECK_EXISTING_LIMIT > 0 ? withStreams.slice(0, CHECK_EXISTING_LIMIT) : [];
   let checkedCount = 0;
@@ -822,15 +921,24 @@ async function main() {
     const retryCutoffMs = Date.now() - RETRY_FAILED_HOURS * 60 * 60 * 1000;
 
     const sortByPriority = (a, b) => {
-      if (PRIORITY === 'newly_added_reverse') {
-        return b.index - a.index;
-      }
       if (PRIORITY === 'catalog_order') {
         return a.index - b.index;
       }
-      // Default 'newest_releases': newest releaseYear first, then newly added index
-      const yearDiff = (b.movie.releaseYear || 0) - (a.movie.releaseYear || 0);
-      return yearDiff !== 0 ? yearDiff : b.index - a.index;
+      if (PRIORITY === 'oldest_to_newest') {
+        // Oldest upload to website first
+        const uploadDiff =
+          getWebsiteUploadOrder(a.movie, a.index) -
+          getWebsiteUploadOrder(b.movie, b.index);
+        return uploadDiff !== 0 ? uploadDiff : a.index - b.index;
+      }
+      if (PRIORITY === 'newly_added_reverse') {
+        return b.index - a.index;
+      }
+      // Default: 'newest_to_oldest' (newest upload to website first)
+      const uploadDiff =
+        getWebsiteUploadOrder(b.movie, b.index) -
+        getWebsiteUploadOrder(a.movie, a.index);
+      return uploadDiff !== 0 ? uploadDiff : b.index - a.index;
     };
 
     const expiredQueue = Array.from(expiredIndices)
