@@ -147,15 +147,68 @@ export async function sealSourcesBatchOnServer(
   return data.results || {};
 }
 
+// --- Client-Side Lightweight Catalog Cache (localStorage + in-memory with TTL) ---
+const CATALOG_CACHE_KEY = 'ait_catalog_metadata_cache_v2';
+const CATALOG_CACHE_TTL_MS = 15 * 60 * 1000; // 15 minutes TTL
+
+let inMemoryCatalogCache: MediaItem[] | null = null;
+let inMemoryCatalogCacheAt = 0;
+
+export function getCachedCatalogMetadata(): MediaItem[] | null {
+  const now = Date.now();
+  if (inMemoryCatalogCache && now - inMemoryCatalogCacheAt < CATALOG_CACHE_TTL_MS) {
+    return inMemoryCatalogCache;
+  }
+  try {
+    const raw = localStorage.getItem(CATALOG_CACHE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as { cachedAt: number; items: MediaItem[] };
+      if (parsed && Array.isArray(parsed.items) && now - parsed.cachedAt < CATALOG_CACHE_TTL_MS) {
+        inMemoryCatalogCache = parsed.items;
+        inMemoryCatalogCacheAt = parsed.cachedAt;
+        return parsed.items;
+      }
+    }
+  } catch {}
+  return inMemoryCatalogCache || null;
+}
+
+export function setCachedCatalogMetadata(items: MediaItem[]): void {
+  const now = Date.now();
+  inMemoryCatalogCache = items;
+  inMemoryCatalogCacheAt = now;
+  try {
+    localStorage.setItem(CATALOG_CACHE_KEY, JSON.stringify({ cachedAt: now, items }));
+  } catch {}
+}
+
+export function invalidateCatalogMetadataCache(): void {
+  inMemoryCatalogCache = null;
+  inMemoryCatalogCacheAt = 0;
+  try {
+    localStorage.removeItem(CATALOG_CACHE_KEY);
+  } catch {}
+}
+
 // --- Media Catalog ---
 
-export async function fetchAllMedia(maxItems = 4000): Promise<MediaItem[]> {
+export async function fetchAllMedia(maxItems = 4000, force = false): Promise<MediaItem[]> {
+  if (!force) {
+    const cached = getCachedCatalogMetadata();
+    if (cached && cached.length > 0) {
+      return cached;
+    }
+  }
   const path = 'media';
   try {
     const q = query(collection(db, path), orderBy('createdAt', 'desc'), limit(maxItems));
     const snap = await getDocs(q);
-    return snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<MediaItem, 'id'>) }));
+    const items = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<MediaItem, 'id'>) }));
+    setCachedCatalogMetadata(items);
+    return items;
   } catch (error) {
+    const fallback = getCachedCatalogMetadata();
+    if (fallback && fallback.length > 0) return fallback;
     handleFirestoreError(error, OperationType.LIST, path);
   }
 }
@@ -165,12 +218,20 @@ export function subscribeToCatalog(
   onError: (error: Error) => void,
   maxItems = 4000
 ): () => void {
+  // Immediately emit cached metadata to avoid blank screen or waiting
+  const cached = getCachedCatalogMetadata();
+  if (cached && cached.length > 0) {
+    onData(cached);
+  }
+
   const path = 'media';
   const q = query(collection(db, path), orderBy('createdAt', 'desc'), limit(maxItems));
   return onSnapshot(
     q,
     (snap) => {
-      onData(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<MediaItem, 'id'>) })));
+      const items = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<MediaItem, 'id'>) }));
+      setCachedCatalogMetadata(items);
+      onData(items);
     },
     (err) => {
       onError(err instanceof Error ? err : new Error('Unable to load media catalog.'));
@@ -539,6 +600,7 @@ export async function saveMediaItem(
         updatedAt: serverTimestamp(),
       });
     }
+    invalidateCatalogMetadataCache();
     return mediaId;
   } catch (error) {
     handleFirestoreError(error, isNew ? OperationType.CREATE : OperationType.UPDATE, path);
@@ -682,6 +744,9 @@ export async function batchSaveMediaItems(
     }
   }
 
+  if (savedCount > 0) {
+    invalidateCatalogMetadataCache();
+  }
   return savedCount;
 }
 
@@ -695,6 +760,7 @@ export async function deleteMediaItem(mediaId: string): Promise<void> {
     }
     await deleteDoc(doc(db, 'media_sources', mediaId)).catch(() => {});
     await deleteDoc(doc(db, 'media', mediaId));
+    invalidateCatalogMetadataCache();
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
   }

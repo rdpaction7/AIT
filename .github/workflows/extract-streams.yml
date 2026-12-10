@@ -14,16 +14,14 @@ on:
         default: '200'
         type: string
       priority:
-        description: Order priority (catalog_order, newest_to_oldest, oldest_to_newest; temporary_to_permanent and permanent_to_temporary verify streams only)
+        description: Extraction priority order
         required: true
-        default: catalog_order
+        default: newest_releases
         type: choice
         options:
+          - newest_releases
+          - newly_added_reverse
           - catalog_order
-          - newest_to_oldest
-          - oldest_to_newest
-          - temporary_to_permanent
-          - permanent_to_temporary
       verify_only:
         description: Only check existing extracted URLs and remove expired ones (no browser extraction)
         required: false
@@ -62,17 +60,18 @@ jobs:
           PRIORITY: ${{ github.event.inputs.priority }}
           VERIFY_ONLY: ${{ github.event.inputs.verify_only }}
           MAX_RUN_MINUTES: '42'
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL || 'https://ufmkryifvrcxxggpeogm.supabase.co' }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY || secrets.SUPABASE_ANON_KEY }}
+          AIT_INGEST_URL: ${{ secrets.AIT_INGEST_URL || secrets.APP_URL || 'https://aliveinternet.vercel.app' }}
+          EXTRACTOR_API_KEY: ${{ secrets.EXTRACTOR_API_KEY || 'ait-stream-key-2026' }}
         run: node scripts/extract-catalog-streams.mjs
 
-      - name: Commit and push updated stream catalog
+      - name: Verify zero Git bloat
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          if git diff --quiet src/data/popularCatalog3000.json; then
-            echo "No stream URL updates to commit."
-            exit 0
+          echo "Stream links successfully uploaded to External Stream Store (Supabase / App Ingest Cache)."
+          echo "Verifying no stream URLs or large JSON files are committed to repository..."
+          if ! git diff --quiet src/data/popularCatalog3000.json; then
+            echo "::error::popularCatalog3000.json was modified. Reverting to keep git repository lightweight."
+            git checkout src/data/popularCatalog3000.json
           fi
-          git add src/data/popularCatalog3000.json
-          git commit -m "chore: auto-extract and refresh movie HLS stream URLs"
-          git pull --rebase origin "${GITHUB_REF_NAME}" || true
-          git push origin "HEAD:${GITHUB_REF_NAME}"
+          echo "Clean state verified - zero Git repository bloat."

@@ -1164,6 +1164,123 @@ async function startServer() {
       },
     ],
   ]);
+  const itemStreamCache = new Map<string, { streamUrl: string; universalUrl?: string; updatedAt: number }>();
+  const itemUniversalUrlMap = new Map<string, string>();
+  const STREAM_CACHE_FILE = path.resolve(__dirname, 'universal_streams.json');
+
+  function loadStreamCacheFromDisk(): void {
+    try {
+      if (!fs.existsSync(STREAM_CACHE_FILE)) return;
+      const raw = fs.readFileSync(STREAM_CACHE_FILE, 'utf8');
+      const data = JSON.parse(raw) as Record<string, unknown>;
+      if (typeof data !== 'object' || data === null) return;
+      for (const [key, val] of Object.entries(data)) {
+        if (typeof val === 'string' && val.trim()) {
+          if (key.startsWith('http://') || key.startsWith('https://')) {
+            universalStreamCache.set(key, { streamUrl: val.trim(), updatedAt: Date.now() });
+          } else {
+            itemStreamCache.set(key, { streamUrl: val.trim(), updatedAt: Date.now() });
+          }
+        } else if (typeof val === 'object' && val !== null) {
+          const obj = val as Record<string, unknown>;
+          const sUrl = typeof obj.streamUrl === 'string' ? obj.streamUrl.trim() : '';
+          const uUrl = typeof obj.universalUrl === 'string' ? obj.universalUrl.trim() : '';
+          const upd = Number(obj.updatedAt) || Date.now();
+          if (sUrl) {
+            if (key.startsWith('http://') || key.startsWith('https://')) {
+              universalStreamCache.set(key, { streamUrl: sUrl, updatedAt: upd });
+            } else {
+              itemStreamCache.set(key, { streamUrl: sUrl, universalUrl: uUrl || undefined, updatedAt: upd });
+              if (uUrl) {
+                universalStreamCache.set(uUrl, { streamUrl: sUrl, updatedAt: upd });
+              }
+            }
+          }
+        }
+      }
+      console.log(
+        `[ExternalStreamStore] Loaded ${itemStreamCache.size} item stream(s) and ${universalStreamCache.size} universal URL stream(s).`
+      );
+    } catch (err) {
+      console.warn('[ExternalStreamStore] Could not read stream cache file:', err);
+    }
+  }
+
+  function persistStreamCacheToDisk(): void {
+    try {
+      const data: Record<string, { streamUrl: string; universalUrl?: string; updatedAt: number }> = {};
+      for (const [key, val] of universalStreamCache.entries()) {
+        if (val?.streamUrl) {
+          data[key] = { streamUrl: val.streamUrl, updatedAt: val.updatedAt };
+        }
+      }
+      for (const [key, val] of itemStreamCache.entries()) {
+        if (val?.streamUrl) {
+          data[key] = {
+            streamUrl: val.streamUrl,
+            ...(val.universalUrl ? { universalUrl: val.universalUrl } : {}),
+            updatedAt: val.updatedAt,
+          };
+        }
+      }
+      fs.writeFileSync(STREAM_CACHE_FILE, JSON.stringify(data, null, 2), 'utf8');
+    } catch (err) {
+      console.warn('[ExternalStreamStore] Failed persisting stream cache file:', err);
+    }
+  }
+
+  loadStreamCacheFromDisk();
+
+  async function lookupStreamInSupabase(
+    itemId: string,
+    universalUrl?: string
+  ): Promise<{ streamUrl: string; universalUrl?: string } | null> {
+    const sbUrl = (
+      process.env.SUPABASE_URL ||
+      process.env.VITE_SUPABASE_URL ||
+      'https://ufmkryifvrcxxggpeogm.supabase.co'
+    ).replace(/\/+$/, '');
+    const sbKey =
+      process.env.SUPABASE_SERVICE_ROLE_KEY ||
+      process.env.SUPABASE_ANON_KEY ||
+      process.env.VITE_SUPABASE_ANON_KEY ||
+      'sb_publishable_-GqYOLrNTMcHJ8MH4CKmGQ_Zr7RpYtw';
+    const sbTable = process.env.SUPABASE_TABLE || 'streams';
+    if (!sbUrl || sbUrl.includes('xyzcompany') || !sbKey) return null;
+
+    const orFilters: string[] = [];
+    if (itemId) orFilters.push(`id.eq.${encodeURIComponent(itemId)}`);
+    if (universalUrl) orFilters.push(`universal_url.eq.${encodeURIComponent(universalUrl)}`);
+    if (orFilters.length === 0) return null;
+
+    try {
+      const res = await fetch(
+        `${sbUrl}/rest/v1/${sbTable}?or=(${orFilters.join(',')})&select=id,stream_url,universal_url,updated_at&limit=1`,
+        {
+          headers: {
+            apikey: sbKey,
+            Authorization: `Bearer ${sbKey}`,
+            Accept: 'application/json',
+          },
+          signal: AbortSignal.timeout(4500),
+        }
+      );
+      if (!res.ok) return null;
+      const rows = (await res.json()) as Array<{
+        id?: string;
+        stream_url?: string;
+        universal_url?: string;
+      }>;
+      if (Array.isArray(rows) && rows.length > 0 && rows[0]?.stream_url) {
+        return {
+          streamUrl: rows[0].stream_url.trim(),
+          universalUrl: rows[0].universal_url?.trim() || universalUrl,
+        };
+      }
+    } catch {}
+    return null;
+  }
+
   const universalExtractInFlight = new Map<string, Promise<string | null>>();
   const CATALOG_JSON_PATH = path.resolve(__dirname, 'src/data/popularCatalog3000.json');
   let lastLoadedCatalogMtimeMs = 0;
@@ -1215,9 +1332,14 @@ async function startServer() {
       if (Array.isArray(list)) {
         const nextIndex: CatalogSearchCard[] = [];
         for (const item of list) {
+          const itemId = item?.tmdbId ? `u_${item.tmdbId}` : '';
+          const u = typeof item?.universalUrl === 'string' ? item.universalUrl.trim() : '';
+          if (itemId && u) {
+            itemUniversalUrlMap.set(itemId, u);
+          }
           if (item?.tmdbId && item?.title) {
             nextIndex.push({
-              id: `u_${item.tmdbId}`,
+              id: itemId,
               title: String(item.title),
               description: String(item.description || ''),
               category: 'movie',
@@ -1237,13 +1359,15 @@ async function startServer() {
               createdBy: '',
             });
           }
-          const u = typeof item?.universalUrl === 'string' ? item.universalUrl.trim() : '';
           const m = typeof item?.mediaUrl === 'string' ? item.mediaUrl.trim() : '';
           if (!u || !m) continue;
           const prev = universalStreamCache.get(u);
           const itemUpdatedAt = typeof item.extractedAt === 'number' ? item.extractedAt : stat.mtimeMs;
           if (!prev || itemUpdatedAt >= prev.updatedAt) {
             universalStreamCache.set(u, { streamUrl: m, updatedAt: itemUpdatedAt });
+          }
+          if (itemId && !itemStreamCache.has(itemId)) {
+            itemStreamCache.set(itemId, { streamUrl: m, universalUrl: u, updatedAt: itemUpdatedAt });
           }
         }
         catalogSearchIndex = nextIndex;
@@ -1586,14 +1710,31 @@ async function startServer() {
         targetUrl = (await resolveFreshUniversalStream(sealed.universalUrl, true)) || '';
       } else {
         refreshUniversalCacheFromCatalogDisk(false);
+        const itemHit = mediaId ? itemStreamCache.get(mediaId) : undefined;
         const cached = universalStreamCache.get(sealed.universalUrl);
-        if (cached?.streamUrl) {
+        if (itemHit?.streamUrl) {
+          targetUrl = itemHit.streamUrl;
+        } else if (cached?.streamUrl) {
           targetUrl = cached.streamUrl;
-        } else if (sealed.mediaUrl) {
-          targetUrl = unwrapWrapperPlayerUrl(sealed.mediaUrl);
         } else {
-          didRefreshUniversal = true;
-          targetUrl = (await resolveFreshUniversalStream(sealed.universalUrl, false)) || '';
+          const sbHit = await lookupStreamInSupabase(mediaId, sealed.universalUrl);
+          if (sbHit?.streamUrl) {
+            targetUrl = sbHit.streamUrl;
+            const now = Date.now();
+            universalStreamCache.set(sealed.universalUrl, { streamUrl: sbHit.streamUrl, updatedAt: now });
+            if (mediaId) {
+              itemStreamCache.set(mediaId, {
+                streamUrl: sbHit.streamUrl,
+                universalUrl: sealed.universalUrl,
+                updatedAt: now,
+              });
+            }
+          } else if (sealed.mediaUrl) {
+            targetUrl = unwrapWrapperPlayerUrl(sealed.mediaUrl);
+          } else {
+            didRefreshUniversal = true;
+            targetUrl = (await resolveFreshUniversalStream(sealed.universalUrl, false)) || '';
+          }
         }
       }
     } else {
@@ -3617,6 +3758,7 @@ async function startServer() {
           streamUrl: best.url,
           updatedAt: Date.now(),
         });
+        persistStreamCacheToDisk();
         res.json({
           streamUrl: best.url,
           format: best.format,
@@ -3661,6 +3803,288 @@ async function startServer() {
       const msg = err instanceof Error ? err.message : 'Failed to load stream cache.';
       res.status(msg.includes('Admin') ? 403 : 401).json({ error: msg });
     }
+  });
+
+  // --- On-Demand "Load on Play" Stream Resolver (External Stream Store, ZERO Firestore Reads) ---
+  app.get('/api/stream/resolve', async (req, res) => {
+    try {
+      const itemId = typeof req.query.id === 'string' ? req.query.id.trim() : '';
+      let universalUrl =
+        typeof req.query.universalUrl === 'string' ? req.query.universalUrl.trim() : '';
+
+      if (!universalUrl && itemId && itemUniversalUrlMap.has(itemId)) {
+        universalUrl = itemUniversalUrlMap.get(itemId)!;
+      }
+
+      // 1. Check in-memory itemId / universalUrl caches first
+      const itemHit = itemId ? itemStreamCache.get(itemId) : undefined;
+      const univHit = universalUrl ? universalStreamCache.get(universalUrl) : undefined;
+      let resolvedUrl = itemHit?.streamUrl || univHit?.streamUrl || '';
+      let resolvedUniv = itemHit?.universalUrl || universalUrl || '';
+
+      // 2. Query Supabase external stream store if not in memory
+      if (!resolvedUrl && (itemId || universalUrl)) {
+        const sbHit = await lookupStreamInSupabase(itemId, universalUrl);
+        if (sbHit?.streamUrl) {
+          resolvedUrl = sbHit.streamUrl;
+          resolvedUniv = sbHit.universalUrl || resolvedUniv;
+          const now = Date.now();
+          if (itemId) {
+            itemStreamCache.set(itemId, {
+              streamUrl: resolvedUrl,
+              universalUrl: resolvedUniv || undefined,
+              updatedAt: now,
+            });
+          }
+          if (resolvedUniv) {
+            universalStreamCache.set(resolvedUniv, {
+              streamUrl: resolvedUrl,
+              updatedAt: now,
+            });
+          }
+        }
+      }
+
+      if (!resolvedUrl) {
+        res.status(404).json({
+          found: false,
+          error: 'No extracted stream link found in external stream store for this title yet.',
+        });
+        return;
+      }
+
+      const streamRef = sealToken({
+        mediaUrl: resolvedUrl,
+        embedUrl: '',
+        subtitleUrl: '',
+        ...(resolvedUniv ? { universalUrl: resolvedUniv } : {}),
+        sourceType: 'direct',
+        iat: Date.now(),
+      });
+
+      res.json({
+        found: true,
+        streamUrl: resolvedUrl,
+        streamRef,
+        universalUrl: resolvedUniv,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Stream resolution failed.';
+      res.status(500).json({ found: false, error: msg });
+    }
+  });
+
+  // --- External / GitHub Actions Stream Ingestion API ---
+  app.post('/api/stream/ingest', async (req, res) => {
+    try {
+      const configuredKey = (
+        process.env.EXTRACTOR_API_KEY ||
+        process.env.STREAM_INGEST_KEY ||
+        'ait-stream-key-2026'
+      ).trim();
+      const headerKey = (req.headers['x-api-key'] || req.headers['x-stream-key'] || '')
+        .toString()
+        .trim();
+      const bearer = extractBearerToken(req);
+      const queryKey = (typeof req.query.key === 'string' ? req.query.key : '').trim();
+
+      let authorized = false;
+      if (headerKey && headerKey === configuredKey) authorized = true;
+      else if (bearer && bearer === configuredKey) authorized = true;
+      else if (queryKey && queryKey === configuredKey) authorized = true;
+      else if (bearer) {
+        try {
+          await verifyAdminFirebaseToken(bearer);
+          authorized = true;
+        } catch {}
+      }
+
+      if (!authorized) {
+        res.status(401).json({
+          error:
+            'Unauthorized. Provide header "x-api-key: ait-stream-key-2026" or "Authorization: Bearer ait-stream-key-2026".',
+        });
+        return;
+      }
+
+      interface IngestStreamItem {
+        id?: string;
+        universalUrl: string;
+        streamUrl: string;
+        title?: string;
+      }
+
+      const itemsToProcess: IngestStreamItem[] = [];
+
+      const pushEntry = (entry: Record<string, unknown>, fallbackKey?: string) => {
+        const u =
+          entry.universalUrl ||
+          entry.targetUrl ||
+          entry.url ||
+          entry.pageUrl ||
+          (fallbackKey && fallbackKey.startsWith('http') ? fallbackKey : '');
+        const s = entry.streamUrl || entry.mediaUrl || entry.hlsUrl || entry.stream;
+        const id =
+          typeof entry.id === 'string'
+            ? entry.id.trim()
+            : typeof entry.itemId === 'string'
+            ? entry.itemId.trim()
+            : typeof entry.mediaId === 'string'
+            ? entry.mediaId.trim()
+            : fallbackKey && !fallbackKey.startsWith('http')
+            ? fallbackKey
+            : '';
+        if (s && (u || id)) {
+          itemsToProcess.push({
+            id: id || undefined,
+            universalUrl: String(u || ''),
+            streamUrl: String(s),
+            title: typeof entry.title === 'string' ? entry.title : undefined,
+          });
+        }
+      };
+
+      if (Array.isArray(req.body)) {
+        for (const entry of req.body) {
+          if (entry && typeof entry === 'object') {
+            pushEntry(entry as Record<string, unknown>);
+          }
+        }
+      } else if (req.body && typeof req.body === 'object') {
+        const bodyObj = req.body as Record<string, unknown>;
+        if (Array.isArray(bodyObj.streams)) {
+          for (const entry of bodyObj.streams) {
+            if (entry && typeof entry === 'object') {
+              pushEntry(entry as Record<string, unknown>);
+            }
+          }
+        } else if (bodyObj.streams && typeof bodyObj.streams === 'object') {
+          for (const [k, v] of Object.entries(bodyObj.streams as Record<string, unknown>)) {
+            if (typeof v === 'string' && v) {
+              itemsToProcess.push({
+                id: k.startsWith('http') ? undefined : k,
+                universalUrl: k.startsWith('http') ? k : '',
+                streamUrl: v,
+              });
+            } else if (typeof v === 'object' && v !== null) {
+              pushEntry(v as Record<string, unknown>, k);
+            }
+          }
+        } else {
+          pushEntry(bodyObj);
+        }
+      }
+
+      if (itemsToProcess.length === 0) {
+        res.status(400).json({
+          error:
+            'No valid stream mapping found. Expected { id?, universalUrl?, streamUrl } or { streams: [...] }.',
+        });
+        return;
+      }
+
+      const savedEntries: Array<{
+        id?: string;
+        universalUrl?: string;
+        streamUrl: string;
+        streamRef: string;
+        title?: string;
+      }> = [];
+
+      const now = Date.now();
+      for (const item of itemsToProcess) {
+        try {
+          const cleanStream = validatePublicUrl(item.streamUrl.trim(), false).toString();
+          const cleanUniversal = item.universalUrl
+            ? validatePublicUrl(item.universalUrl.trim(), false).toString()
+            : '';
+          const cleanId = item.id || '';
+
+          if (cleanUniversal) {
+            universalStreamCache.set(cleanUniversal, { streamUrl: cleanStream, updatedAt: now });
+          }
+          if (cleanId) {
+            itemStreamCache.set(cleanId, {
+              streamUrl: cleanStream,
+              universalUrl: cleanUniversal || undefined,
+              updatedAt: now,
+            });
+          }
+
+          const streamRef = sealToken({
+            mediaUrl: cleanStream,
+            embedUrl: '',
+            subtitleUrl: '',
+            ...(cleanUniversal ? { universalUrl: cleanUniversal } : {}),
+            sourceType: 'direct',
+            iat: now,
+          });
+          savedEntries.push({
+            id: cleanId || undefined,
+            universalUrl: cleanUniversal || undefined,
+            streamUrl: cleanStream,
+            streamRef,
+            title: item.title,
+          });
+        } catch (itemErr) {
+          console.warn('[StreamIngest] Skipped invalid URL pair:', item, itemErr);
+        }
+      }
+
+      persistStreamCacheToDisk();
+
+      res.json({
+        success: true,
+        message: `Successfully saved ${savedEntries.length} stream(s) to external stream store.`,
+        savedCount: savedEntries.length,
+        streams: savedEntries,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Stream ingestion failed.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  // View cached stream mappings
+  app.get('/api/stream/cache', (_req, res) => {
+    const list: Record<string, { streamUrl: string; updatedAt: number; streamRef: string }> = {};
+    for (const [key, val] of universalStreamCache.entries()) {
+      if (val?.streamUrl) {
+        list[key] = {
+          streamUrl: val.streamUrl,
+          updatedAt: val.updatedAt,
+          streamRef: sealToken({
+            mediaUrl: val.streamUrl,
+            embedUrl: '',
+            subtitleUrl: '',
+            universalUrl: key,
+            sourceType: 'direct',
+            iat: Date.now(),
+          }),
+        };
+      }
+    }
+    for (const [key, val] of itemStreamCache.entries()) {
+      if (val?.streamUrl) {
+        list[key] = {
+          streamUrl: val.streamUrl,
+          updatedAt: val.updatedAt,
+          streamRef: sealToken({
+            mediaUrl: val.streamUrl,
+            embedUrl: '',
+            subtitleUrl: '',
+            ...(val.universalUrl ? { universalUrl: val.universalUrl } : {}),
+            sourceType: 'direct',
+            iat: Date.now(),
+          }),
+        };
+      }
+    }
+    res.json({
+      success: true,
+      totalCached: Object.keys(list).length,
+      streams: list,
+    });
   });
 
   // --- Jellyfin Public Server Proxy ---

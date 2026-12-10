@@ -8,23 +8,12 @@ const __dirname = path.dirname(__filename);
 const ROOT_DIR = path.resolve(__dirname, '..');
 const CATALOG_PATH = path.resolve(ROOT_DIR, 'src/data/popularCatalog3000.json');
 
-const BATCH_SIZE =
-  process.env.BATCH_SIZE !== undefined
-    ? Math.max(0, Number.parseInt(process.env.BATCH_SIZE, 10) || 0)
-    : 25;
-const CHECK_EXISTING_LIMIT =
-  process.env.CHECK_EXISTING_LIMIT !== undefined
-    ? Math.max(0, Number.parseInt(process.env.CHECK_EXISTING_LIMIT, 10) || 0)
-    : 200;
-const RAW_PRIORITY = (process.env.PRIORITY || 'catalog_order').trim().toLowerCase();
-const PRIORITY =
-  RAW_PRIORITY === 'newest_releases' ? 'newest_to_oldest' : RAW_PRIORITY;
-
-// Temporary/permanent modes are strictly for verification (no browser extraction)
-const IS_PERMANENCE_CHECK =
-  PRIORITY === 'temporary_to_permanent' || PRIORITY === 'permanent_to_temporary';
-const VERIFY_ONLY =
-  String(process.env.VERIFY_ONLY || 'false').toLowerCase() === 'true' || IS_PERMANENCE_CHECK;
+const BATCH_SIZE = Math.max(0, Number.parseInt(process.env.BATCH_SIZE || '25', 10) || 25);
+const CHECK_EXISTING_LIMIT = Math.max(
+  0,
+  Number.parseInt(process.env.CHECK_EXISTING_LIMIT || '200', 10) || 200
+);
+const PRIORITY = (process.env.PRIORITY || 'newest_releases').trim();
 const MAX_RUN_MINUTES = Math.max(
   5,
   Number.parseInt(process.env.MAX_RUN_MINUTES || '40', 10) || 40
@@ -33,47 +22,7 @@ const RETRY_FAILED_HOURS = Math.max(
   1,
   Number.parseInt(process.env.RETRY_FAILED_HOURS || '72', 10) || 72
 );
-
-function getStreamPermanenceScore(url) {
-  if (!url) return 0;
-  const lower = String(url).toLowerCase();
-  let score = 0;
-
-  // High permanent indicators (stable CDNs and clean master playlists without expiring tokens):
-  if (
-    lower.includes('cookiebakers') ||
-    lower.includes('finepulfe') ||
-    lower.includes('aoneroom') ||
-    lower.includes('macdn')
-  ) {
-    score += 150;
-  }
-  if (!lower.includes('?') && (lower.endsWith('.m3u8') || lower.endsWith('.mp4') || lower.endsWith('.mkv'))) {
-    score += 50;
-  }
-
-  // Temporary / token / expiring session indicators (e.g. long signed URLs):
-  if (/[?&](sign|sig|token|expires|exp|auth|key\d+|t)=\w+/i.test(lower)) {
-    score -= 100;
-  }
-  if (lower.includes('shegu.net') || lower.includes('doze.sleepy.lat')) {
-    score -= 100;
-  }
-  if (lower.length > 120) {
-    score -= Math.min(100, Math.floor((lower.length - 120) / 2));
-  }
-
-  return score;
-}
-
-function getWebsiteUploadOrder(movie, index) {
-  // If explicitly tagged with an upload or addition timestamp, use it
-  if (typeof movie.uploadedAt === 'number') return movie.uploadedAt;
-  if (typeof movie.addedAt === 'number') return movie.addedAt;
-  if (typeof movie.createdAt === 'number') return movie.createdAt;
-  // Position in the catalog corresponds to upload sequence to the website (higher index = more recently uploaded)
-  return index;
-}
+const VERIFY_ONLY = String(process.env.VERIFY_ONLY || 'false').toLowerCase() === 'true';
 
 const BROWSER_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -810,8 +759,150 @@ async function extractStreamsWithHeadlessBrowser(targetUrl) {
   }
 }
 
-function saveCatalog(catalog) {
-  fs.writeFileSync(CATALOG_PATH, JSON.stringify(catalog));
+const SUPABASE_URL = (
+  process.env.SUPABASE_URL ||
+  process.env.VITE_SUPABASE_URL ||
+  'https://ufmkryifvrcxxggpeogm.supabase.co'
+).replace(/\/+$/, '');
+const SUPABASE_KEY =
+  process.env.SUPABASE_SERVICE_ROLE_KEY ||
+  process.env.SUPABASE_ANON_KEY ||
+  process.env.VITE_SUPABASE_ANON_KEY ||
+  '';
+const SUPABASE_TABLE = process.env.SUPABASE_TABLE || 'streams';
+const AIT_INGEST_URL = (
+  process.env.AIT_INGEST_URL ||
+  process.env.APP_URL ||
+  'https://aliveinternet.vercel.app'
+).replace(/\/+$/, '');
+const EXTRACTOR_API_KEY = process.env.EXTRACTOR_API_KEY || 'ait-stream-key-2026';
+
+async function fetchExistingStreamsFromStore() {
+  const storeMap = new Map();
+  // 1. Fetch from Supabase if configured
+  if (SUPABASE_URL && !SUPABASE_URL.includes('xyzcompany') && SUPABASE_KEY) {
+    try {
+      const res = await fetch(
+        `${SUPABASE_URL}/rest/v1/${SUPABASE_TABLE}?select=id,stream_url,universal_url,verified_at,updated_at&limit=5000`,
+        {
+          headers: {
+            apikey: SUPABASE_KEY,
+            Authorization: `Bearer ${SUPABASE_KEY}`,
+            Accept: 'application/json',
+          },
+        }
+      );
+      if (res.ok) {
+        const rows = await res.json();
+        for (const row of rows) {
+          if (row?.stream_url) {
+            if (row.id) storeMap.set(row.id, row);
+            if (row.universal_url) storeMap.set(row.universal_url.trim(), row);
+          }
+        }
+        console.log(`[Store] Loaded ${storeMap.size} existing stream(s) from Supabase.`);
+        return storeMap;
+      }
+    } catch (err) {
+      console.warn(`[Store] Could not load from Supabase: ${err.message}`);
+    }
+  }
+
+  // 2. Fetch from AIT Ingest cache API if available
+  if (AIT_INGEST_URL) {
+    try {
+      const res = await fetch(`${AIT_INGEST_URL}/api/stream/cache`, {
+        headers: { Accept: 'application/json' },
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data?.streams) {
+          for (const [u, val] of Object.entries(data.streams)) {
+            if (val?.streamUrl) {
+              storeMap.set(u, { stream_url: val.streamUrl, updated_at: val.updatedAt });
+            }
+          }
+        }
+      }
+    } catch {}
+  }
+  return storeMap;
+}
+
+async function saveStreamToStore(movie, streamUrl) {
+  const itemId = `u_${movie.tmdbId}`;
+  const universalUrl = movie.universalUrl;
+  const title = movie.title;
+
+  // 1. Save to Supabase Postgres `streams` table
+  if (SUPABASE_URL && !SUPABASE_URL.includes('xyzcompany') && SUPABASE_KEY) {
+    try {
+      const res = await fetch(`${SUPABASE_URL}/rest/v1/${SUPABASE_TABLE}`, {
+        method: 'POST',
+        headers: {
+          apikey: SUPABASE_KEY,
+          Authorization: `Bearer ${SUPABASE_KEY}`,
+          'Content-Type': 'application/json',
+          Prefer: 'resolution=merge-duplicates',
+        },
+        body: JSON.stringify({
+          id: itemId,
+          stream_url: streamUrl,
+          universal_url: universalUrl,
+          title,
+          updated_at: Date.now(),
+          verified_at: Date.now(),
+        }),
+      });
+      if (res.ok) {
+        console.log(`  [Store:Supabase] Saved ${movie.title} to streams table.`);
+      } else {
+        const text = await res.text().catch(() => '');
+        console.warn(`  [Store:Supabase] HTTP ${res.status}: ${text}`);
+      }
+    } catch (err) {
+      console.warn(`  [Store:Supabase] Error: ${err.message}`);
+    }
+  }
+
+  // 2. Ingest to AIT Media Hub live cache API
+  if (AIT_INGEST_URL) {
+    try {
+      const res = await fetch(`${AIT_INGEST_URL}/api/stream/ingest`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-api-key': EXTRACTOR_API_KEY,
+        },
+        body: JSON.stringify({
+          id: itemId,
+          universalUrl,
+          streamUrl,
+          title,
+        }),
+      });
+      if (res.ok) {
+        console.log(`  [Store:Ingest] Ingested ${movie.title} into app live cache.`);
+      }
+    } catch (err) {
+      console.warn(`  [Store:Ingest] Error: ${err.message}`);
+    }
+  }
+}
+
+async function deleteStreamFromStore(movie) {
+  const itemId = `u_${movie.tmdbId}`;
+  if (SUPABASE_URL && !SUPABASE_URL.includes('xyzcompany') && SUPABASE_KEY) {
+    try {
+      await fetch(`${SUPABASE_URL}/rest/v1/${SUPABASE_TABLE}?id=eq.${encodeURIComponent(itemId)}`, {
+        method: 'DELETE',
+        headers: {
+          apikey: SUPABASE_KEY,
+          Authorization: `Bearer ${SUPABASE_KEY}`,
+        },
+      });
+    } catch {}
+  }
 }
 
 async function main() {
@@ -819,63 +910,21 @@ async function main() {
   const maxRunMs = MAX_RUN_MINUTES * 60 * 1000;
   const catalog = JSON.parse(fs.readFileSync(CATALOG_PATH, 'utf8'));
 
-  if (IS_PERMANENCE_CHECK) {
-    console.log(
-      `[MODE] Priority '${PRIORITY}' active: verifying existing streams only (extraction disabled for permanence checks).`
-    );
-  } else {
-    console.log(`[MODE] Priority '${PRIORITY}' active. Verify only: ${VERIFY_ONLY}`);
-  }
-
-  // 1. Check existing extracted URLs to detect expired/broken links
-  const sortStreamsForVerification = (a, b) => {
-    const aChecked = a.movie.verifiedAt || a.movie.extractedAt || 0;
-    const bChecked = b.movie.verifiedAt || b.movie.extractedAt || 0;
-
-    if (PRIORITY === 'temporary_to_permanent') {
-      // Check temporary / short-lived (long signed query token) streams first, permanent last
-      const diff =
-        getStreamPermanenceScore(a.movie.mediaUrl) -
-        getStreamPermanenceScore(b.movie.mediaUrl);
-      if (diff !== 0) return diff;
-      const lenDiff = (b.movie.mediaUrl?.length || 0) - (a.movie.mediaUrl?.length || 0);
-      return lenDiff !== 0 ? lenDiff : aChecked - bChecked;
-    }
-
-    if (PRIORITY === 'permanent_to_temporary') {
-      // Check permanent (cookiebakers / direct / master) streams first, temporary last
-      const diff =
-        getStreamPermanenceScore(b.movie.mediaUrl) -
-        getStreamPermanenceScore(a.movie.mediaUrl);
-      if (diff !== 0) return diff;
-      const lenDiff = (a.movie.mediaUrl?.length || 0) - (b.movie.mediaUrl?.length || 0);
-      return lenDiff !== 0 ? lenDiff : aChecked - bChecked;
-    }
-
-    if (PRIORITY === 'newest_to_oldest') {
-      // Newest upload to website first
-      const uploadDiff =
-        getWebsiteUploadOrder(b.movie, b.index) -
-        getWebsiteUploadOrder(a.movie, a.index);
-      return uploadDiff !== 0 ? uploadDiff : aChecked - bChecked;
-    }
-
-    if (PRIORITY === 'oldest_to_newest') {
-      // Oldest upload to website first
-      const uploadDiff =
-        getWebsiteUploadOrder(a.movie, a.index) -
-        getWebsiteUploadOrder(b.movie, b.index);
-      return uploadDiff !== 0 ? uploadDiff : aChecked - bChecked;
-    }
-
-    // Default 'catalog_order'
-    return a.index - b.index;
-  };
+  // 1. Fetch existing streams from External Store (NOT from Git JSON)
+  const existingStore = await fetchExistingStreamsFromStore();
 
   const withStreams = catalog
-    .map((movie, index) => ({ movie, index }))
-    .filter(({ movie }) => Boolean(movie.mediaUrl && movie.mediaUrl.trim()))
-    .sort(sortStreamsForVerification);
+    .map((movie, index) => {
+      const stored = existingStore.get(`u_${movie.tmdbId}`) || existingStore.get(movie.universalUrl);
+      return {
+        movie,
+        index,
+        mediaUrl: stored?.stream_url || '',
+        verifiedAt: stored?.verified_at || stored?.updated_at || 0,
+      };
+    })
+    .filter((entry) => Boolean(entry.mediaUrl && entry.mediaUrl.trim()))
+    .sort((a, b) => a.verifiedAt - b.verifiedAt);
 
   const toVerify = CHECK_EXISTING_LIMIT > 0 ? withStreams.slice(0, CHECK_EXISTING_LIMIT) : [];
   let checkedCount = 0;
@@ -886,30 +935,26 @@ async function main() {
   for (let i = 0; i < toVerify.length; i += 12) {
     const chunk = toVerify.slice(i, i + 12);
     const results = await Promise.all(
-      chunk.map(async ({ movie, index }) => ({
+      chunk.map(async ({ movie, index, mediaUrl }) => ({
         index,
         movie,
-        res: await verifyStreamWorking(movie.mediaUrl),
+        mediaUrl,
+        res: await verifyStreamWorking(mediaUrl),
       }))
     );
-    for (const { index, movie, res } of results) {
+    for (const { index, movie, mediaUrl, res } of results) {
       checkedCount += 1;
       if (res.working) {
         workingCount += 1;
-        movie.verifiedAt = Date.now();
       } else {
         expiredCount += 1;
         expiredIndices.add(index);
-        delete movie.mediaUrl;
-        delete movie.verifiedAt;
+        await deleteStreamFromStore(movie);
         console.log(`[EXPIRED] ${movie.title} (${movie.releaseYear}): ${res.reason}`);
       }
     }
   }
 
-  if (expiredCount > 0 || workingCount > 0) {
-    saveCatalog(catalog);
-  }
   console.log(
     `Verification pass: checked=${checkedCount}, working=${workingCount}, expired=${expiredCount}`
   );
@@ -921,24 +966,15 @@ async function main() {
     const retryCutoffMs = Date.now() - RETRY_FAILED_HOURS * 60 * 60 * 1000;
 
     const sortByPriority = (a, b) => {
-      if (PRIORITY === 'catalog_order') {
-        return a.index - b.index;
-      }
-      if (PRIORITY === 'oldest_to_newest') {
-        // Oldest upload to website first
-        const uploadDiff =
-          getWebsiteUploadOrder(a.movie, a.index) -
-          getWebsiteUploadOrder(b.movie, b.index);
-        return uploadDiff !== 0 ? uploadDiff : a.index - b.index;
-      }
       if (PRIORITY === 'newly_added_reverse') {
         return b.index - a.index;
       }
-      // Default: 'newest_to_oldest' (newest upload to website first)
-      const uploadDiff =
-        getWebsiteUploadOrder(b.movie, b.index) -
-        getWebsiteUploadOrder(a.movie, a.index);
-      return uploadDiff !== 0 ? uploadDiff : b.index - a.index;
+      if (PRIORITY === 'catalog_order') {
+        return a.index - b.index;
+      }
+      // Default 'newest_releases': newest releaseYear first, then newly added index
+      const yearDiff = (b.movie.releaseYear || 0) - (a.movie.releaseYear || 0);
+      return yearDiff !== 0 ? yearDiff : b.index - a.index;
     };
 
     const expiredQueue = Array.from(expiredIndices)
@@ -950,30 +986,19 @@ async function main() {
       .filter(
         ({ movie, index }) =>
           !expiredIndices.has(index) &&
-          (!movie.mediaUrl || !movie.mediaUrl.trim()) &&
-          !movie.lastAttemptAt
+          !existingStore.has(`u_${movie.tmdbId}`) &&
+          !existingStore.has(movie.universalUrl)
       )
       .sort(sortByPriority);
 
-    const retryFailedQueue = catalog
-      .map((movie, index) => ({ movie, index }))
-      .filter(
-        ({ movie, index }) =>
-          !expiredIndices.has(index) &&
-          (!movie.mediaUrl || !movie.mediaUrl.trim()) &&
-          Boolean(movie.lastAttemptAt) &&
-          movie.lastAttemptAt < retryCutoffMs
-      )
-      .sort((a, b) => (a.movie.lastAttemptAt || 0) - (b.movie.lastAttemptAt || 0));
-
-    const targetQueue = [...expiredQueue, ...untriedQueue, ...retryFailedQueue].slice(0, BATCH_SIZE);
+    const targetQueue = [...expiredQueue, ...untriedQueue].slice(0, BATCH_SIZE);
     console.log(
-      `Extraction queue: ${targetQueue.length} movies (expired=${expiredQueue.length}, untried=${untriedQueue.length}, retry=${retryFailedQueue.length})`
+      `Extraction queue: ${targetQueue.length} movies (expired=${expiredQueue.length}, untried=${untriedQueue.length})`
     );
 
     for (let i = 0; i < targetQueue.length; i += 1) {
       if (Date.now() - runStartMs >= maxRunMs) {
-        console.log(`Reached MAX_RUN_MINUTES (${MAX_RUN_MINUTES}m); stopping cleanly to save progress.`);
+        console.log(`Reached MAX_RUN_MINUTES (${MAX_RUN_MINUTES}m); stopping cleanly.`);
         break;
       }
       const { movie } = targetQueue[i];
@@ -995,30 +1020,19 @@ async function main() {
       const sec = ((Date.now() - t0) / 1000).toFixed(1);
 
       if (best?.url) {
-        movie.mediaUrl = best.url;
-        movie.extractedAt = Date.now();
-        movie.verifiedAt = Date.now();
-        delete movie.lastAttemptAt;
-        delete movie.extractFailed;
+        await saveStreamToStore(movie, best.url);
+        existingStore.set(`u_${movie.tmdbId}`, { stream_url: best.url });
         extractedCount += 1;
         console.log(`  [OK ${sec}s] ${best.label}: ${best.url}`);
       } else {
-        movie.lastAttemptAt = Date.now();
-        movie.extractFailed = true;
         failedCount += 1;
         console.log(`  [MISS ${sec}s] No playable HLS/video stream found.`);
       }
-
-      if ((i + 1) % 5 === 0) {
-        saveCatalog(catalog);
-      }
     }
-
-    saveCatalog(catalog);
   }
 
-  const totalExtractedNow = catalog.filter((m) => Boolean(m.mediaUrl && m.mediaUrl.trim())).length;
-  const totalRemaining = catalog.length - totalExtractedNow;
+  const totalExtractedNow = existingStore.size;
+  const totalRemaining = Math.max(0, catalog.length - totalExtractedNow);
   console.log(
     `DONE: total=${catalog.length}, activeStreams=${totalExtractedNow}, remaining=${totalRemaining}, newlyExtracted=${extractedCount}, missed=${failedCount}`
   );

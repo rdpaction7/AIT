@@ -22,13 +22,16 @@ import {
   fetchAllUsersAdmin,
   fetchMediaSourceSecret,
   isVerifiedAdminEmail,
-  reSealAllAdminSources,
   saveCategory,
   saveExternalSource,
   saveHomepageConfig,
   saveMediaItem,
   syncGenreCategories,
 } from '../services/firestoreService';
+import {
+  fetchStreamOnDemand,
+  saveStreamToExternalStore,
+} from '../services/externalStreamStore';
 import { auth } from '../lib/firebase';
 import { fetchWith429Retry, safeParseJsonResponse } from '../lib/safeJson';
 import {
@@ -224,7 +227,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
   const onRefreshData = async () => {
     await Promise.all([
       onParentRefreshData(),
-      authorized ? fetchAllMedia(4000).then(setFullCatalog).catch(() => {}) : Promise.resolve(),
+      authorized ? fetchAllMedia(4000, true).then(setFullCatalog).catch(() => {}) : Promise.resolve(),
     ]);
   };
 
@@ -421,13 +424,19 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
         const stillCurrent = sourceUrlInputRef.current.trim() === cleanUrl;
         if (res.ok && data?.streamUrl) {
           extractedUrlCacheRef.current.set(cleanUrl, data.streamUrl);
+          void saveStreamToExternalStore({
+            id: editingId || '',
+            universalUrl: cleanUrl,
+            streamUrl: data.streamUrl,
+            title: title.trim() || data.detectedTitle || undefined,
+          });
           if (stillCurrent) {
             setExtractedStreamUrl(data.streamUrl);
             const derivedTitle = data.detectedTitle || parseImdbInput(cleanUrl)?.title || '';
             if (derivedTitle) {
               setOmdbInput((prev: string) => (prev.trim() ? prev : derivedTitle));
             }
-            setBgExtractNote('Stream extracted & added.');
+            setBgExtractNote('Stream extracted & saved.');
             lastExtractErrorRef.current = null;
             setLastExtractError(null);
           }
@@ -439,7 +448,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
         lastExtractErrorRef.current = errMessage;
         if (stillCurrent) {
           setLastExtractError(errMessage);
-          setBgExtractNote(force ? errMessage : 'Auto-resolves on playback.');
+          setBgExtractNote(force ? errMessage : 'Resolves on play from external store.');
         }
         return null;
       } catch (err) {
@@ -448,7 +457,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
         lastExtractErrorRef.current = errMessage;
         if (sourceUrlInputRef.current.trim() === cleanUrl) {
           setLastExtractError(errMessage);
-          setBgExtractNote(force ? errMessage : 'Auto-resolves on playback.');
+          setBgExtractNote(force ? errMessage : 'Resolves on play from external store.');
         }
         return null;
       } finally {
@@ -472,7 +481,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
     const stream = await triggerBackgroundExtraction(clean, true);
     if (stream) {
       setExtractedStreamUrl(stream);
-      setStatusMsg('Stream extracted & added!');
+      setStatusMsg('Stream extracted & saved to external stream store!');
     } else {
       setStatusMsg(null);
       setErrorMsg(
@@ -528,25 +537,6 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
     return () => clearTimeout(timer);
   }, [omdbInput]);
 
-  // Automatic background extraction whenever a valid Universal URL is entered in Direct mode
-  useEffect(() => {
-    if (sourceType === 'embed') return;
-    const cleanUrl = sourceUrlInput.trim();
-    if (!cleanUrl || !isValidHttpUrl(cleanUrl) || isDirectStreamFileUrl(cleanUrl)) {
-      return;
-    }
-    const cached = extractedUrlCacheRef.current.get(cleanUrl);
-    if (cached) {
-      setExtractedStreamUrl(cached);
-      setBgExtractNote('Stream extracted & added.');
-      return;
-    }
-    const timer = setTimeout(() => {
-      void triggerBackgroundExtraction(cleanUrl, false);
-    }, 550);
-    return () => clearTimeout(timer);
-  }, [sourceUrlInput, sourceType]);
-
   const startEditItem = async (item: MediaItem) => {
     setErrorMsg(null);
     setEditingId(item.id);
@@ -574,20 +564,29 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
     window.scrollTo({ top: 0, behavior: 'smooth' });
 
     try {
-      const secret = await fetchMediaSourceSecret(item.id);
+      const token = auth.currentUser ? await auth.currentUser.getIdToken().catch(() => '') : '';
+      const extStream =
+        activeMode === 'direct'
+          ? await fetchStreamOnDemand(item.id, undefined, token).catch(() => null)
+          : null;
+      const secret = await fetchMediaSourceSecret(item.id).catch(() => null);
       if (activeMode === 'embed') {
         setSourceUrlInput(secret?.embedUrl || '');
         setExtractedStreamUrl('');
       } else {
-        const univ = secret?.universalUrl || '';
-        const med = secret?.mediaUrl || '';
+        const univ = extStream?.universalUrl || secret?.universalUrl || '';
+        const med = extStream?.streamUrl || secret?.mediaUrl || '';
         setSourceUrlInput(univ || med);
         if (univ && med) {
           extractedUrlCacheRef.current.set(univ.trim(), med.trim());
           setExtractedStreamUrl(med.trim());
-          setBgExtractNote('Extracted stream loaded.');
+          setBgExtractNote('Loaded from external stream store.');
+        } else if (med) {
+          setExtractedStreamUrl(med.trim());
+          setBgExtractNote('Loaded from external stream store.');
         } else {
           setExtractedStreamUrl('');
+          setBgExtractNote('');
         }
       }
       setSubtitleUrl(secret?.subtitleUrl || '');
@@ -633,7 +632,8 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
 
       const cleanEmbed = activeType === 'embed' ? cleanUrl : '';
       const cleanUniversal = activeType === 'direct' && !isDirectFile ? cleanUrl : '';
-      const cleanDirect = activeType === 'direct' ? (isDirectFile ? cleanUrl : resolvedExtracted) : '';
+      // Keep extracted stream links out of Firestore catalog/media_sources; direct files keep their URL
+      const cleanFirestoreDirect = activeType === 'direct' && isDirectFile ? cleanUrl : '';
 
       const parsedGenres = genresText
         .split(',')
@@ -649,7 +649,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
         releaseYear: releaseYear ? Number(releaseYear) : null,
         thumbnailUrl,
         sourceType: activeType,
-        mediaUrl: cleanDirect,
+        mediaUrl: cleanFirestoreDirect,
         embedUrl: cleanEmbed,
         universalUrl: cleanUniversal,
         subtitleUrl,
@@ -662,7 +662,16 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
         tmdbMediaType,
       };
 
-      await saveMediaItem(snapshotPayload, user.uid);
+      const savedId = await saveMediaItem(snapshotPayload, user.uid);
+      const externalStream = resolvedExtracted || cleanFirestoreDirect;
+      if (activeType === 'direct' && externalStream) {
+        await saveStreamToExternalStore({
+          id: savedId,
+          streamUrl: externalStream,
+          universalUrl: cleanUniversal,
+          title: snapshotPayload.title,
+        });
+      }
       if (parsedGenres.length > 0) {
         await syncGenreCategories(parsedGenres, category, categories).catch(() => {});
       }
@@ -722,19 +731,44 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
               setErrorMsg(null);
               try {
                 const latestCatalog = await fetchAllMedia(4000).catch(() => catalog);
-                const secretsMap = await fetchAllMediaSourcesAdmin(4000).catch(
-                  (): Record<string, MediaSourceSecret> => ({})
+                const { REQUESTED_UNIVERSAL_MOVIES } = await import('../services/universalSeed');
+                const univById = new Map<string, string>();
+                for (const req of REQUESTED_UNIVERSAL_MOVIES) {
+                  univById.set(`u_${req.tmdbId}`, req.universalUrl);
+                }
+                const extCacheResp = await fetch('/api/stream/cache')
+                  .then((r) => (r.ok ? r.json() : null))
+                  .catch(() => null) as { streams?: Record<string, { streamUrl?: string }> } | null;
+                const extStreams = extCacheResp?.streams || {};
+
+                let secretsMap: Record<string, MediaSourceSecret> = {};
+                const needsAdminSecrets = latestCatalog.some(
+                  (item) =>
+                    !item.isJellyfin &&
+                    !item.id.startsWith('jf_') &&
+                    item.sourceType !== 'embed' &&
+                    !univById.has(item.id)
                 );
+                if (needsAdminSecrets) {
+                  secretsMap = await fetchAllMediaSourcesAdmin(4000).catch(
+                    (): Record<string, MediaSourceSecret> => ({})
+                  );
+                }
+
                 const pending = latestCatalog.filter((item) => {
                   if (item.isJellyfin || item.id.startsWith('jf_') || item.sourceType === 'embed') {
                     return false;
                   }
-                  const sec = secretsMap[item.id];
-                  return Boolean(sec?.universalUrl?.trim()) && !sec?.mediaUrl?.trim();
+                  const univ = (univById.get(item.id) || secretsMap[item.id]?.universalUrl || '').trim();
+                  if (!univ) return false;
+                  const alreadyInExt = Boolean(
+                    extStreams[item.id]?.streamUrl || extStreams[univ]?.streamUrl
+                  );
+                  return !alreadyInExt;
                 });
 
                 if (pending.length === 0) {
-                  setStatusMsg('All Universal URL movies already have extracted HLS streams.');
+                  setStatusMsg('All Universal URL movies already have extracted HLS streams in external store.');
                   return;
                 }
 
@@ -743,8 +777,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                 let extractedCount = 0;
                 for (const item of pending) {
                   if (batchExtractAbortRef.current) break;
-                  const sec = secretsMap[item.id];
-                  const univ = sec?.universalUrl?.trim() || '';
+                  const univ = (univById.get(item.id) || secretsMap[item.id]?.universalUrl || '').trim();
                   doneCount += 1;
                   setStatusMsg(
                     `Extracting HLS (${doneCount}/${pending.length}): ${item.title}... (${extractedCount} saved)`
@@ -763,41 +796,22 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                       'Extraction failed'
                     ).catch(() => null);
                     if (extractRes.ok && extractData?.streamUrl) {
-                      await saveMediaItem(
-                        {
-                          id: item.id,
-                          title: item.title,
-                          description: item.description,
-                          category: item.category,
-                          genres: item.genres,
-                          releaseYear: item.releaseYear,
-                          thumbnailUrl: item.thumbnailUrl,
-                          sourceType: 'direct',
-                          mediaUrl: extractData.streamUrl,
-                          embedUrl: sec?.embedUrl || '',
-                          universalUrl: univ,
-                          subtitleUrl: sec?.subtitleUrl || '',
-                          durationSeconds: item.durationSeconds,
-                          authorOrCreator: item.authorOrCreator,
-                          featured: item.featured,
-                          externalSourceId: sec?.externalSourceId || '',
-                          imdbId: item.imdbId || null,
-                          tmdbId: item.tmdbId ?? null,
-                          tmdbMediaType: item.tmdbMediaType || '',
-                        },
-                        user.uid
-                      );
+                      await saveStreamToExternalStore({
+                        id: item.id,
+                        universalUrl: univ,
+                        streamUrl: extractData.streamUrl,
+                        title: item.title,
+                      });
                       extractedCount += 1;
                     }
                   } catch {
                     // Continue remaining movies cleanly
                   }
                 }
-                await onRefreshData();
                 setStatusMsg(
                   batchExtractAbortRef.current
-                    ? `Stopped HLS extraction (${extractedCount} stream URLs saved).`
-                    : `Completed HLS extraction: saved ${extractedCount} stream URLs.`
+                    ? `Stopped HLS extraction (${extractedCount} stream URLs saved to external store).`
+                    : `Completed HLS extraction: saved ${extractedCount} stream URLs to external store.`
                 );
               } catch (err) {
                 setErrorMsg(extractReadableError(err, 'Failed during batch HLS extraction.'));
@@ -822,14 +836,13 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                 const syncSummary = await ensureRequestedUniversalMovies(
                   catalog,
                   user.uid,
-                  true
+                  false
                 );
 
-                const latestCatalog = await fetchAllMedia(4000).catch(
+                const latestCatalog = await fetchAllMedia(4000, true).catch(
                   () => syncSummary.survivingCatalog
                 );
                 setFullCatalog(latestCatalog);
-                const updated = await reSealAllAdminSources(latestCatalog);
                 await onRefreshData();
                 const totalSynced = syncSummary.added + syncSummary.updated;
                 const parts: string[] = [];
@@ -843,11 +856,10 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                     `synced ${totalSynced} movie${totalSynced === 1 ? '' : 's'}`
                   );
                 }
-                parts.push(`re-sealed ${updated} stream token${updated === 1 ? '' : 's'}`);
-                const joined = parts.join(', ');
-                setStatusMsg(joined.charAt(0).toUpperCase() + joined.slice(1) + '.');
+                const summaryText = parts.length > 0 ? parts.join(', ') + '.' : 'Catalog metadata is up to date.';
+                setStatusMsg(summaryText.charAt(0).toUpperCase() + summaryText.slice(1));
               } catch (err) {
-                setErrorMsg(extractReadableError(err, 'Failed to sync stream tokens.'));
+                setErrorMsg(extractReadableError(err, 'Failed to sync catalog metadata.'));
               } finally {
                 setBusy(false);
               }

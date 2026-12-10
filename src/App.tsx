@@ -37,9 +37,6 @@ import {
   fetchUserLibrary,
   incrementMediaViewCount,
   isVerifiedAdminEmail,
-  subscribeToCatalog,
-  subscribeToCategories,
-  subscribeToHomepageConfig,
   upsertUserLibraryEntry,
 } from './services/firestoreService';
 import { aiRecommendMedia, aiSearchCatalog } from './services/nvidiaAiService';
@@ -52,6 +49,7 @@ import { categoryPluralLabel, matchesTopPill } from './lib/validators';
 import {
   ensureRequestedUniversalMovies,
   normalizeMediaTitleKey,
+  REQUESTED_UNIVERSAL_MOVIES,
 } from './services/universalSeed';
 import type {
   ActiveTab,
@@ -109,6 +107,17 @@ export const OMDB_API_CONFIG: OmdbApiConfig = {
   apiKey: '493ad2ce',
   apiKeys: ['493ad2ce', '74ec3cf3', 'e6de6623'],
   endpoint: 'https://www.omdbapi.com/',
+};
+
+// ============================================================================
+// SUPABASE EXTERNAL STREAM STORE CONFIGURATION
+// Extracted stream links are stored in Supabase Postgres `streams` table,
+// NOT committed to the GitHub repository and NOT read from Firestore.
+// ============================================================================
+export const SUPABASE_CONFIG = {
+  url: 'https://ufmkryifvrcxxggpeogm.supabase.co',
+  anonKey: 'sb_publishable_-GqYOLrNTMcHJ8MH4CKmGQ_Zr7RpYtw',
+  table: 'streams',
 };
 
 const TOP_PILLS: { key: TopFilterPill; label: string }[] = [
@@ -298,12 +307,12 @@ export default function App() {
     return map;
   }, [libraryEntries]);
 
-  const loadCatalogData = useCallback(async () => {
+  const loadCatalogData = useCallback(async (force = false) => {
     setLoadingCatalog(true);
     setCatalogError(null);
     try {
       const [mediaList, cats, hpConfig] = await Promise.all([
-        fetchAllMedia(),
+        fetchAllMedia(4000, force),
         fetchCategories(),
         fetchHomepageConfig(),
       ]);
@@ -359,30 +368,8 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    setLoadingCatalog(true);
-    setCatalogError(null);
-    const unsubMedia = subscribeToCatalog(
-      (items) => {
-        setCatalog(items);
-        setLoadingCatalog(false);
-      },
-      (err) => {
-        setCatalogError(err.message || 'Unable to load media catalog.');
-        setLoadingCatalog(false);
-      }
-    );
-    const unsubCats = subscribeToCategories((cats) => {
-      setCategories(cats);
-    });
-    const unsubHp = subscribeToHomepageConfig((cfg) => {
-      setHomepageConfig(cfg);
-    });
-    return () => {
-      unsubMedia();
-      unsubCats();
-      unsubHp();
-    };
-  }, []);
+    void loadCatalogData(false);
+  }, [loadCatalogData]);
 
   useEffect(() => {
     void getRedirectResult(auth).catch((err) => {
@@ -412,12 +399,32 @@ export default function App() {
     if (!authReady || loadingCatalog || !user || !isVerifiedAdminEmail(user)) return;
     if (universalSeedAttemptedRef.current) return;
 
+    const SEED_CACHE_KEY = 'ait_universal_seed_v5';
+    try {
+      if (
+        localStorage.getItem(SEED_CACHE_KEY) === 'done' &&
+        catalog.length >= REQUESTED_UNIVERSAL_MOVIES.length
+      ) {
+        universalSeedAttemptedRef.current = true;
+        return;
+      }
+    } catch {}
+
     universalSeedAttemptedRef.current = true;
-    void ensureRequestedUniversalMovies(catalog, user.uid, true).catch((err) => {
-      console.error('Failed to ensure requested universal movies:', err);
-      universalSeedAttemptedRef.current = false;
-    });
-  }, [authReady, loadingCatalog, user, catalog]);
+    void ensureRequestedUniversalMovies(catalog, user.uid, false)
+      .then((res) => {
+        try {
+          localStorage.setItem(SEED_CACHE_KEY, 'done');
+        } catch {}
+        if (res.added > 0 || res.updated > 0 || res.removedDuplicates > 0) {
+          void loadCatalogData(true);
+        }
+      })
+      .catch((err) => {
+        console.error('Failed to ensure requested universal movies:', err);
+        universalSeedAttemptedRef.current = false;
+      });
+  }, [authReady, loadingCatalog, user, catalog, loadCatalogData]);
 
   useEffect(() => {
     const handlePopState = () => {
@@ -837,7 +844,7 @@ export default function App() {
           omdbConfig={OMDB_API_CONFIG}
           initialSection={view.subSection}
           onBack={navigateBack}
-          onRefreshData={loadCatalogData}
+          onRefreshData={() => loadCatalogData(true)}
         />
       );
     }
@@ -1311,7 +1318,7 @@ export default function App() {
             <p className="text-sm text-neutral-300">{catalogError}</p>
             <button
               type="button"
-              onClick={loadCatalogData}
+              onClick={() => void loadCatalogData(true)}
               className="h-10 px-5 rounded-full bg-white text-black text-xs font-medium"
             >
               Retry

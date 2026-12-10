@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { auth } from '../lib/firebase';
 import { formatDuration } from '../lib/validators';
+import { fetchStreamOnDemand } from '../services/externalStreamStore';
 import type { MediaItem } from '../types';
 
 interface MiniAudioPlayerProps {
@@ -60,17 +61,30 @@ export const MiniAudioPlayer: React.FC<MiniAudioPlayerProps> = ({
 
     const loadAudio = async () => {
       let resolvedUrl = directJellyfinUrl;
-      if (!resolvedUrl && track.streamRef) {
-        let token = '';
-        if (auth.currentUser) {
-          try {
-            token = await auth.currentUser.getIdToken();
-          } catch {
-            token = '';
-          }
+      let activeRef = track.streamRef;
+      let token = '';
+      if (!resolvedUrl && auth.currentUser) {
+        try {
+          token = await auth.currentUser.getIdToken();
+        } catch {
+          token = '';
         }
+      }
+      if (!resolvedUrl && track.sourceType !== 'embed') {
+        const onDemand = await fetchStreamOnDemand(track.id, undefined, token);
+        if (onDemand?.streamRef) {
+          activeRef = onDemand.streamRef;
+        }
+      }
+      if (!resolvedUrl && !activeRef) {
+        if (!cancelled) {
+          setAudioError('No extracted stream link found for this audio track yet.');
+        }
+        return;
+      }
+      if (!resolvedUrl && activeRef) {
         const probeParams = new URLSearchParams({
-          ref: track.streamRef,
+          ref: activeRef,
           mediaId: track.id,
           category: track.category,
         });
@@ -97,7 +111,7 @@ export const MiniAudioPlayer: React.FC<MiniAudioPlayerProps> = ({
         }
 
         const playParams = new URLSearchParams({
-          ref: track.streamRef,
+          ref: activeRef,
           mediaId: track.id,
           category: track.category,
           pt: probeData.playbackTicket,

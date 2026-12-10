@@ -22,6 +22,11 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import { fetchEpisodes } from '../services/firestoreService';
+import {
+  fetchStreamOnDemand,
+  getCachedStream,
+  saveStreamToExternalStore,
+} from '../services/externalStreamStore';
 import { categoryLabel, formatDuration } from '../lib/validators';
 import { auth } from '../lib/firebase';
 import type {
@@ -220,8 +225,18 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
     return idx >= 0 && idx < episodes.length - 1 ? episodes[idx + 1] : null;
   }, [episodes, activeEpisode]);
 
+  const [resolvedStreamRef, setResolvedStreamRef] = useState<string>(() => {
+    const cached = getCachedStream(item.id);
+    return cached?.streamRef || '';
+  });
+
+  useEffect(() => {
+    const cached = getCachedStream(item.id);
+    setResolvedStreamRef(cached?.streamRef || '');
+  }, [item.id]);
+
   const effectiveSourceType = activeEpisode?.sourceType || item.sourceType;
-  const effectiveStreamRef = activeEpisode?.streamRef || item.streamRef;
+  const effectiveStreamRef = activeEpisode?.streamRef || resolvedStreamRef || item.streamRef;
   const effectiveHasSubtitle = activeEpisode ? activeEpisode.hasSubtitle : item.hasSubtitle;
   const effectiveTitle = activeEpisode
     ? `${item.title} — S${activeEpisode.seasonNumber}·E${activeEpisode.episodeNumber}: ${activeEpisode.title}`
@@ -270,7 +285,7 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
     return `/api/stream/sub?ref=${encodeURIComponent(effectiveStreamRef)}&pt=${encodeURIComponent(probe.playbackTicket)}`;
   }, [effectiveHasSubtitle, effectiveStreamRef, probe?.playbackTicket]);
 
-  // Probe stream format, premium entitlement, and HTTP Range support before playback
+  // On-Demand "Load on Play" + Probe stream format, premium entitlement, and HTTP Range support
   useEffect(() => {
     setMediaError(null);
     setRestrictionError(null);
@@ -301,15 +316,6 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
       return;
     }
 
-    if (!effectiveStreamRef) {
-      setProbe({
-        status: 'error',
-        error: 'No playable stream source is configured for this item.',
-      });
-      setMediaError('No playable stream source is configured for this item.');
-      return;
-    }
-
     let cancelled = false;
     setProbing(true);
 
@@ -325,8 +331,55 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
       if (cancelled) return;
       setAuthToken(token);
 
+      // Step 1: On-Demand "Load on Play" resolution (In-memory session cache -> External Stream Store)
+      let activeRef = effectiveStreamRef;
+      const shouldResolveExternally =
+        !activeEpisode?.streamRef && effectiveSourceType !== 'embed' && !isPdf;
+
+      if (shouldResolveExternally) {
+        const memCached = getCachedStream(item.id);
+        if (memCached?.streamRef && !forceRefreshOnProbeRef.current) {
+          activeRef = memCached.streamRef;
+        } else {
+          const onDemand = await fetchStreamOnDemand(item.id, undefined, token);
+          if (cancelled) return;
+          if (onDemand?.streamRef) {
+            activeRef = onDemand.streamRef;
+            setResolvedStreamRef(onDemand.streamRef);
+          } else if (onDemand?.streamUrl) {
+            await saveStreamToExternalStore({
+              id: item.id,
+              streamUrl: onDemand.streamUrl,
+              universalUrl: onDemand.universalUrl,
+              title: item.title,
+            });
+            const updatedCache = getCachedStream(item.id);
+            if (updatedCache?.streamRef) {
+              activeRef = updatedCache.streamRef;
+              setResolvedStreamRef(updatedCache.streamRef);
+            }
+          }
+        }
+      } else if (!activeEpisode?.streamRef && !activeRef) {
+        const onDemand = await fetchStreamOnDemand(item.id, undefined, token);
+        if (cancelled) return;
+        if (onDemand?.streamRef) {
+          activeRef = onDemand.streamRef;
+          setResolvedStreamRef(onDemand.streamRef);
+        }
+      }
+
+      if (!activeRef) {
+        setProbe({
+          status: 'error',
+          error: 'No extracted stream link found for this title yet. Run the extractor or check back shortly.',
+        });
+        setMediaError('No extracted stream link found for this title yet. Run the extractor or check back shortly.');
+        return;
+      }
+
       const params = new URLSearchParams({
-        ref: effectiveStreamRef,
+        ref: activeRef,
         mediaId: item.id,
         category: item.category,
       });

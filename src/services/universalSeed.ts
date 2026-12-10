@@ -136,11 +136,30 @@ export async function ensureRequestedUniversalMovies(
   syncExistingStreams = false
 ): Promise<UniversalSeedSyncSummary> {
   const firestoreItems = catalog.filter((item) => !item.isJellyfin && !item.id.startsWith('jf_'));
+
+  // Fast exit when catalog already holds all seeded lightweight metadata items
+  if (!syncExistingStreams && firestoreItems.length >= REQUESTED_UNIVERSAL_MOVIES.length) {
+    const existingIds = new Set(firestoreItems.map((m) => m.id));
+    const hasAllIds = REQUESTED_UNIVERSAL_MOVIES.every(
+      (req) => existingIds.has(`u_${req.tmdbId}`) || firestoreItems.some((m) => m.tmdbId === req.tmdbId)
+    );
+    if (hasAllIds) {
+      return {
+        added: 0,
+        updated: 0,
+        removedDuplicates: 0,
+        survivingCatalog: firestoreItems,
+      };
+    }
+  }
+
   let secretsMap: Record<string, MediaSourceSecret> = {};
-  try {
-    secretsMap = await fetchAllMediaSourcesAdmin(4000);
-  } catch {
-    secretsMap = {};
+  if (syncExistingStreams) {
+    try {
+      secretsMap = await fetchAllMediaSourcesAdmin(4000);
+    } catch {
+      secretsMap = {};
+    }
   }
 
   // 1. Remove duplicate movies in Firestore catalog while keeping the highest-quality canonical doc
@@ -295,41 +314,14 @@ export async function ensureRequestedUniversalMovies(
     if (existingItem) {
       const merged = mergedSecrets.get(existingItem.id);
       const sec = secretsMap[existingItem.id];
-      const curMediaUrl = (merged?.mediaUrl ?? sec?.mediaUrl ?? '').trim();
       const curUnivUrl = (merged?.universalUrl ?? sec?.universalUrl ?? '').trim();
-      const rawUpdatedAt = sec?.updatedAt as { toMillis?: () => number; seconds?: number } | undefined;
-      const secUpdatedAtMs =
-        typeof rawUpdatedAt?.toMillis === 'function'
-          ? rawUpdatedAt.toMillis()
-          : typeof rawUpdatedAt?.seconds === 'number'
-          ? rawUpdatedAt.seconds * 1000
-          : 0;
-      const hasNewerWorkflowExtract = Boolean(
-        req.mediaUrl &&
-          req.extractedAt &&
-          curMediaUrl !== req.mediaUrl &&
-          req.extractedAt > secUpdatedAtMs
-      );
-      const hasLegacySheguToken =
-        Boolean(req.mediaUrl) &&
-        curMediaUrl.includes('hls.shegu.net') &&
-        curMediaUrl !== req.mediaUrl;
       const needsSync =
         mergedSecrets.has(existingItem.id) ||
-        !curUnivUrl ||
+        (syncExistingStreams && !curUnivUrl) ||
         !existingItem.imdbId ||
-        !existingItem.tmdbId ||
-        (syncExistingStreams &&
-          Boolean(req.mediaUrl) &&
-          (!curMediaUrl || hasLegacySheguToken || hasNewerWorkflowExtract));
+        !existingItem.tmdbId;
 
       if (needsSync) {
-        const nextMediaUrl =
-          syncExistingStreams &&
-          req.mediaUrl &&
-          (!curMediaUrl || hasLegacySheguToken || hasNewerWorkflowExtract)
-            ? req.mediaUrl
-            : curMediaUrl || req.mediaUrl;
         const nextUnivUrl = curUnivUrl || req.universalUrl;
 
         batchEntries.push({
@@ -344,7 +336,7 @@ export async function ensureRequestedUniversalMovies(
             releaseYear: existingItem.releaseYear ?? req.fallback.releaseYear,
             thumbnailUrl: existingItem.thumbnailUrl || req.fallback.posterUrl,
             sourceType: 'direct',
-            mediaUrl: nextMediaUrl,
+            mediaUrl: '',
             embedUrl: merged?.embedUrl ?? sec?.embedUrl ?? '',
             universalUrl: nextUnivUrl,
             subtitleUrl: merged?.subtitleUrl ?? sec?.subtitleUrl ?? '',
@@ -381,7 +373,7 @@ export async function ensureRequestedUniversalMovies(
         releaseYear: req.fallback.releaseYear,
         thumbnailUrl: req.fallback.posterUrl,
         sourceType: 'direct',
-        mediaUrl: req.mediaUrl,
+        mediaUrl: '',
         embedUrl: '',
         universalUrl: req.universalUrl,
         subtitleUrl: '',
