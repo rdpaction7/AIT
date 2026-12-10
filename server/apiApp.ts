@@ -1,3 +1,4 @@
+import child_process from 'child_process';
 import crypto from 'crypto';
 import express from 'express';
 import fs from 'fs';
@@ -587,17 +588,260 @@ function inferInlineContentType(
   return 'video/mp4';
 }
 
+const TRANSCODE_CACHE_DIR = path.resolve('/tmp', 'ait_transcode_cache');
+try {
+  if (!fs.existsSync(TRANSCODE_CACHE_DIR)) {
+    fs.mkdirSync(TRANSCODE_CACHE_DIR, { recursive: true });
+  }
+} catch {}
+
+const inFlightTranscodes = new Map<string, Promise<{ filePath?: string; fallbackOriginal?: boolean }>>();
+const sessionSegmentSequences = new Map<string, string[]>();
+
+function pruneTranscodeCacheIfNeeded() {
+  try {
+    if (!fs.existsSync(TRANSCODE_CACHE_DIR)) return;
+    const files = fs.readdirSync(TRANSCODE_CACHE_DIR);
+    if (files.length <= 500) return;
+    const fileStats = files.map((f) => {
+      const full = path.join(TRANSCODE_CACHE_DIR, f);
+      try {
+        const s = fs.statSync(full);
+        return { name: f, path: full, mtime: s.mtimeMs, size: s.size };
+      } catch {
+        return { name: f, path: full, mtime: 0, size: 0 };
+      }
+    });
+    fileStats.sort((a, b) => a.mtime - b.mtime);
+    const toRemove = fileStats.slice(0, 150);
+    for (const f of toRemove) {
+      try {
+        fs.unlinkSync(f.path);
+      } catch {}
+    }
+  } catch {}
+}
+
+async function getOrTranscodeSegment(
+  url: string,
+  headers: Record<string, string> = {},
+  quality: '1080p' | '720p' | '480p'
+): Promise<{ filePath?: string; fallbackOriginal?: boolean }> {
+  const urlHash = crypto.createHash('md5').update(url).digest('hex');
+  const cacheKey = `${urlHash}_${quality}`;
+  const cachedPath = path.join(TRANSCODE_CACHE_DIR, `${cacheKey}.ts`);
+
+  if (fs.existsSync(cachedPath)) {
+    try {
+      const stat = fs.statSync(cachedPath);
+      if (stat.size > 1024) {
+        return { filePath: cachedPath };
+      }
+    } catch {}
+  }
+
+  const existingInFlight = inFlightTranscodes.get(cacheKey);
+  if (existingInFlight) {
+    return existingInFlight;
+  }
+
+  const transcodePromise = (async () => {
+    const tempIn = path.join(TRANSCODE_CACHE_DIR, `in_${cacheKey}_${Date.now()}.ts`);
+    const tempOut = path.join(TRANSCODE_CACHE_DIR, `out_${cacheKey}_${Date.now()}.ts`);
+
+    try {
+      const upstream = await safeFetchWithRedirects(url, {
+        method: 'GET',
+        headers: {
+          'User-Agent': BROWSER_UA,
+          Referer: 'https://vumeto.xyz/',
+          Origin: 'https://vumeto.xyz',
+          ...headers,
+        },
+      });
+
+      if (!upstream.response.ok && upstream.response.status !== 206) {
+        await upstream.response.body?.cancel().catch(() => {});
+        return { fallbackOriginal: true };
+      }
+
+      const buf = Buffer.from(await upstream.response.arrayBuffer());
+      if (buf.length < 512) {
+        return { fallbackOriginal: true };
+      }
+
+      fs.writeFileSync(tempIn, buf);
+
+      // Scaling filter guarantees even width and height for H.264
+      let scaleFilter = 'scale=w=1280:h=-2:flags=fast_bilinear,pad=ceil(iw/2)*2:ceil(ih/2)*2';
+      let crf = '26';
+      if (quality === '1080p') {
+        scaleFilter = 'scale=w=1920:h=-2:flags=fast_bilinear,pad=ceil(iw/2)*2:ceil(ih/2)*2';
+        crf = '24';
+      } else if (quality === '480p') {
+        scaleFilter = 'scale=w=854:h=-2:flags=fast_bilinear,pad=ceil(iw/2)*2:ceil(ih/2)*2';
+        crf = '28';
+      }
+
+      await new Promise<void>((resolve, reject) => {
+        child_process.execFile(
+          'ffmpeg',
+          [
+            '-y',
+            '-threads',
+            '0',
+            '-i',
+            tempIn,
+            '-vf',
+            scaleFilter,
+            '-c:v',
+            'libx264',
+            '-preset',
+            'ultrafast',
+            '-tune',
+            'zerolatency',
+            '-crf',
+            crf,
+            '-c:a',
+            'copy',
+            '-sn',
+            '-f',
+            'mpegts',
+            tempOut,
+          ],
+          { timeout: 18000 },
+          (err) => {
+            if (err) reject(err);
+            else resolve();
+          }
+        );
+      });
+
+      if (fs.existsSync(tempOut) && fs.statSync(tempOut).size > 1024) {
+        fs.renameSync(tempOut, cachedPath);
+        pruneTranscodeCacheIfNeeded();
+        return { filePath: cachedPath };
+      }
+      return { fallbackOriginal: true };
+    } catch {
+      return { fallbackOriginal: true };
+    } finally {
+      inFlightTranscodes.delete(cacheKey);
+      try {
+        if (fs.existsSync(tempIn)) fs.unlinkSync(tempIn);
+      } catch {}
+      try {
+        if (fs.existsSync(tempOut)) fs.unlinkSync(tempOut);
+      } catch {}
+    }
+  })();
+
+  inFlightTranscodes.set(cacheKey, transcodePromise);
+  return transcodePromise;
+}
+
 function rewriteHlsPlaylist(
   playlistText: string,
   baseUrl: string,
   sid: string,
   ua = '',
-  upstreamHeaders: Record<string, string> = {}
+  upstreamHeaders: Record<string, string> = {},
+  degradeQuality?: '1080p' | '720p' | '480p'
 ): string {
   const lines = playlistText.split(/\r?\n/);
   const uaHash = computeUaHash(ua);
   const exp = Date.now() + HARD_SESSION_MAX_MS;
-  return lines
+
+  const isMaster = lines.some((l) => l.trim().startsWith('#EXT-X-STREAM-INF'));
+
+  if (isMaster) {
+    const variants: Array<{ infLine: string; uriLine: string; bandwidth: number; width: number; height: number }> = [];
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i].trim();
+      if (line.startsWith('#EXT-X-STREAM-INF:')) {
+        let uri = '';
+        for (let j = i + 1; j < lines.length; j++) {
+          const next = lines[j].trim();
+          if (next && !next.startsWith('#')) {
+            uri = next;
+            break;
+          }
+        }
+        const bwMatch = line.match(/BANDWIDTH=(\d+)/i);
+        const resMatch = line.match(/RESOLUTION=(\d+)x(\d+)/i);
+        const bandwidth = bwMatch ? Number(bwMatch[1]) : 0;
+        const width = resMatch ? Number(resMatch[1]) : 0;
+        const height = resMatch ? Number(resMatch[2]) : 0;
+        variants.push({ infLine: line, uriLine: uri, bandwidth, width, height });
+      }
+    }
+
+    const hasUltraOr4k = variants.some((v) => v.width >= 2500 || v.height >= 1400 || v.bandwidth >= 14000000);
+    const hasOnly4kOrFew = variants.length <= 2 && (hasUltraOr4k || variants.some((v) => v.bandwidth >= 8000000));
+
+    if (hasUltraOr4k || hasOnly4kOrFew) {
+      const primaryVariant = variants.reduce(
+        (max, cur) => (cur.bandwidth > max.bandwidth ? cur : max),
+        variants[0]
+      );
+      if (primaryVariant && primaryVariant.uriLine) {
+        const absPrimaryUrl = new URL(primaryVariant.uriLine, baseUrl).toString();
+
+        const makeVariantToken = (q?: '1080p' | '720p' | '480p') => {
+          const segToken = sealToken({
+            sid,
+            url: absPrimaryUrl,
+            uaHash,
+            exp,
+            iat: Date.now(),
+            headers: upstreamHeaders,
+            degradeQuality: q,
+          });
+          return `/api/stream/hls-seg?t=${encodeURIComponent(segToken)}`;
+        };
+
+        const outLines: string[] = ['#EXTM3U', '#EXT-X-VERSION:6', '#EXT-X-INDEPENDENT-SEGMENTS'];
+
+        // 480p Data Saver
+        outLines.push(
+          '#EXT-X-STREAM-INF:BANDWIDTH=750000,AVERAGE-BANDWIDTH=650000,RESOLUTION=854x480,FRAME-RATE=24.000,NAME="480p (Data Saver)"'
+        );
+        outLines.push(makeVariantToken('480p'));
+
+        // 720p Fast HD
+        outLines.push(
+          '#EXT-X-STREAM-INF:BANDWIDTH=1800000,AVERAGE-BANDWIDTH=1600000,RESOLUTION=1280x720,FRAME-RATE=24.000,NAME="720p (Fast)"'
+        );
+        outLines.push(makeVariantToken('720p'));
+
+        // 1080p Fast Full HD
+        outLines.push(
+          '#EXT-X-STREAM-INF:BANDWIDTH=4200000,AVERAGE-BANDWIDTH=3800000,RESOLUTION=1920x1080,FRAME-RATE=24.000,NAME="1080p (Fast)"'
+        );
+        outLines.push(makeVariantToken('1080p'));
+
+        // Original 4K (2160p)
+        const originalBw = Math.max(21000000, primaryVariant.bandwidth || 21000000);
+        const originalRes =
+          primaryVariant.width && primaryVariant.height
+            ? `${primaryVariant.width}x${primaryVariant.height}`
+            : '3840x2160';
+        outLines.push(
+          `#EXT-X-STREAM-INF:BANDWIDTH=${originalBw},AVERAGE-BANDWIDTH=${Math.floor(
+            originalBw * 0.9
+          )},RESOLUTION=${originalRes},FRAME-RATE=24.000,NAME="4K (2160p)"`
+        );
+        outLines.push(makeVariantToken(undefined));
+
+        return outLines.join('\n');
+      }
+    }
+  }
+
+  const segmentUrls: string[] = [];
+  let segIndex = 0;
+
+  const rewritten = lines
     .map((line) => {
       const trimmed = line.trim();
       if (!trimmed) return line;
@@ -613,6 +857,8 @@ function rewriteHlsPlaylist(
               exp,
               iat: Date.now(),
               headers: upstreamHeaders,
+              degradeQuality,
+              seqIndex: segIndex,
             });
             return `URI="/api/stream/hls-seg?t=${encodeURIComponent(segToken)}"`;
           } catch {
@@ -623,6 +869,8 @@ function rewriteHlsPlaylist(
       try {
         const abs = new URL(trimmed, baseUrl).toString();
         validatePublicUrl(abs, false);
+        const currentIdx = segIndex++;
+        segmentUrls.push(abs);
         const segToken = sealToken({
           sid,
           url: abs,
@@ -630,6 +878,8 @@ function rewriteHlsPlaylist(
           exp,
           iat: Date.now(),
           headers: upstreamHeaders,
+          degradeQuality,
+          seqIndex: currentIdx,
         });
         return `/api/stream/hls-seg?t=${encodeURIComponent(segToken)}`;
       } catch {
@@ -637,6 +887,16 @@ function rewriteHlsPlaylist(
       }
     })
     .join('\n');
+
+  if (degradeQuality && segmentUrls.length > 0) {
+    sessionSegmentSequences.set(`${sid}_${degradeQuality}`, segmentUrls);
+    if (sessionSegmentSequences.size > 100) {
+      const firstKey = sessionSegmentSequences.keys().next().value;
+      if (firstKey) sessionSegmentSequences.delete(firstKey);
+    }
+  }
+
+  return rewritten;
 }
 
 function convertSrtToVtt(srtText: string): string {
@@ -1617,7 +1877,7 @@ export function createApiApp(): express.Application {
         res.status(404).json({
           status: 'error',
           errorCode: 'SOURCE_UNAVAILABLE',
-          error: 'No playable stream is currently available for this title or episode.',
+          error: 'This title is currently not available for streaming (unreleased or awaiting upstream source). Please try another title or check back closer to release.',
         });
         return;
       }
@@ -1883,6 +2143,8 @@ export function createApiApp(): express.Application {
       uaHash?: string;
       exp?: number;
       headers?: Record<string, string>;
+      degradeQuality?: '1080p' | '720p' | '480p';
+      seqIndex?: number;
     }>(token);
 
     if (!sealed?.url || !sealed.sid) {
@@ -1896,6 +2158,49 @@ export function createApiApp(): express.Application {
 
     const sessionCheck = validatePlaybackSession(req, res, sealed.sid);
     if (!sessionCheck.ok) return;
+
+    // Check if this is a video segment requesting fast quality degradation
+    const isPlaylistReq =
+      detectFormatFromHints(sealed.url, null) === 'hls' || /\.m3u8(\?|$)/i.test(sealed.url);
+
+    if (sealed.degradeQuality && !isPlaylistReq) {
+      try {
+        const segRes = await getOrTranscodeSegment(
+          sealed.url,
+          sealed.headers || {},
+          sealed.degradeQuality
+        );
+        if (segRes.filePath && fs.existsSync(segRes.filePath)) {
+          const stat = fs.statSync(segRes.filePath);
+          res.status(200);
+          res.setHeader('Content-Type', 'video/mp2t');
+          res.setHeader('Content-Length', stat.size);
+          applyStreamSecurityHeaders(res);
+
+          // Asynchronous lookahead pre-transcoding for next segment
+          if (typeof sealed.seqIndex === 'number') {
+            const seqKey = `${sealed.sid}_${sealed.degradeQuality}`;
+            const seq = sessionSegmentSequences.get(seqKey);
+            const nextUrl = seq?.[sealed.seqIndex + 1];
+            if (nextUrl) {
+              getOrTranscodeSegment(nextUrl, sealed.headers || {}, sealed.degradeQuality).catch(
+                () => {}
+              );
+            }
+          }
+
+          const fileStream = fs.createReadStream(segRes.filePath);
+          fileStream.on('error', () => res.end());
+          res.on('close', () => {
+            if (!res.writableEnded) fileStream.destroy();
+          });
+          fileStream.pipe(res);
+          return;
+        }
+      } catch (err) {
+        console.warn('[HLS Degradation] Fast transcode fallback to direct upstream:', err);
+      }
+    }
 
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 20000);
@@ -1954,7 +2259,16 @@ export function createApiApp(): express.Application {
         res.status(200);
         res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
         applyStreamSecurityHeaders(res);
-        res.send(rewriteHlsPlaylist(text, finalUrl, sealed.sid, ua, sealed.headers || {}));
+        res.send(
+          rewriteHlsPlaylist(
+            text,
+            finalUrl,
+            sealed.sid,
+            ua,
+            sealed.headers || {},
+            sealed.degradeQuality
+          )
+        );
         return;
       }
 

@@ -639,7 +639,10 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
           await new Promise((r) => setTimeout(r, 1000 * (attempt + 1)));
           return requestSession(attempt + 1);
         }
-        const msg = `Streaming session returned an unexpected response (HTTP ${res.status}).`;
+        const msg =
+          res.status === 404
+            ? 'This title is currently not available for streaming (unreleased or awaiting upstream source). Please try another title.'
+            : `Streaming session returned an unexpected response (HTTP ${res.status}).`;
         setProbe({ status: 'error', error: msg });
         setMediaError(msg);
         return;
@@ -667,7 +670,11 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
       if (!res.ok || data.status !== 'ready') {
         if (data.sessionId) revokePlayerSession(data.sessionId, false);
         setProbe(data);
-        setMediaError(data.message || data.error || 'No playable stream is currently available.');
+        const msg =
+          res.status === 404 || (data as { errorCode?: string })?.errorCode === 'SOURCE_UNAVAILABLE'
+            ? data.error || 'This title is currently not available for streaming (unreleased or awaiting upstream source). Please try another title.'
+            : data.message || data.error || 'No playable stream is currently available.';
+        setMediaError(msg);
         return;
       }
 
@@ -804,8 +811,36 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
           const parsedLevels = data.levels
             .map((lvl, index) => {
               const h = Number(lvl.height || 0);
+              const w = Number(lvl.width || 0);
               const br = Number(lvl.bitrate || 0);
-              const label = h > 0 ? `${h}p` : br > 0 ? `${Math.round(br / 1000)}k` : `Q${index + 1}`;
+              const name = typeof lvl.name === 'string' ? lvl.name : '';
+
+              let label = '';
+              if (
+                name &&
+                (name.includes('4K') ||
+                  name.includes('1080p') ||
+                  name.includes('720p') ||
+                  name.includes('480p'))
+              ) {
+                label = name;
+              } else if (w >= 3800 || h >= 2100) {
+                label = '4K (2160p)';
+              } else if (w >= 2500 || h >= 1400) {
+                label = '2K (1440p)';
+              } else if (w >= 1900 || h >= 1000) {
+                label = '1080p (Fast)';
+              } else if (w >= 1200 || h >= 700) {
+                label = '720p (Fast)';
+              } else if (w >= 800 || h >= 450) {
+                label = '480p (Data Saver)';
+              } else if (h > 0) {
+                label = `${h}p`;
+              } else if (br > 0) {
+                label = `${Math.round(br / 1000)}k`;
+              } else {
+                label = `Q${index + 1}`;
+              }
               return { index, height: h, bitrate: br, label };
             })
             .sort((a, b) => b.height - a.height || b.bitrate - a.bitrate)
@@ -818,7 +853,9 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
 
           const prefQ = (preferences.preferredQuality || 'auto').toLowerCase();
           if (prefQ && prefQ !== 'auto') {
-            const matched = parsedLevels.find((l) => l.label.toLowerCase() === prefQ);
+            const matched = parsedLevels.find(
+              (l) => l.label.toLowerCase() === prefQ || l.label.toLowerCase().startsWith(prefQ)
+            );
             if (matched) {
               hls.currentLevel = matched.index;
               setSelectedQuality(matched.index);
@@ -2022,21 +2059,32 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
                       : 'Open AIT Premium'}
                   </button>
                 ) : (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      sessionExpiredRef.current = false;
-                      setSessionExpiredError(false);
-                      pausedAtRef.current = null;
-                      recoverySeekRef.current = currentTime;
-                      shouldAutoPlayOnLoadRef.current = true;
-                      setProbeNonce((n) => n + 1);
-                    }}
-                    className="h-9 px-4 rounded-full border border-neutral-800 text-xs text-white hover:bg-neutral-900 transition-colors inline-flex items-center gap-1.5"
-                  >
-                    <RotateCcw className="w-3.5 h-3.5" />
-                    <span>{sessionExpiredError ? 'Reload Stream' : 'Retry'}</span>
-                  </button>
+                  <div className="flex flex-wrap items-center justify-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        sessionExpiredRef.current = false;
+                        setSessionExpiredError(false);
+                        pausedAtRef.current = null;
+                        recoverySeekRef.current = currentTime;
+                        shouldAutoPlayOnLoadRef.current = true;
+                        setProbeNonce((n) => n + 1);
+                      }}
+                      className="h-9 px-4 rounded-full border border-neutral-800 text-xs text-white hover:bg-neutral-900 transition-colors inline-flex items-center gap-1.5"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      <span>{sessionExpiredError ? 'Reload Stream' : 'Retry'}</span>
+                    </button>
+                    {onBack && (
+                      <button
+                        type="button"
+                        onClick={onBack}
+                        className="h-9 px-4 rounded-full bg-neutral-900 border border-neutral-800 text-xs text-neutral-300 hover:text-white hover:bg-neutral-800 transition-colors"
+                      >
+                        Explore Other Titles
+                      </button>
+                    )}
+                  </div>
                 )}
               </div>
             ) : null}
