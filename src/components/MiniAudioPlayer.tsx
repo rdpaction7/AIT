@@ -70,24 +70,26 @@ export const MiniAudioPlayer: React.FC<MiniAudioPlayerProps> = ({
           token = '';
         }
       }
+      let directFallbackUrl = '';
       if (!resolvedUrl && track.sourceType !== 'embed') {
         const onDemand = await fetchStreamOnDemand(track.id, undefined, token);
+        if (onDemand?.streamUrl) directFallbackUrl = onDemand.streamUrl;
         if (onDemand?.streamRef) {
           activeRef = onDemand.streamRef;
         }
       }
-      if (!resolvedUrl && !activeRef) {
+      if (!resolvedUrl && !activeRef && !directFallbackUrl && !track.id) {
         if (!cancelled) {
           setAudioError('No extracted stream link found for this audio track yet.');
         }
         return;
       }
-      if (!resolvedUrl && activeRef) {
+      if (!resolvedUrl && (activeRef || track.id)) {
         const probeParams = new URLSearchParams({
-          ref: activeRef,
           mediaId: track.id,
           category: track.category,
         });
+        if (activeRef) probeParams.set('ref', activeRef);
         if (forceRefreshRef.current) {
           probeParams.set('refresh', '1');
           forceRefreshRef.current = false;
@@ -98,26 +100,37 @@ export const MiniAudioPlayer: React.FC<MiniAudioPlayerProps> = ({
         const probeRes = await fetch(`/api/stream/probe?${probeParams.toString()}`, { headers });
         const probeData = (await probeRes.json().catch(() => null)) as {
           status?: string;
+          streamRef?: string;
           playbackTicket?: string;
           error?: string;
           message?: string;
         } | null;
 
-        if (!probeRes.ok || !probeData || probeData.status === 'error' || !probeData.playbackTicket) {
+        if (!probeData) {
+          if (probeRes.status === 404 && directFallbackUrl && !/nap\.sleepy\.lat/i.test(directFallbackUrl)) {
+            resolvedUrl = directFallbackUrl;
+          } else {
+            if (!cancelled) {
+              setAudioError(`Streaming proxy returned HTTP ${probeRes.status}.`);
+            }
+            return;
+          }
+        } else if (!probeRes.ok || probeData.status === 'error' || !probeData.playbackTicket) {
           if (!cancelled) {
-            setAudioError(probeData?.message || probeData?.error || 'Audio source unavailable.');
+            setAudioError(probeData.message || probeData.error || 'Audio source unavailable.');
           }
           return;
+        } else {
+          const finalRef = probeData.streamRef || activeRef || '';
+          const playParams = new URLSearchParams({
+            ref: finalRef,
+            mediaId: track.id,
+            category: track.category,
+            pt: probeData.playbackTicket,
+          });
+          if (token) playParams.set('token', token);
+          resolvedUrl = `/api/stream/play?${playParams.toString()}`;
         }
-
-        const playParams = new URLSearchParams({
-          ref: activeRef,
-          mediaId: track.id,
-          category: track.category,
-          pt: probeData.playbackTicket,
-        });
-        if (token) playParams.set('token', token);
-        resolvedUrl = `/api/stream/play?${playParams.toString()}`;
       }
 
       if (cancelled || !resolvedUrl) return;

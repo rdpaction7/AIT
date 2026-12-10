@@ -13,7 +13,6 @@ import {
   Play,
   RotateCcw,
   RotateCw,
-  Server,
   SkipForward,
   Subtitles,
   Volume2,
@@ -25,7 +24,7 @@ import { fetchEpisodes } from '../services/firestoreService';
 import {
   fetchStreamOnDemand,
   getCachedStream,
-  saveStreamToExternalStore,
+  setCachedStream,
 } from '../services/externalStreamStore';
 import { categoryLabel, formatDuration } from '../lib/validators';
 import { auth } from '../lib/firebase';
@@ -57,14 +56,6 @@ interface MediaPlayerViewProps {
 
 const SPEED_VALUES = [0.5, 0.75, 1, 1.25, 1.5, 2];
 
-const STREAM_SERVERS = [
-  { id: 1, name: 'Server 1', label: 'Primary Edge', status: 'Connecting to Server 1...' },
-  { id: 2, name: 'Server 2', label: 'Fast CDN', status: 'Server 1 busy — switching automatically to Server 2...' },
-  { id: 3, name: 'Server 3', label: 'Global Mirror', status: 'Optimizing route — switching to Server 3...' },
-  { id: 4, name: 'Server 4', label: 'High-Speed Node', status: 'Switching automatically to Server 4...' },
-  { id: 5, name: 'Server 5', label: 'Backup Direct', status: 'Finalizing stream on Server 5...' },
-];
-
 export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
   item,
   initialEpisodeId,
@@ -90,9 +81,6 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
   const [authToken, setAuthToken] = useState<string>('');
   const [buffering, setBuffering] = useState(false);
   const [hasFirstFrame, setHasFirstFrame] = useState(false);
-  const [loadingElapsedMs, setLoadingElapsedMs] = useState(0);
-  const [manualServerOffset, setManualServerOffset] = useState(0);
-  const [isSwitchingServer, setIsSwitchingServer] = useState(false);
 
   // Video state
   const containerRef = useRef<HTMLDivElement>(null);
@@ -250,7 +238,9 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
 
   const streamPlayUrl = useMemo(() => {
     if (isJellyfin) return item.jellyfinStreamUrl || '';
-    if (!effectiveStreamRef || !probe || probe.status !== 'ready' || !probe.playbackTicket) {
+    if (!probe || probe.status !== 'ready') return '';
+    if (probe.directUrl) return probe.directUrl;
+    if (!effectiveStreamRef || !probe.playbackTicket) {
       return '';
     }
     const params = new URLSearchParams({
@@ -275,6 +265,7 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
     activeEpisode?.id,
     authToken,
     probe?.status,
+    probe?.directUrl,
     probe?.playbackTicket,
     probe?.transcoded,
     streamOffsetSeconds,
@@ -292,9 +283,6 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
     setProbe(null);
     setBuffering(false);
     setHasFirstFrame(false);
-    setLoadingElapsedMs(0);
-    setManualServerOffset(0);
-    setIsSwitchingServer(false);
     setIsPlaying(false);
     hlsRecoveryInFlightRef.current = false;
     setStreamOffsetSeconds(0);
@@ -331,45 +319,45 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
       if (cancelled) return;
       setAuthToken(token);
 
-      // Step 1: On-Demand "Load on Play" resolution (In-memory session cache -> External Stream Store)
+      // Step 1: On-Demand "Load on Play" resolution (In-memory session cache -> Supabase stream store)
       let activeRef = effectiveStreamRef;
+      let resolvedDirectUrl = '';
+      let resolvedUnivUrl = '';
       const shouldResolveExternally =
         !activeEpisode?.streamRef && effectiveSourceType !== 'embed' && !isPdf;
 
       if (shouldResolveExternally) {
         const memCached = getCachedStream(item.id);
-        if (memCached?.streamRef && !forceRefreshOnProbeRef.current) {
-          activeRef = memCached.streamRef;
+        if (memCached?.streamUrl && !forceRefreshOnProbeRef.current) {
+          resolvedDirectUrl = memCached.streamUrl;
+          resolvedUnivUrl = memCached.universalUrl || '';
+          if (memCached.streamRef) activeRef = memCached.streamRef;
         } else {
           const onDemand = await fetchStreamOnDemand(item.id, undefined, token);
           if (cancelled) return;
+          if (onDemand?.streamUrl) {
+            resolvedDirectUrl = onDemand.streamUrl;
+            resolvedUnivUrl = onDemand.universalUrl || '';
+          }
           if (onDemand?.streamRef) {
             activeRef = onDemand.streamRef;
             setResolvedStreamRef(onDemand.streamRef);
-          } else if (onDemand?.streamUrl) {
-            await saveStreamToExternalStore({
-              id: item.id,
-              streamUrl: onDemand.streamUrl,
-              universalUrl: onDemand.universalUrl,
-              title: item.title,
-            });
-            const updatedCache = getCachedStream(item.id);
-            if (updatedCache?.streamRef) {
-              activeRef = updatedCache.streamRef;
-              setResolvedStreamRef(updatedCache.streamRef);
-            }
           }
         }
       } else if (!activeEpisode?.streamRef && !activeRef) {
         const onDemand = await fetchStreamOnDemand(item.id, undefined, token);
         if (cancelled) return;
+        if (onDemand?.streamUrl) {
+          resolvedDirectUrl = onDemand.streamUrl;
+          resolvedUnivUrl = onDemand.universalUrl || '';
+        }
         if (onDemand?.streamRef) {
           activeRef = onDemand.streamRef;
           setResolvedStreamRef(onDemand.streamRef);
         }
       }
 
-      if (!activeRef) {
+      if (!activeRef && !resolvedDirectUrl && !item.id) {
         setProbe({
           status: 'error',
           error: 'No extracted stream link found for this title yet. Run the extractor or check back shortly.',
@@ -379,10 +367,11 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
       }
 
       const params = new URLSearchParams({
-        ref: activeRef,
         mediaId: item.id,
         category: item.category,
       });
+      if (activeRef) params.set('ref', activeRef);
+      if (resolvedUnivUrl) params.set('universalUrl', resolvedUnivUrl);
       if (activeEpisode?.id) params.set('episodeId', activeEpisode.id);
       if (forceRefreshOnProbeRef.current) {
         params.set('refresh', '1');
@@ -417,6 +406,26 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
       }
 
       if (!data) {
+        // Fallback: if /api/stream/probe returned 404 (unconfigured proxy) and we have a direct CORS-playable URL
+        if (res.status === 404 && resolvedDirectUrl) {
+          const isRefererProtected = /nap\.sleepy\.lat/i.test(resolvedDirectUrl);
+          if (!isRefererProtected) {
+            const isHls = /\.m3u8(\?|$)/i.test(resolvedDirectUrl);
+            setProbe({
+              status: 'ready',
+              format: isHls ? 'hls' : isMusic ? 'audio' : 'mp4',
+              rangeSupported: true,
+              directUrl: resolvedDirectUrl,
+            });
+            return;
+          }
+          const proxyMsg =
+            'Streaming proxy (/api/stream/probe) returned HTTP 404. Redeploy with /api/index.ts enabled to stream this source.';
+          setProbe({ status: 'error', error: proxyMsg });
+          setMediaError(proxyMsg);
+          return;
+        }
+
         const isRateLimited =
           res.status === 429 || /rate\s*exceeded|too\s*many\s*requests/i.test(rawText);
         if ((isRateLimited || res.status >= 502) && attempt < 3 && !cancelled) {
@@ -441,6 +450,22 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
         setMediaError(msg);
         setProbe({ status: 'error', error: msg });
         return;
+      }
+
+      if (data.streamRef) {
+        setResolvedStreamRef(data.streamRef);
+        if (resolvedDirectUrl) {
+          setCachedStream(
+            item.id,
+            {
+              streamUrl: resolvedDirectUrl,
+              streamRef: data.streamRef,
+              universalUrl: resolvedUnivUrl || undefined,
+              cachedAt: Date.now(),
+            },
+            resolvedUnivUrl || undefined
+          );
+        }
       }
 
       setProbe(data);
@@ -987,63 +1012,8 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
     !mediaError &&
     (probing || (!hasFirstFrame && Boolean(streamPlayUrl)));
 
-  useEffect(() => {
-    if (!isInitialStageLoading) return;
-    const startedAt = Date.now();
-    const timer = setInterval(() => {
-      setLoadingElapsedMs(Date.now() - startedAt);
-    }, 250);
-    return () => clearInterval(timer);
-  }, [isInitialStageLoading, probeNonce, item.id, activeEpisode?.id]);
-
-  const autoServerIndex = useMemo(() => {
-    if (loadingElapsedMs < 3500) return 0;
-    if (loadingElapsedMs < 8000) return 1;
-    if (loadingElapsedMs < 13500) return 2;
-    if (loadingElapsedMs < 20000) return 3;
-    return 4 + Math.floor((loadingElapsedMs - 20000) / 7000);
-  }, [loadingElapsedMs]);
-
-  const activeServerIndex = (autoServerIndex + manualServerOffset) % STREAM_SERVERS.length;
-  const activeServer = STREAM_SERVERS[activeServerIndex];
-
-  const prevServerIndexRef = useRef<number>(0);
-  useEffect(() => {
-    if (!isInitialStageLoading) {
-      prevServerIndexRef.current = activeServerIndex;
-      setIsSwitchingServer(false);
-      return;
-    }
-    if (activeServerIndex !== prevServerIndexRef.current) {
-      prevServerIndexRef.current = activeServerIndex;
-      setIsSwitchingServer(true);
-      const t = setTimeout(() => setIsSwitchingServer(false), 1100);
-      return () => clearTimeout(t);
-    }
-  }, [activeServerIndex, manualServerOffset, isInitialStageLoading]);
-
-  const loadingProgressPct = useMemo(() => {
-    const base = Math.round(10 + 84 * (1 - Math.exp(-loadingElapsedMs / 10500)));
-    if (!probing && streamPlayUrl && !hasFirstFrame) {
-      return Math.min(96, Math.max(84, base));
-    }
-    return Math.min(93, Math.max(10, base));
-  }, [loadingElapsedMs, probing, streamPlayUrl, hasFirstFrame]);
-
-  const handleManualServerSwitch = () => {
-    setManualServerOffset((prev) => prev + 1);
-    setIsSwitchingServer(true);
-    if (!probing && streamPlayUrl && !hasFirstFrame) {
-      forceRefreshOnProbeRef.current = true;
-      setProbeNonce((n) => n + 1);
-    }
-  };
-
   const streamingStatusText = useMemo(() => {
-    if (isInitialStageLoading) {
-      return `${activeServer.name} · ${activeServer.label}`;
-    }
-    if (probing) return 'Checking stream';
+    if (probing) return 'Loading stream';
     if (mediaError) return 'Unavailable';
     if (!probe || probe.status !== 'ready') return 'Connecting';
     if (probe.format === 'embed') return 'External Embed';
@@ -1052,7 +1022,7 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
     }
     const fmt = (probe.format || 'stream').toUpperCase();
     return probe.rangeSupported ? `${fmt} · Seekable` : `${fmt} · Direct Stream`;
-  }, [isInitialStageLoading, activeServer, probing, mediaError, probe]);
+  }, [probing, mediaError, probe]);
 
   const progressPct = effectiveDuration > 0 ? Math.min(100, (displayTime / effectiveDuration) * 100) : 0;
   const bufferedPct =
@@ -1804,93 +1774,10 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
               </div>
             ) : null}
 
-            {/* Staged Loading Screen & Automatic Server Switcher Overlay */}
+            {/* Minimal Monochrome Loading Spinner (zero fake progress / server switcher) */}
             {isInitialStageLoading && (
-              <div className="absolute inset-0 z-20 bg-black flex flex-col items-center justify-center px-6 text-center overflow-hidden">
-                {item.thumbnailUrl && (
-                  <img
-                    src={item.thumbnailUrl}
-                    alt=""
-                    aria-hidden="true"
-                    className="absolute inset-0 w-full h-full object-cover opacity-15 blur-xl scale-110 pointer-events-none"
-                  />
-                )}
-                <div className="relative z-10 w-full max-w-sm space-y-5">
-                  <div className="flex flex-col items-center gap-3">
-                    <div className="w-12 h-12 rounded-full border border-neutral-700 bg-black/80 flex items-center justify-center">
-                      <Loader2 className="w-5 h-5 text-white animate-spin" />
-                    </div>
-                    <div className="space-y-1">
-                      <p className="text-sm font-medium text-white">
-                        {isSwitchingServer
-                          ? `Auto-switching to ${activeServer.name}...`
-                          : !probing && streamPlayUrl
-                          ? `Buffering HD playback on ${activeServer.name}...`
-                          : activeServer.status}
-                      </p>
-                      <p className="text-xs text-neutral-400">
-                        {activeServer.name} · {activeServer.label}
-                      </p>
-                    </div>
-                  </div>
-
-                  {/* Smooth Progress Bar */}
-                  <div className="space-y-2">
-                    <div className="w-full h-1.5 bg-neutral-900 rounded-full overflow-hidden border border-neutral-800">
-                      <div
-                        className="h-full bg-white rounded-full transition-all duration-500 ease-out"
-                        style={{ width: `${loadingProgressPct}%` }}
-                      />
-                    </div>
-                    <div className="flex items-center justify-between text-[11px] font-mono-tabular text-neutral-500">
-                      <span>{activeServer.name}</span>
-                      <span>{loadingProgressPct}%</span>
-                    </div>
-                  </div>
-
-                  {/* Automatic Server Switch Nodes */}
-                  <div className="grid grid-cols-5 gap-1.5">
-                    {STREAM_SERVERS.map((srv, idx) => {
-                      const isActive = idx === activeServerIndex;
-                      const isTried = idx < activeServerIndex;
-                      return (
-                        <button
-                          key={srv.id}
-                          type="button"
-                          onClick={() => {
-                            setManualServerOffset(
-                              (idx - autoServerIndex + STREAM_SERVERS.length * 10) %
-                                STREAM_SERVERS.length
-                            );
-                            setIsSwitchingServer(true);
-                            if (!probing && streamPlayUrl && !hasFirstFrame) {
-                              forceRefreshOnProbeRef.current = true;
-                              setProbeNonce((n) => n + 1);
-                            }
-                          }}
-                          className={`h-8 rounded-lg border text-[11px] font-mono-tabular transition-colors flex items-center justify-center gap-1 ${
-                            isActive
-                              ? 'bg-white text-black border-white font-medium'
-                              : isTried
-                              ? 'bg-neutral-950 text-neutral-500 border-neutral-800'
-                              : 'bg-black/70 text-neutral-300 border-neutral-800 hover:border-neutral-600'
-                          }`}
-                        >
-                          <span>S{srv.id}</span>
-                        </button>
-                      );
-                    })}
-                  </div>
-
-                  <button
-                    type="button"
-                    onClick={handleManualServerSwitch}
-                    className="h-8 px-3.5 rounded-lg border border-neutral-800 bg-black/70 text-xs text-neutral-300 hover:text-white hover:border-neutral-600 transition-colors inline-flex items-center gap-1.5"
-                  >
-                    <Server className="w-3.5 h-3.5" />
-                    <span>Switch Server</span>
-                  </button>
-                </div>
+              <div className="pointer-events-none absolute inset-0 z-20 bg-black flex items-center justify-center">
+                <Loader2 className="w-7 h-7 text-white animate-spin" />
               </div>
             )}
           </div>

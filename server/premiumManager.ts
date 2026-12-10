@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import type {
@@ -12,7 +13,12 @@ import type {
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const DATA_DIR = path.resolve(__dirname, '..', 'data');
+const IS_SERVERLESS = Boolean(
+  process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME || process.env.NOW_REGION
+);
+const DATA_DIR = IS_SERVERLESS
+  ? path.join(os.tmpdir(), 'ait-data')
+  : path.resolve(__dirname, '..', 'data');
 const STORE_FILE = path.join(DATA_DIR, 'premium_data.json');
 
 const AD_SESSION_SECRET = process.env.AD_SESSION_SECRET || 'ait-super-secure-ad-hmac-2026';
