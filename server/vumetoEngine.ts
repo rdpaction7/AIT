@@ -18,6 +18,7 @@ export interface ResolvedVumetoStream {
   subtitleUrl?: string;
   durationSeconds?: number | null;
   provider: string;
+  directSegmentProxy?: boolean;
 }
 
 export interface TmdbLookupResult {
@@ -214,30 +215,79 @@ function buildVumetoMediaHeaders(embedUrl: string, sessionToken: string): Record
   };
 }
 
+async function canLoadHlsSegmentWithoutReferer(
+  playlistUrl: string,
+  upstreamHeaders: Record<string, string>,
+  validateUrl: SafeUrlValidator
+): Promise<boolean> {
+  try {
+    let currentUrl = validateUrl(playlistUrl, false).toString();
+    let baseHeaders = { 'User-Agent': BROWSER_UA, Accept: '*/*', ...upstreamHeaders };
+    for (let depth = 0; depth < 2; depth += 1) {
+      const res = await fetch(currentUrl, {
+        headers: baseHeaders,
+        signal: AbortSignal.timeout(3000),
+      });
+      if (!res.ok) return false;
+      const text = await res.text();
+      const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+      const firstRef = lines.find((l) => !l.startsWith('#'));
+      if (!firstRef) return false;
+      const resolved = validateUrl(new URL(firstRef, currentUrl).toString(), false).toString();
+      if (/\.m3u8(\?|$)/i.test(new URL(resolved).pathname)) {
+        currentUrl = resolved;
+        continue;
+      }
+      const segProbe = await fetch(resolved, {
+        method: 'GET',
+        headers: {
+          'User-Agent': BROWSER_UA,
+          Accept: '*/*',
+          Origin: 'https://example.com',
+          Range: 'bytes=0-1',
+        },
+        signal: AbortSignal.timeout(3000),
+      });
+      const acao = segProbe.headers.get('access-control-allow-origin') || '';
+      await segProbe.body?.cancel().catch(() => {});
+      return (segProbe.ok || segProbe.status === 206) && (acao === '*' || Boolean(acao));
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 async function resolveFromAniembed(
   aniembedUrl: string,
   episode: number,
   dub: 'sub' | 'dub',
-  validateUrl: SafeUrlValidator
+  validateUrl: SafeUrlValidator,
+  animeSlugHint = ''
 ): Promise<ResolvedVumetoStream | null> {
   try {
-    const safeEmbed = validateUrl(aniembedUrl, true).toString();
-    const res = await fetch(safeEmbed, {
-      headers: {
-        'User-Agent': BROWSER_UA,
-        Referer: `${VUMETO_BASE}/`,
-        Accept: 'text/html,application/xhtml+xml,*/*',
-      },
-      signal: AbortSignal.timeout(7000),
-    });
-    if (!res.ok) return null;
-    const html = await res.text();
-    const idMatch = html.match(/id:\s*"([a-z0-9-]+)"/i);
-    const animeSlug = idMatch?.[1] || '';
+    let animeSlug = String(animeSlugHint || '').trim();
+    if (!animeSlug) {
+      const safeEmbed = validateUrl(aniembedUrl, true).toString();
+      const res = await fetch(safeEmbed, {
+        headers: {
+          'User-Agent': BROWSER_UA,
+          Referer: `${VUMETO_BASE}/`,
+          Accept: 'text/html,application/xhtml+xml,*/*',
+        },
+        signal: AbortSignal.timeout(7000),
+      });
+      if (!res.ok) return null;
+      const html = await res.text();
+      const slugMatch =
+        html.match(/animeId["']?\s*[:=]\s*["']([a-z0-9-]+)["']/i) ||
+        html.match(/id\s*:\s*["']([a-z0-9]+(?:-[a-z0-9]+)+)["']/i);
+      animeSlug = slugMatch?.[1] || '';
+    }
     if (!animeSlug) return null;
 
     const preferredProviders =
-      dub === 'dub' ? ['nero', 'yuki', 'sora', 'zuna'] : ['nero', 'zuna', 'yuki', 'sora'];
+      dub === 'dub' ? ['zuna', 'yuki', 'nero', 'sora'] : ['zuna', 'yuki', 'nero', 'sora'];
 
     for (const providerId of preferredProviders) {
       try {
@@ -316,12 +366,17 @@ async function resolveFromAniembed(
             );
             if (!check.ok) continue;
 
+            const directSegmentProxy = isHls
+              ? await canLoadHlsSegmentWithoutReferer(safeStream, apiHeaders, validateUrl)
+              : false;
+
             return {
               url: safeStream,
               format: isHls ? 'hls' : 'mp4',
               headers: apiHeaders,
               subtitleUrl: engSub?.url ? validateUrl(engSub.url, false).toString() : undefined,
               provider: `anime-${providerId}`,
+              directSegmentProxy,
             };
           } catch {
             continue;
@@ -548,15 +603,23 @@ export async function resolveVumetoStream(params: {
         });
         if (!rRes.ok) continue;
         const json = (await rRes.json().catch(() => null)) as {
+          target?: { animeId?: string };
           sources?: Array<{ url?: string; label?: string; type?: string }>;
         } | null;
         const sources = Array.isArray(json?.sources) ? json.sources : [];
+        const animeSlugHint = String(json?.target?.animeId || '').trim();
 
         const matchingSource =
           sources.find((s) => String(s.url || '').includes(`lang=${normDub}`)) ||
           sources[0];
-        if (matchingSource?.url && matchingSource.url.includes('aniembed.se')) {
-          resolved = await resolveFromAniembed(matchingSource.url, normEp, normDub, validateUrl);
+        if ((matchingSource?.url && matchingSource.url.includes('aniembed.se')) || animeSlugHint) {
+          resolved = await resolveFromAniembed(
+            matchingSource?.url || `${ANIEMBED_BASE}/e/${attempt.idVal}/${normEp}?lang=${normDub}`,
+            normEp,
+            normDub,
+            validateUrl,
+            animeSlugHint
+          );
           if (resolved) break;
         }
       } catch {

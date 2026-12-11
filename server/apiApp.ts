@@ -2079,9 +2079,7 @@ export function createApiApp(): express.Application {
       .trim()
       .replace(/\/+$/, '');
     const useDirectSegmentProxy =
-      resolved.format === 'hls' &&
-      (Boolean(resolved.directSegmentProxy) ||
-        ((category === 'anime' || Boolean(anilistIdNum)) && Boolean(cfWorkerBase)));
+      resolved.format === 'hls' && Boolean(resolved.directSegmentProxy);
 
     let finalStreamUrl = `/api/stream/play?sid=${encodeURIComponent(sid)}&lt=${encodeURIComponent(leaseToken)}`;
     if (useDirectSegmentProxy) {
