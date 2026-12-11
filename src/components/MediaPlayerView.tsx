@@ -3,8 +3,11 @@ import Hls from 'hls.js';
 import {
   AlertCircle,
   ArrowLeft,
+  Check,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  Languages,
   Loader2,
   Lock,
   Maximize2,
@@ -125,6 +128,8 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
   const [controlsVisible, setControlsVisible] = useState(true);
   const [speedMenuOpen, setSpeedMenuOpen] = useState(false);
   const [qualityMenuOpen, setQualityMenuOpen] = useState(false);
+  const [langMenuOpen, setLangMenuOpen] = useState(false);
+  const [selectedLanguage, setSelectedLanguage] = useState<string>('English');
   const [qualityLevels, setQualityLevels] = useState<
     Array<{ index: number; height: number; bitrate: number; label: string }>
   >([]);
@@ -164,6 +169,7 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
   const lastAutoRecoveryAtRef = useRef<number>(0);
   const forceRefreshOnProbeRef = useRef<boolean>(false);
   const recoverySeekRef = useRef<number>(0);
+  const userExplicitLanguageRef = useRef<boolean>(false);
 
   const isTmdbEpisodic =
     (item.category === 'tv_show' || item.category === 'anime') &&
@@ -544,6 +550,8 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
     setSelectedQuality(-1);
     setActiveAutoHeight(null);
     setQualityMenuOpen(false);
+    setLangMenuOpen(false);
+    userExplicitLanguageRef.current = false;
     initialResumeDoneRef.current = false;
 
     if (!authReady) {
@@ -605,6 +613,7 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
         season: resolvedSeason,
         episode: resolvedEpisode,
         dub: animeDub,
+        language: selectedLanguage,
         episodeId: activeEpisodeId || undefined,
         streamRef: effectiveStreamRef || undefined,
         forceRefresh: forceRefreshOnProbeRef.current,
@@ -687,6 +696,9 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
       sessionIdRef.current = data.sessionId || '';
       pauseTimeoutMsRef.current = (data.pauseTimeoutSeconds || 1800) * 1000;
       pausedAtRef.current = null;
+      if (data.language && !userExplicitLanguageRef.current && data.language !== selectedLanguage) {
+        setSelectedLanguage(data.language);
+      }
       setProbe(data);
     };
 
@@ -717,6 +729,7 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
     resolvedSeason,
     resolvedEpisode,
     animeDub,
+    selectedLanguage,
     activeEpisodeId,
     isJellyfin,
     isMusic,
@@ -990,17 +1003,18 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
       hideControlsTimerRef.current = null;
     }
     setControlsVisible(true);
-    if (isPlaying && !speedMenuOpen && !qualityMenuOpen && !isScrubbing) {
+    if (isPlaying && !speedMenuOpen && !qualityMenuOpen && !langMenuOpen && !isScrubbing) {
       hideControlsTimerRef.current = setTimeout(() => {
         setControlsVisible(false);
       }, 3200);
     }
-  }, [isPlaying, speedMenuOpen, qualityMenuOpen, isScrubbing]);
+  }, [isPlaying, speedMenuOpen, qualityMenuOpen, langMenuOpen, isScrubbing]);
 
   const handleStageTap = useCallback(() => {
-    if (speedMenuOpen || qualityMenuOpen) {
+    if (speedMenuOpen || qualityMenuOpen || langMenuOpen) {
       setSpeedMenuOpen(false);
       setQualityMenuOpen(false);
+      setLangMenuOpen(false);
       scheduleHideControls();
       return;
     }
@@ -1015,10 +1029,10 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
       }
       setControlsVisible(false);
     }
-  }, [controlsVisible, isPlaying, qualityMenuOpen, scheduleHideControls, speedMenuOpen]);
+  }, [controlsVisible, isPlaying, qualityMenuOpen, scheduleHideControls, speedMenuOpen, langMenuOpen]);
 
   useEffect(() => {
-    if (!isPlaying || speedMenuOpen || qualityMenuOpen || isScrubbing) {
+    if (!isPlaying || speedMenuOpen || qualityMenuOpen || langMenuOpen || isScrubbing) {
       if (hideControlsTimerRef.current) {
         clearTimeout(hideControlsTimerRef.current);
         hideControlsTimerRef.current = null;
@@ -1030,7 +1044,41 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
     return () => {
       if (hideControlsTimerRef.current) clearTimeout(hideControlsTimerRef.current);
     };
-  }, [isPlaying, speedMenuOpen, qualityMenuOpen, isScrubbing, scheduleHideControls]);
+  }, [isPlaying, speedMenuOpen, qualityMenuOpen, langMenuOpen, isScrubbing, scheduleHideControls]);
+
+  const availableLanguages = useMemo(() => {
+    if (item.category === 'anime') {
+      return ['Japanese (Sub)', 'English (Dub)'];
+    }
+    if (Array.isArray(probe?.availableLanguages) && probe.availableLanguages.length > 0) {
+      return probe.availableLanguages;
+    }
+    return [selectedLanguage || 'English'];
+  }, [item.category, probe?.availableLanguages, selectedLanguage]);
+
+  const handleSelectLanguage = (lang: string) => {
+    if (lang === selectedLanguage) {
+      setLangMenuOpen(false);
+      return;
+    }
+    userExplicitLanguageRef.current = true;
+    setLangMenuOpen(false);
+    setQualityMenuOpen(false);
+    setSpeedMenuOpen(false);
+    recoverySeekRef.current = streamOffsetSeconds + (videoRef.current?.currentTime || 0);
+    shouldAutoPlayOnLoadRef.current = !videoRef.current?.paused || isPlaying;
+    setSelectedLanguage(lang);
+    if (item.category === 'anime') {
+      if (lang.toLowerCase().includes('dub') || lang.toLowerCase().includes('english')) {
+        setAnimeDub('dub');
+      } else {
+        setAnimeDub('sub');
+      }
+    }
+    forceRefreshOnProbeRef.current = true;
+    setSeekNotice(`Switching server for ${lang}...`);
+    setProbeNonce((n) => n + 1);
+  };
 
   const effectiveDuration = probe?.transcoded
     ? probe.durationSeconds ||
@@ -1863,19 +1911,32 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
                   </div>
                 )}
 
-                {/* Bottom Controls */}
+                {/* Bottom Controls (Responsive, spacious, zero text collision) */}
                 <div
                   onClick={(e) => e.stopPropagation()}
                   onPointerDown={(e) => {
                     e.stopPropagation();
                     scheduleHideControls();
                   }}
-                  className={`absolute inset-x-0 bottom-0 z-30 [transform:translateZ(0)] bg-gradient-to-t from-black/95 via-black/65 to-transparent pt-8 pb-[max(0.65rem,env(safe-area-inset-bottom))] px-[max(0.75rem,env(safe-area-inset-left))] sm:px-4 transition-opacity duration-200 ${
-                    controlsVisible || !isPlaying || speedMenuOpen || qualityMenuOpen
+                  className={`absolute inset-x-0 bottom-0 z-30 [transform:translateZ(0)] bg-gradient-to-t from-black/95 via-black/75 to-transparent pt-8 pb-[max(0.65rem,env(safe-area-inset-bottom))] px-[max(0.75rem,env(safe-area-inset-left))] sm:px-4 transition-opacity duration-200 ${
+                    controlsVisible || !isPlaying || speedMenuOpen || qualityMenuOpen || langMenuOpen
                       ? 'opacity-100 pointer-events-auto'
                       : 'opacity-0 pointer-events-none'
                   }`}
                 >
+                  {/* Time preview header row directly above the scrubber */}
+                  <div className="flex items-center justify-between text-[11px] font-mono-tabular text-neutral-300 px-1 mb-1 pointer-events-none select-none">
+                    <span className="font-medium text-white/95">
+                      {scrubPreviewTime !== null
+                        ? formatDuration(scrubPreviewTime)
+                        : formatDuration(displayTime) || '0:00'}
+                    </span>
+                    <span className="text-neutral-400">
+                      {formatDuration(effectiveDuration) || '0:00'}
+                    </span>
+                  </div>
+
+                  {/* Scrubber bar */}
                   <div
                     ref={scrubTrackRef}
                     role="slider"
@@ -1917,12 +1978,14 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
                       />
                     </div>
                     <div
-                      className="absolute w-3 h-3 -ml-1.5 rounded-full bg-white shadow transition-transform scale-90 group-hover:scale-110 pointer-events-none"
+                      className="absolute w-3.5 h-3.5 -ml-[7px] rounded-full bg-white shadow-md transition-transform scale-95 group-hover:scale-110 pointer-events-none"
                       style={{ left: `${progressPct}%` }}
                     />
                   </div>
 
-                  <div className="flex items-center justify-between gap-2 h-9">
+                  {/* Action buttons row */}
+                  <div className="flex items-center justify-between gap-1 sm:gap-2 h-9 mt-1">
+                    {/* Left: Play/Pause, Mute, Volume, Language selector */}
                     <div className="flex items-center gap-1 sm:gap-2 min-w-0">
                       <button
                         type="button"
@@ -1933,7 +1996,7 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
                         {isPlaying ? (
                           <Pause className="w-4 h-4" fill="#ffffff" />
                         ) : (
-                          <Play className="w-4 h-4" fill="#ffffff" />
+                          <Play className="w-4 h-4 ml-0.5" fill="#ffffff" />
                         )}
                       </button>
 
@@ -1983,7 +2046,7 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
                           window.addEventListener('pointermove', onMove);
                           window.addEventListener('pointerup', onUp);
                         }}
-                        className="hidden sm:flex items-center w-16 h-6 cursor-pointer touch-none"
+                        className="hidden md:flex items-center w-16 h-6 cursor-pointer touch-none shrink-0"
                       >
                         <div className="w-full h-1 bg-white/25 rounded-full overflow-hidden">
                           <div
@@ -1993,34 +2056,113 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
                         </div>
                       </div>
 
-                      <span className="text-[11px] font-mono-tabular text-neutral-300 whitespace-nowrap pl-1">
-                        {formatDuration(displayTime) || '0:00'}
-                        <span className="text-neutral-500 mx-1">/</span>
-                        {formatDuration(effectiveDuration) || '0:00'}
-                      </span>
+                      {/* Language / Audio Switcher Pill */}
+                      {availableLanguages.length > 0 && (
+                        <div className="relative shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setLangMenuOpen((o) => !o);
+                              setQualityMenuOpen(false);
+                              setSpeedMenuOpen(false);
+                            }}
+                            className={`h-8 px-2 sm:px-2.5 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 transition-colors shrink-0 ${
+                              langMenuOpen
+                                ? 'bg-white text-black font-semibold'
+                                : 'text-neutral-200 hover:text-white hover:bg-white/10 bg-white/5 border border-white/10'
+                            }`}
+                            aria-label="Audio language"
+                            title={`Audio: ${selectedLanguage}`}
+                          >
+                            <Languages className="w-3.5 h-3.5 shrink-0" />
+                            <span className="max-w-[75px] sm:max-w-[105px] truncate text-[11px] sm:text-xs">
+                              {selectedLanguage}
+                            </span>
+                            <ChevronDown className="w-3 h-3 opacity-60 shrink-0" />
+                          </button>
+
+                          {langMenuOpen && (
+                            <div className="absolute left-0 bottom-10 z-40 bg-black/95 backdrop-blur-md border border-neutral-800 rounded-xl py-1.5 shadow-2xl min-w-[140px] max-w-[200px] overflow-hidden">
+                              <div className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wider text-neutral-400 border-b border-neutral-800/80 mb-1">
+                                Audio Server
+                              </div>
+                              {availableLanguages.map((lang) => {
+                                const isSelected =
+                                  lang.toLowerCase() === selectedLanguage.toLowerCase() ||
+                                  (selectedLanguage.toLowerCase().includes('hindi') &&
+                                    lang.toLowerCase().includes('hindi')) ||
+                                  (selectedLanguage.toLowerCase().includes('english') &&
+                                    lang.toLowerCase().includes('english'));
+                                return (
+                                  <button
+                                    key={lang}
+                                    type="button"
+                                    onClick={() => handleSelectLanguage(lang)}
+                                    className={`w-full px-3 py-2 text-left text-xs transition-colors flex items-center justify-between gap-2 ${
+                                      isSelected
+                                        ? 'bg-white text-black font-medium'
+                                        : 'text-neutral-300 hover:bg-neutral-900 hover:text-white'
+                                    }`}
+                                  >
+                                    <span className="truncate">{lang}</span>
+                                    {isSelected && <Check className="w-3.5 h-3.5 shrink-0" />}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      )}
                     </div>
 
+                    {/* Right: Subtitles CC, Quality, Speed, Fullscreen */}
                     <div className="flex items-center gap-1 shrink-0 relative">
+                      {subtitleProxyUrl && (
+                        <button
+                          type="button"
+                          onClick={() => setSubtitlesOn((s) => !s)}
+                          className={`h-8 px-2 rounded-lg text-xs inline-flex items-center gap-1 transition-colors shrink-0 ${
+                            subtitlesOn
+                              ? 'bg-white text-black font-medium'
+                              : 'text-neutral-300 hover:text-white hover:bg-white/10'
+                          }`}
+                          aria-label="Toggle subtitles"
+                        >
+                          <Subtitles className="w-3.5 h-3.5 shrink-0" />
+                          <span className="text-[11px] font-semibold">CC</span>
+                        </button>
+                      )}
+
                       {probe?.format === 'hls' && qualityLevels.length > 0 && (
-                        <div className="relative">
+                        <div className="relative shrink-0">
                           <button
                             type="button"
                             onClick={() => {
                               setQualityMenuOpen((o) => !o);
                               setSpeedMenuOpen(false);
+                              setLangMenuOpen(false);
                             }}
-                            className="h-8 px-2.5 rounded-lg text-xs font-mono-tabular text-neutral-200 hover:text-white hover:bg-white/10 transition-colors whitespace-nowrap"
+                            className={`h-8 px-2 rounded-lg text-[11px] sm:text-xs font-mono-tabular transition-colors whitespace-nowrap shrink-0 ${
+                              qualityMenuOpen
+                                ? 'bg-white text-black font-semibold'
+                                : 'text-neutral-200 hover:text-white hover:bg-white/10'
+                            }`}
                             aria-label="Video quality"
                           >
                             {selectedQuality === -1
                               ? activeAutoHeight
-                                ? `Auto (${activeAutoHeight}p)`
+                                ? `${activeAutoHeight}p`
                                 : 'Auto'
-                              : qualityLevels.find((q) => q.index === selectedQuality)?.label || 'Quality'}
+                              : qualityLevels
+                                  .find((q) => q.index === selectedQuality)
+                                  ?.label.replace(/\s*\(.*?\)/, '') || 'Auto'}
                           </button>
 
                           {qualityMenuOpen && (
-                            <div className="absolute right-0 bottom-10 z-30 bg-black border border-neutral-800 rounded-xl py-1 shadow-xl min-w-[116px]">
+                            <div className="absolute right-0 bottom-10 z-40 bg-black/95 backdrop-blur-md border border-neutral-800 rounded-xl py-1.5 shadow-2xl min-w-[124px]">
+                              <div className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wider text-neutral-400 border-b border-neutral-800/80 mb-1">
+                                Quality
+                              </div>
                               <button
                                 type="button"
                                 onClick={() => {
@@ -2028,13 +2170,14 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
                                   if (hlsRef.current) hlsRef.current.currentLevel = -1;
                                   setQualityMenuOpen(false);
                                 }}
-                                className={`w-full px-3 py-1.5 text-left text-xs font-mono-tabular transition-colors ${
+                                className={`w-full px-3 py-1.5 text-left text-xs font-mono-tabular transition-colors flex items-center justify-between ${
                                   selectedQuality === -1
                                     ? 'bg-white text-black font-medium'
                                     : 'text-neutral-300 hover:bg-neutral-900 hover:text-white'
                                 }`}
                               >
-                                Auto{activeAutoHeight ? ` (${activeAutoHeight}p)` : ''}
+                                <span>Auto{activeAutoHeight ? ` (${activeAutoHeight}p)` : ''}</span>
+                                {selectedQuality === -1 && <Check className="w-3.5 h-3.5" />}
                               </button>
                               {qualityLevels.map((lvl) => (
                                 <button
@@ -2045,13 +2188,16 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
                                     if (hlsRef.current) hlsRef.current.currentLevel = lvl.index;
                                     setQualityMenuOpen(false);
                                   }}
-                                  className={`w-full px-3 py-1.5 text-left text-xs font-mono-tabular transition-colors ${
+                                  className={`w-full px-3 py-1.5 text-left text-xs font-mono-tabular transition-colors flex items-center justify-between ${
                                     selectedQuality === lvl.index
                                       ? 'bg-white text-black font-medium'
                                       : 'text-neutral-300 hover:bg-neutral-900 hover:text-white'
                                   }`}
                                 >
-                                  {lvl.label}
+                                  <span>{lvl.label}</span>
+                                  {selectedQuality === lvl.index && (
+                                    <Check className="w-3.5 h-3.5" />
+                                  )}
                                 </button>
                               ))}
                             </div>
@@ -2059,56 +2205,51 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
                         </div>
                       )}
 
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setSpeedMenuOpen((o) => !o);
-                          setQualityMenuOpen(false);
-                        }}
-                        className="h-8 px-2.5 rounded-lg text-xs font-mono-tabular text-neutral-200 hover:text-white hover:bg-white/10 transition-colors whitespace-nowrap"
-                        aria-label="Playback speed"
-                      >
-                        {playbackRate}x
-                      </button>
-
-                      {speedMenuOpen && (
-                        <div className="absolute right-0 bottom-10 z-30 bg-black border border-neutral-800 rounded-xl py-1 shadow-xl min-w-[78px]">
-                          {SPEED_VALUES.map((val) => (
-                            <button
-                              key={val}
-                              type="button"
-                              onClick={() => {
-                                setPlaybackRate(val);
-                                if (videoRef.current) videoRef.current.playbackRate = val;
-                                setSpeedMenuOpen(false);
-                              }}
-                              className={`w-full px-3 py-1.5 text-left text-xs font-mono-tabular transition-colors ${
-                                playbackRate === val
-                                  ? 'bg-white text-black font-medium'
-                                  : 'text-neutral-300 hover:bg-neutral-900 hover:text-white'
-                              }`}
-                            >
-                              {val}x
-                            </button>
-                          ))}
-                        </div>
-                      )}
-
-                      {subtitleProxyUrl && (
+                      <div className="relative shrink-0">
                         <button
                           type="button"
-                          onClick={() => setSubtitlesOn((s) => !s)}
-                          className={`h-8 px-2 rounded-lg text-xs inline-flex items-center gap-1 transition-colors ${
-                            subtitlesOn
-                              ? 'bg-white text-black font-medium'
-                              : 'text-neutral-300 hover:text-white hover:bg-white/10'
+                          onClick={() => {
+                            setSpeedMenuOpen((o) => !o);
+                            setQualityMenuOpen(false);
+                            setLangMenuOpen(false);
+                          }}
+                          className={`h-8 px-2 rounded-lg text-[11px] sm:text-xs font-mono-tabular transition-colors whitespace-nowrap shrink-0 ${
+                            speedMenuOpen
+                              ? 'bg-white text-black font-semibold'
+                              : 'text-neutral-200 hover:text-white hover:bg-white/10'
                           }`}
-                          aria-label="Toggle subtitles"
+                          aria-label="Playback speed"
                         >
-                          <Subtitles className="w-3.5 h-3.5" />
-                          <span>CC</span>
+                          {playbackRate}x
                         </button>
-                      )}
+
+                        {speedMenuOpen && (
+                          <div className="absolute right-0 bottom-10 z-40 bg-black/95 backdrop-blur-md border border-neutral-800 rounded-xl py-1.5 shadow-2xl min-w-[90px]">
+                            <div className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wider text-neutral-400 border-b border-neutral-800/80 mb-1">
+                              Speed
+                            </div>
+                            {SPEED_VALUES.map((val) => (
+                              <button
+                                key={val}
+                                type="button"
+                                onClick={() => {
+                                  setPlaybackRate(val);
+                                  if (videoRef.current) videoRef.current.playbackRate = val;
+                                  setSpeedMenuOpen(false);
+                                }}
+                                className={`w-full px-3 py-1.5 text-left text-xs font-mono-tabular transition-colors flex items-center justify-between ${
+                                  playbackRate === val
+                                    ? 'bg-white text-black font-medium'
+                                    : 'text-neutral-300 hover:bg-neutral-900 hover:text-white'
+                                }`}
+                              >
+                                <span>{val}x</span>
+                                {playbackRate === val && <Check className="w-3.5 h-3.5" />}
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                      </div>
 
                       <button
                         type="button"

@@ -25,6 +25,8 @@ export interface ResolvedVumetoStream {
   durationSeconds?: number | null;
   provider: string;
   directSegmentProxy?: boolean;
+  language?: string;
+  availableLanguages?: string[];
 }
 
 export interface TmdbLookupResult {
@@ -663,9 +665,10 @@ export async function resolveVidrockStream(params: {
   season: number;
   episode: number;
   imdbId?: string | null;
+  language?: string | null;
   validateUrl: SafeUrlValidator;
 }): Promise<ResolvedVumetoStream | null> {
-  const { tmdbId, mediaType, season, episode, imdbId = '', validateUrl } = params;
+  const { tmdbId, mediaType, season, episode, imdbId = '', language = null, validateUrl } = params;
   if (!tmdbId) return null;
 
   const apiUrl =
@@ -702,6 +705,20 @@ export async function resolveVidrockStream(params: {
     > | null;
     if (!json || typeof json !== 'object') return null;
 
+    const discoveredLangs = new Set<string>();
+    for (const entry of Object.values(json)) {
+      if (entry?.language && typeof entry.language === 'string') {
+        const clean = entry.language.trim();
+        if (clean) discoveredLangs.add(clean);
+      }
+    }
+    const availableLanguages = Array.from(discoveredLangs);
+    if (!availableLanguages.some((l) => l.toLowerCase() === 'english')) {
+      availableLanguages.unshift('English');
+    }
+
+    const reqLang = String(language || '').toLowerCase().trim();
+
     const serverOrder = [
       'Lyra',
       'Astra',
@@ -725,6 +742,7 @@ export async function resolveVidrockStream(params: {
       url: string;
       format: 'hls' | 'mp4';
       score: number;
+      language: string;
     }> = [];
 
     for (const [srv, entry] of Object.entries(json)) {
@@ -738,28 +756,56 @@ export async function resolveVidrockStream(params: {
         const isHls =
           String(entry.type || '').toLowerCase() === 'hls' ||
           /\.m3u8(\?|$)/i.test(safeUrl);
-        const lang = String(entry.language || '').toLowerCase();
+        const lang = String(entry.language || '').trim();
+        const langLower = lang.toLowerCase();
         const flag = String(entry.flag || '').toLowerCase();
 
         let langScore = 100;
-        if (
-          lang.includes('english') ||
-          lang.includes('original') ||
-          flag === 'us' ||
-          flag === 'uk' ||
-          flag === 'gb' ||
-          flag === 'default' ||
-          !lang
-        ) {
-          langScore = 0;
-        } else if (
-          lang.includes('hindi') ||
-          lang.includes('tamil') ||
-          lang.includes('telugu') ||
-          lang.includes('malayalam') ||
-          flag === 'ind'
-        ) {
-          langScore = 200;
+        if (reqLang && reqLang !== 'default' && reqLang !== 'auto') {
+          if (langLower === reqLang || langLower.includes(reqLang)) {
+            langScore = 0;
+          } else if (
+            reqLang === 'english' &&
+            (langLower.includes('english') ||
+              langLower.includes('original') ||
+              flag === 'us' ||
+              flag === 'uk' ||
+              flag === 'gb' ||
+              !lang)
+          ) {
+            langScore = 0;
+          } else if (
+            (reqLang.includes('hindi') ||
+              reqLang.includes('tamil') ||
+              reqLang.includes('telugu') ||
+              reqLang.includes('kannada')) &&
+            flag === 'ind'
+          ) {
+            langScore = 150;
+          } else {
+            langScore = 400;
+          }
+        } else {
+          // Default: English / Original first
+          if (
+            langLower.includes('english') ||
+            langLower.includes('original') ||
+            flag === 'us' ||
+            flag === 'uk' ||
+            flag === 'gb' ||
+            flag === 'default' ||
+            !lang
+          ) {
+            langScore = 0;
+          } else if (
+            langLower.includes('hindi') ||
+            langLower.includes('tamil') ||
+            langLower.includes('telugu') ||
+            langLower.includes('malayalam') ||
+            flag === 'ind'
+          ) {
+            langScore = 200;
+          }
         }
 
         const srvIdx = serverOrder.indexOf(srv);
@@ -770,6 +816,7 @@ export async function resolveVidrockStream(params: {
           url: safeUrl,
           format: isHls ? 'hls' : 'mp4',
           score: langScore + srvScore,
+          language: lang || (flag === 'ind' ? 'Hindi' : 'English'),
         });
       } catch {
         continue;
@@ -796,12 +843,27 @@ export async function resolveVidrockStream(params: {
       };
     };
 
-    // Race top 5 candidates in parallel for lowest startup buffer latency (~300-600ms)
-    let winner = await Promise.any(candidates.slice(0, 5).map(probeCandidate)).catch(() => null);
-    if (!winner && candidates.length > 5) {
-      for (let i = 5; i < candidates.length; i += 4) {
-        winner = await Promise.any(candidates.slice(i, i + 4).map(probeCandidate)).catch(() => null);
-        if (winner) break;
+    // Separate matching language candidates from other candidates
+    const matchingLangCandidates =
+      reqLang && reqLang !== 'default' && reqLang !== 'auto'
+        ? candidates.filter((c) => c.score < 100)
+        : [];
+    const fallbackCandidates = candidates.filter((c) => !matchingLangCandidates.includes(c));
+
+    let winner: any = null;
+    if (matchingLangCandidates.length > 0) {
+      // Race only candidates matching the user's selected language
+      winner = await Promise.any(matchingLangCandidates.map(probeCandidate)).catch(() => null);
+    }
+
+    if (!winner) {
+      // Fallback to top candidates of available languages
+      winner = await Promise.any(fallbackCandidates.slice(0, 5).map(probeCandidate)).catch(() => null);
+      if (!winner && fallbackCandidates.length > 5) {
+        for (let i = 5; i < fallbackCandidates.length; i += 4) {
+          winner = await Promise.any(fallbackCandidates.slice(i, i + 4).map(probeCandidate)).catch(() => null);
+          if (winner) break;
+        }
       }
     }
 
@@ -810,6 +872,10 @@ export async function resolveVidrockStream(params: {
         subPromise,
         new Promise<undefined>((r) => setTimeout(() => r(undefined), 350)),
       ]);
+      const resolvedLang =
+        winner.language ||
+        (reqLang && reqLang !== 'auto' ? params.language : 'English') ||
+        'English';
       return {
         url: winner.url,
         format: winner.format,
@@ -817,6 +883,8 @@ export async function resolveVidrockStream(params: {
         subtitleUrl: subUrl,
         provider: `cinepro-vidrock-${winner.srv.toLowerCase()}`,
         directSegmentProxy: false,
+        language: resolvedLang,
+        availableLanguages,
       };
     }
 
@@ -1182,9 +1250,20 @@ async function resolveServer1Cinepro(params: {
   imdbId?: string | null;
   title?: string;
   releaseYear?: number | null;
+  language?: string | null;
   validateUrl: SafeUrlValidator;
 }): Promise<ResolvedVumetoStream | null> {
-  const { tmdbId, mediaType, season, episode, imdbId, title = '', releaseYear = null, validateUrl } = params;
+  const {
+    tmdbId,
+    mediaType,
+    season,
+    episode,
+    imdbId,
+    title = '',
+    releaseYear = null,
+    language = null,
+    validateUrl,
+  } = params;
 
   const cineproBase = (process.env.CINEPRO_BASE_URL || '').trim().replace(/\/+$/, '');
   if (cineproBase) {
@@ -1202,13 +1281,14 @@ async function resolveServer1Cinepro(params: {
     if (ext) return ext;
   }
 
-  // Primary Server 1 provider: vidrock
+  // Primary Server 1 provider: vidrock (with language switching)
   const vidrock = await resolveVidrockStream({
     tmdbId,
     mediaType,
     season,
     episode,
     imdbId,
+    language,
     validateUrl,
   });
   if (vidrock) return vidrock;
@@ -1500,6 +1580,7 @@ export async function resolveVumetoStream(params: {
   anilistId?: number | null;
   imdbId?: string | null;
   title?: string;
+  language?: string | null;
   forceRefresh?: boolean;
   validateUrl: SafeUrlValidator;
 }): Promise<ResolvedVumetoStream | null> {
@@ -1513,6 +1594,7 @@ export async function resolveVumetoStream(params: {
     anilistId = null,
     imdbId = null,
     title = '',
+    language = null,
     forceRefresh = false,
     validateUrl,
   } = params;
@@ -1523,9 +1605,18 @@ export async function resolveVumetoStream(params: {
     category === 'movie' || (category === 'anime' && tmdbMediaType === 'movie');
   const normSeason = isMovie ? 1 : Math.max(1, Number(season) || 1);
   const normEp = isMovie ? 1 : Math.max(1, Number(episode) || 1);
-  const normDub: 'sub' | 'dub' = dub === 'dub' ? 'dub' : 'sub';
+  let normDub: 'sub' | 'dub' = dub === 'dub' ? 'dub' : 'sub';
 
-  const cacheKey = `${category}:${tmdbMediaType || 'auto'}:${tmdbId}:${anilistId || 0}:${normSeason}:${normEp}:${normDub}`;
+  if (category === 'anime' && language) {
+    const l = language.toLowerCase();
+    if (l.includes('dub') || l.includes('english')) {
+      normDub = 'dub';
+    } else if (l.includes('sub') || l.includes('japanese')) {
+      normDub = 'sub';
+    }
+  }
+
+  const cacheKey = `${category}:${tmdbMediaType || 'auto'}:${tmdbId}:${anilistId || 0}:${normSeason}:${normEp}:${normDub}:${language || 'default'}`;
   if (!forceRefresh) {
     const hit = streamResolveCache.get(cacheKey);
     if (hit && Date.now() - hit.cachedAt < STREAM_RESOLVE_TTL_MS) {
@@ -1607,6 +1698,7 @@ export async function resolveVumetoStream(params: {
       episode: normEp,
       imdbId,
       title,
+      language,
       validateUrl,
     });
 
@@ -1642,6 +1734,12 @@ export async function resolveVumetoStream(params: {
   }
 
   if (resolved) {
+    if (category === 'anime') {
+      resolved.language = normDub === 'dub' ? 'English (Dub)' : 'Japanese (Sub)';
+      resolved.availableLanguages = ['Japanese (Sub)', 'English (Dub)'];
+    } else if (!resolved.availableLanguages || resolved.availableLanguages.length === 0) {
+      resolved.availableLanguages = [resolved.language || language || 'English'];
+    }
     streamResolveCache.set(cacheKey, { value: resolved, cachedAt: Date.now() });
     pruneMapIfLarge(streamResolveCache, 400);
   }

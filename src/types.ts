@@ -265,6 +265,8 @@ export interface StreamProbeResult {
   streamRef?: string;
   playbackTicket?: string;
   pauseTimeoutSeconds?: number;
+  language?: string;
+  availableLanguages?: string[];
   error?: string;
   errorCode?: string;
   requiresPremium?: boolean;

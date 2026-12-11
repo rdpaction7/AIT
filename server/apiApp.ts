@@ -1884,6 +1884,7 @@ export function createApiApp(): express.Application {
       season?: number;
       episode?: number;
       dub?: 'sub' | 'dub';
+      language?: string;
       episodeId?: string;
       streamRef?: string;
       forceRefresh?: boolean;
@@ -2127,6 +2128,7 @@ export function createApiApp(): express.Application {
           anilistId: anilistIdNum,
           imdbId: itemImdbId,
           title: itemTitle,
+          language: body.language || null,
           forceRefresh: Boolean(body.forceRefresh),
           validateUrl: validatePublicUrl,
         });
@@ -2227,6 +2229,19 @@ export function createApiApp(): express.Application {
       rangeSupported: resolved.format !== 'hls' && resolved.format !== 'pdf',
       hasSubtitle: Boolean(effectiveSubtitleUrl),
       pauseTimeoutSeconds: Math.floor(PAUSE_EXPIRY_MS / 1000),
+      language:
+        resolved.language ||
+        body.language ||
+        (category === 'anime'
+          ? dub === 'dub'
+            ? 'English (Dub)'
+            : 'Japanese (Sub)'
+          : 'English'),
+      availableLanguages:
+        resolved.availableLanguages ||
+        (category === 'anime'
+          ? ['Japanese (Sub)', 'English (Dub)']
+          : ['English']),
     });
     return;
   });
