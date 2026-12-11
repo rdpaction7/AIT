@@ -95,19 +95,25 @@ export async function lookupTmdbAutoMagicAdmin(
 }
 
 export async function fetchSeasonEpisodesPublic(params: {
-  tmdbId: number;
+  tmdbId?: number | null;
   category: string;
   mediaType?: 'movie' | 'tv';
   season?: number;
   imdbId?: string | null;
+  anilistId?: number | null;
+  malId?: number | null;
+  title?: string;
 }): Promise<import('../types').SeasonEpisodesResponse> {
   const qs = new URLSearchParams({
-    tmdbId: String(params.tmdbId),
+    tmdbId: String(params.tmdbId || 0),
     category: params.category,
     mediaType: params.mediaType || (params.category === 'movie' ? 'movie' : 'tv'),
     season: String(Math.max(1, params.season || 1)),
   });
   if (params.imdbId) qs.set('imdbId', params.imdbId);
+  if (params.anilistId) qs.set('anilistId', String(params.anilistId));
+  if (params.malId) qs.set('malId', String(params.malId));
+  if (params.title) qs.set('title', params.title);
 
   const res = await fetchWith429Retry(`/api/tmdb/seasons?${qs.toString()}`);
   const data = await safeParseJsonResponse<

@@ -23,6 +23,7 @@ export interface MediaItem {
   tmdbId?: number | null;
   tmdbMediaType?: 'movie' | 'tv' | '';
   anilistId?: number | null;
+  malId?: number | null;
   totalEpisodes?: number | null;
   createdBy: string;
   createdAt?: unknown;

@@ -1519,9 +1519,13 @@ export function createApiApp(): express.Application {
     }
   });
 
-  // --- 5,000-Item Multi-Category Catalog Index (Movies, TV Series, Anime) ---
+  // --- 30,000-Item Multi-Category Catalog Index (Movies, TV Series, Anime) ---
   function resolveCatalogJsonPath(): string {
     const candidates = [
+      path.resolve(ROOT_DIR, 'public', 'data', 'catalog30000.json'),
+      path.resolve(process.cwd(), 'public', 'data', 'catalog30000.json'),
+      path.resolve(ROOT_DIR, 'dist', 'data', 'catalog30000.json'),
+      path.resolve(process.cwd(), 'dist', 'data', 'catalog30000.json'),
       path.resolve(ROOT_DIR, 'src', 'data', 'popularCatalog5000.json'),
       path.resolve(process.cwd(), 'src', 'data', 'popularCatalog5000.json'),
     ];

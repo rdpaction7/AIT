@@ -201,7 +201,11 @@ export const CategoryBrowseView: React.FC<CategoryBrowseViewProps> = ({
         return;
       }
       if (seenIds.has(item.id)) return;
-      const tmdbKey = item.tmdbId ? `${item.category}:${item.tmdbId}` : '';
+      const tmdbKey = item.tmdbId
+        ? item.category === 'anime'
+          ? `${item.category}:${item.tmdbId}:${item.anilistId || item.malId || item.id}`
+          : `${item.category}:${item.tmdbId}`
+        : '';
       if (tmdbKey && seenTmdb.has(tmdbKey)) return;
       seenIds.add(item.id);
       if (tmdbKey) seenTmdb.add(tmdbKey);

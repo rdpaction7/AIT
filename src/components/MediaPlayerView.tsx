@@ -173,7 +173,7 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
 
   const isTmdbEpisodic =
     (item.category === 'tv_show' || item.category === 'anime') &&
-    Boolean(item.tmdbId) &&
+    Boolean(item.tmdbId || item.anilistId || item.malId) &&
     item.tmdbMediaType !== 'movie';
 
   const clearSecurityTimers = useCallback(() => {
@@ -265,14 +265,17 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
           return;
         }
         setHasFirestoreEpisodes(false);
-        if (isTmdbEpisodic && item.tmdbId) {
+        if (isTmdbEpisodic && (item.tmdbId || item.anilistId || item.malId)) {
           try {
             const seasonData = await fetchSeasonEpisodesPublic({
-              tmdbId: item.tmdbId,
+              tmdbId: item.tmdbId || 0,
               category: item.category,
               mediaType: item.tmdbMediaType === 'movie' ? 'movie' : 'tv',
               season: selectedSeason,
               imdbId: item.imdbId,
+              anilistId: item.anilistId,
+              malId: item.malId,
+              title: item.title,
             });
             if (!active) return;
             setTmdbSeasons(seasonData.seasons || []);
@@ -304,7 +307,7 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
     return () => {
       active = false;
     };
-  }, [item.id, item.category, item.tmdbId, item.tmdbMediaType, item.imdbId, isTmdbEpisodic, selectedSeason]);
+  }, [item.id, item.category, item.tmdbId, item.tmdbMediaType, item.imdbId, item.anilistId, item.malId, item.title, isTmdbEpisodic, selectedSeason]);
 
   // Tab-close / pagehide / beforeunload revocation
   useEffect(() => {
@@ -610,6 +613,7 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
           item.tmdbMediaType ||
           (item.category === 'tv_show' ? 'tv' : item.category === 'movie' ? 'movie' : ''),
         anilistId: item.anilistId ?? null,
+        malId: item.malId ?? null,
         season: resolvedSeason,
         episode: resolvedEpisode,
         dub: animeDub,
@@ -725,6 +729,8 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
     item.tmdbId,
     item.tmdbMediaType,
     item.anilistId,
+    item.malId,
+    item.title,
     effectiveStreamRef,
     resolvedSeason,
     resolvedEpisode,

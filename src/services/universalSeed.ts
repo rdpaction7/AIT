@@ -9,11 +9,12 @@ export interface UniversalSeedSyncSummary {
   survivingCatalog: MediaItem[];
 }
 
-interface RawCatalog5000Entry {
+interface RawCatalogEntry {
   id: string;
-  tmdbId: number;
+  tmdbId: number | null;
   tmdbMediaType?: 'movie' | 'tv';
   anilistId?: number | null;
+  malId?: number | null;
   imdbId?: string | null;
   title: string;
   description: string;
@@ -27,22 +28,16 @@ interface RawCatalog5000Entry {
 }
 
 let cachedBundledItems: MediaItem[] | null = null;
+let cachedFullItems: MediaItem[] | null = null;
+let fullCatalogInFlight: Promise<MediaItem[]> | null = null;
 
 export function normalizeMediaTitleKey(title: string): string {
   return (title || '').toLowerCase().replace(/[^a-z0-9]/g, '');
 }
 
-/**
- * Returns the 5,000+ bundled Movie, TV Show, and Anime items directly in memory
- * with zero Firestore write quota usage. Upstream playback is resolved lazily on-demand
- * by the server's Vumeto engine using tmdbId / category / tmdbMediaType.
- */
-export function getBundledCatalogItems(): MediaItem[] {
-  if (cachedBundledItems) return cachedBundledItems;
-
-  const raw = popularCatalog5000 as RawCatalog5000Entry[];
-  cachedBundledItems = raw.map((entry, idx) => ({
-    id: entry.id || `u_${entry.tmdbId}_${idx}`,
+function mapRawEntriesToMediaItems(raw: RawCatalogEntry[]): MediaItem[] {
+  return raw.map((entry, idx) => ({
+    id: entry.id || `u_${entry.tmdbId || entry.anilistId || entry.malId || idx}_${idx}`,
     title: entry.title,
     description: entry.description || '',
     category: entry.category || 'movie',
@@ -55,9 +50,9 @@ export function getBundledCatalogItems(): MediaItem[] {
     durationSeconds: typeof entry.durationSeconds === 'number' ? entry.durationSeconds : null,
     authorOrCreator: entry.authorOrCreator || '',
     featured: idx < 12,
-    viewCount: Math.max(0, 5000 - idx),
+    viewCount: Math.max(0, 30000 - idx),
     imdbId: entry.imdbId || null,
-    tmdbId: entry.tmdbId,
+    tmdbId: typeof entry.tmdbId === 'number' ? entry.tmdbId : null,
     tmdbMediaType:
       entry.tmdbMediaType === 'tv' || entry.tmdbMediaType === 'movie'
         ? entry.tmdbMediaType
@@ -65,15 +60,55 @@ export function getBundledCatalogItems(): MediaItem[] {
         ? 'tv'
         : 'movie',
     anilistId: typeof entry.anilistId === 'number' ? entry.anilistId : null,
+    malId: typeof entry.malId === 'number' ? entry.malId : null,
     totalEpisodes: typeof entry.totalEpisodes === 'number' ? entry.totalEpisodes : null,
     createdBy: 'system',
   }));
+}
 
+/**
+ * Returns the instant boot catalog items synchronously (or full 30,000 catalog once hydrated)
+ * with zero Firestore write quota usage.
+ */
+export function getBundledCatalogItems(): MediaItem[] {
+  if (cachedFullItems) return cachedFullItems;
+  if (cachedBundledItems) return cachedBundledItems;
+
+  const raw = popularCatalog5000 as RawCatalogEntry[];
+  cachedBundledItems = mapRawEntriesToMediaItems(raw);
   return cachedBundledItems;
 }
 
 /**
- * Merges Firestore-persisted custom/admin items on top of the 5,000 bundled catalog items.
+ * Asynchronously fetches the full 30,000-item catalog JSON from static /data/catalog30000.json
+ * after initial first paint so the JS bundle stays lean and startup remains instantaneous.
+ */
+export async function loadFullCatalogAsync(): Promise<MediaItem[]> {
+  if (cachedFullItems) return cachedFullItems;
+  if (fullCatalogInFlight) return fullCatalogInFlight;
+
+  fullCatalogInFlight = (async () => {
+    try {
+      const res = await fetch('/data/catalog30000.json');
+      if (!res.ok) return getBundledCatalogItems();
+      const raw = (await res.json()) as RawCatalogEntry[];
+      if (!Array.isArray(raw) || raw.length === 0) {
+        return getBundledCatalogItems();
+      }
+      cachedFullItems = mapRawEntriesToMediaItems(raw);
+      return cachedFullItems;
+    } catch {
+      return getBundledCatalogItems();
+    } finally {
+      fullCatalogInFlight = null;
+    }
+  })();
+
+  return fullCatalogInFlight;
+}
+
+/**
+ * Merges Firestore-persisted custom/admin items on top of bundled catalog items.
  * Firestore items win on ID or (category + tmdbId) collision so admin edits, custom posters,
  * featured flags, and manual streams always override bundled defaults without duplicating rows.
  */
@@ -104,9 +139,11 @@ export function mergeCatalogWithFirestore(
   for (const bItem of bundled) {
     if (byId.has(bItem.id)) {
       const override = byId.get(bItem.id)!;
-      // Preserve runtime-only hints (like anilistId / totalEpisodes) if Firestore doc omitted them
       if (!override.anilistId && bItem.anilistId) {
         override.anilistId = bItem.anilistId;
+      }
+      if (!override.malId && bItem.malId) {
+        override.malId = bItem.malId;
       }
       if (!override.totalEpisodes && bItem.totalEpisodes) {
         override.totalEpisodes = bItem.totalEpisodes;
@@ -120,8 +157,14 @@ export function mergeCatalogWithFirestore(
     if (bItem.tmdbId) {
       const key = `${bItem.category}:${bItem.tmdbId}`;
       const match = byCategoryTmdb.get(key);
-      if (match && consumedFirestoreIds.has(match.id)) {
+      const animeConflict =
+        bItem.category === 'anime' &&
+        match &&
+        ((bItem.anilistId && match.anilistId && bItem.anilistId !== match.anilistId) ||
+          (bItem.malId && match.malId && bItem.malId !== match.malId));
+      if (match && !animeConflict && consumedFirestoreIds.has(match.id)) {
         if (!match.anilistId && bItem.anilistId) match.anilistId = bItem.anilistId;
+        if (!match.malId && bItem.malId) match.malId = bItem.malId;
         if (!match.totalEpisodes && bItem.totalEpisodes) match.totalEpisodes = bItem.totalEpisodes;
         continue;
       }
@@ -135,8 +178,6 @@ export function mergeCatalogWithFirestore(
 
 /**
  * Lightweight deduplication cleanup for Firestore-stored items only.
- * Does NOT write 5,000 bundled items into Firestore (the bundled catalog runs directly from memory
- * and resolves via Vumeto server-side).
  */
 export async function ensureRequestedUniversalMovies(
   catalog: MediaItem[],

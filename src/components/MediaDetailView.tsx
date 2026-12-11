@@ -57,7 +57,7 @@ export const MediaDetailView: React.FC<MediaDetailViewProps> = ({
 
   const isTmdbEpisodic =
     (item.category === 'tv_show' || item.category === 'anime') &&
-    Boolean(item.tmdbId) &&
+    Boolean(item.tmdbId || item.anilistId || item.malId) &&
     item.tmdbMediaType !== 'movie';
 
   useEffect(() => {
@@ -85,14 +85,17 @@ export const MediaDetailView: React.FC<MediaDetailViewProps> = ({
             return;
           }
           setHasFirestoreEpisodes(false);
-          if (isTmdbEpisodic && item.tmdbId) {
+          if (isTmdbEpisodic && (item.tmdbId || item.anilistId || item.malId)) {
             try {
               const seasonData = await fetchSeasonEpisodesPublic({
-                tmdbId: item.tmdbId,
+                tmdbId: item.tmdbId || 0,
                 category: item.category,
                 mediaType: item.tmdbMediaType === 'movie' ? 'movie' : 'tv',
                 season: selectedSeason,
                 imdbId: item.imdbId,
+                anilistId: item.anilistId,
+                malId: item.malId,
+                title: item.title,
               });
               if (!active) return;
               setTmdbSeasons(seasonData.seasons || []);
@@ -129,7 +132,7 @@ export const MediaDetailView: React.FC<MediaDetailViewProps> = ({
     return () => {
       active = false;
     };
-  }, [item.id, item.category, item.tmdbId, item.tmdbMediaType, item.imdbId, isTmdbEpisodic, selectedSeason]);
+  }, [item.id, item.category, item.tmdbId, item.tmdbMediaType, item.imdbId, item.anilistId, item.malId, item.title, isTmdbEpisodic, selectedSeason]);
 
   const related = useMemo(() => {
     return catalog

@@ -38,6 +38,7 @@ import {
 import {
   ensureRequestedUniversalMovies,
   getBundledCatalogItems,
+  loadFullCatalogAsync,
   mergeCatalogWithFirestore,
 } from '../services/universalSeed';
 import {
@@ -245,8 +246,10 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
     await Promise.all([
       onParentRefreshData(),
       authorized
-        ? fetchAllMedia(6000, true)
-            .then((fsItems) => setFullCatalog(mergeCatalogWithFirestore(getBundledCatalogItems(), fsItems)))
+        ? Promise.all([loadFullCatalogAsync(), fetchAllMedia(6000, true)])
+            .then(([fullList, fsItems]) =>
+              setFullCatalog(mergeCatalogWithFirestore(fullList, fsItems))
+            )
             .catch(() => {})
         : Promise.resolve(),
     ]);
@@ -255,10 +258,10 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
   useEffect(() => {
     if (!authorized) return;
     let active = true;
-    fetchAllMedia(6000)
-      .then((fsItems) => {
+    Promise.all([loadFullCatalogAsync(), fetchAllMedia(6000).catch(() => [] as MediaItem[])])
+      .then(([fullList, fsItems]) => {
         if (active) {
-          setFullCatalog(mergeCatalogWithFirestore(getBundledCatalogItems(), fsItems));
+          setFullCatalog(mergeCatalogWithFirestore(fullList, fsItems));
         }
       })
       .catch(() => {

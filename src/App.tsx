@@ -50,6 +50,7 @@ import {
 import { categoryPluralLabel, matchesTopPill } from './lib/validators';
 import {
   getBundledCatalogItems,
+  loadFullCatalogAsync,
   mergeCatalogWithFirestore,
   normalizeMediaTitleKey,
 } from './services/universalSeed';
@@ -266,18 +267,48 @@ export default function App() {
       const tmdbKey = tmdb ? `${item.category}:${tmdb}` : '';
       const titleKey = `${item.category}:${normalizeMediaTitleKey(item.title)}`;
 
+      const hasIdentityConflict = (candidateIdx: number): boolean => {
+        const existing = result[candidateIdx];
+        if (!existing) return false;
+        const exAnilist = existing.anilistId || 0;
+        const exMal = existing.malId || 0;
+        const curAnilist = item.anilistId || 0;
+        const curMal = item.malId || 0;
+        if (curAnilist && exAnilist && curAnilist !== exAnilist) return true;
+        if (curMal && exMal && curMal !== exMal) return true;
+        if (
+          item.category === 'anime' &&
+          item.id !== existing.id &&
+          item.createdBy === 'system' &&
+          existing.createdBy === 'system'
+        ) {
+          return true;
+        }
+        return false;
+      };
+
       let matchIdx: number | undefined;
       if (imdbKey && seenImdb.has(imdbKey)) {
-        matchIdx = seenImdb.get(imdbKey);
-      } else if (tmdbKey && seenTmdb.has(tmdbKey)) {
-        matchIdx = seenTmdb.get(tmdbKey);
-      } else if (titleKey && seenTitleCat.has(titleKey)) {
+        const candidateIdx = seenImdb.get(imdbKey)!;
+        if (!hasIdentityConflict(candidateIdx)) {
+          matchIdx = candidateIdx;
+        }
+      }
+      if (matchIdx === undefined && tmdbKey && seenTmdb.has(tmdbKey)) {
+        const candidateIdx = seenTmdb.get(tmdbKey)!;
+        if (!hasIdentityConflict(candidateIdx)) {
+          matchIdx = candidateIdx;
+        }
+      }
+      if (matchIdx === undefined && titleKey && seenTitleCat.has(titleKey)) {
         const candidateIdx = seenTitleCat.get(titleKey)!;
         const existing = result[candidateIdx];
         const exImdb = (existing.imdbId || '').trim().toLowerCase();
         const exTmdb = existing.tmdbId || 0;
         const idsConflict =
-          (imdb && exImdb && imdb !== exImdb) || (tmdb && exTmdb && tmdb !== exTmdb);
+          (imdb && exImdb && imdb !== exImdb) ||
+          (tmdb && exTmdb && tmdb !== exTmdb) ||
+          hasIdentityConflict(candidateIdx);
         if (!idsConflict) {
           matchIdx = candidateIdx;
         }
@@ -331,12 +362,19 @@ export default function App() {
       } else {
         setExternalSources([]);
       }
+      setLoadingCatalog(false);
+
+      // Hydrate remaining items (up to 30,000 total) in the background after initial paint
+      void loadFullCatalogAsync().then((fullList) => {
+        if (fullList.length > bundled.length) {
+          setCatalog(mergeCatalogWithFirestore(fullList, mediaList));
+        }
+      });
     } catch (err) {
       setCatalog(bundled);
       setCatalogError(
         err instanceof Error ? err.message : 'Unable to load media catalog.'
       );
-    } finally {
       setLoadingCatalog(false);
     }
   }, []);
