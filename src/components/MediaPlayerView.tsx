@@ -730,7 +730,7 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
 
   // Hand off music tracks to persistent background audio player
   useEffect(() => {
-    if (isMusic && (effectiveStreamRef || isJellyfin) && probe?.status === 'ready') {
+    if (isMusic && (effectiveStreamRef || isJellyfin || probe?.streamUrl) && probe?.status === 'ready') {
       const startSec =
         libraryEntry && !libraryEntry.completed ? libraryEntry.progressSeconds : 0;
       onStartAudioTrack(
@@ -746,7 +746,7 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
         startSec
       );
     }
-  }, [isMusic, probe?.status, effectiveStreamRef, activeEpisode?.id]);
+  }, [isMusic, probe?.status, probe?.streamUrl, effectiveStreamRef, activeEpisode?.id]);
 
   // Initialize HLS.js or progressive HTML5 video stream with HttpOnly credentials
   useEffect(() => {
@@ -772,10 +772,14 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
           startPosition: resumePos,
           startFragPrefetch: true,
           capLevelToPlayerSize: true,
-          abrEwmaDefaultEstimate: 800_000,
-          maxBufferLength: 30,
-          maxMaxBufferLength: 60,
+          abrEwmaDefaultEstimate: 1_200_000,
+          maxBufferLength: 18,
+          maxMaxBufferLength: 36,
           maxBufferSize: 60 * 1000 * 1000,
+          maxBufferHole: 0.6,
+          highBufferWatchdogPeriod: 1,
+          nudgeOffset: 0.25,
+          nudgeMaxRetry: 6,
           backBufferLength: 30,
           xhrSetup: (xhr, url) => {
             const isSameOriginStreamProxy =
@@ -786,26 +790,26 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
           },
           fragLoadPolicy: {
             default: {
-              maxTimeToFirstByteMs: 12000,
-              maxLoadTimeMs: 30000,
-              timeoutRetry: { maxNumRetry: 3, retryDelayMs: 600, maxRetryDelayMs: 3000 },
+              maxTimeToFirstByteMs: 8000,
+              maxLoadTimeMs: 25000,
+              timeoutRetry: { maxNumRetry: 3, retryDelayMs: 300, maxRetryDelayMs: 2500 },
               errorRetry: {
                 maxNumRetry: 3,
-                retryDelayMs: 800,
-                maxRetryDelayMs: 4000,
+                retryDelayMs: 500,
+                maxRetryDelayMs: 3000,
                 backoff: 'exponential',
               },
             },
           },
           manifestLoadPolicy: {
             default: {
-              maxTimeToFirstByteMs: 12000,
-              maxLoadTimeMs: 20000,
-              timeoutRetry: { maxNumRetry: 2, retryDelayMs: 700, maxRetryDelayMs: 3000 },
+              maxTimeToFirstByteMs: 8000,
+              maxLoadTimeMs: 15000,
+              timeoutRetry: { maxNumRetry: 2, retryDelayMs: 300, maxRetryDelayMs: 2500 },
               errorRetry: {
                 maxNumRetry: 2,
-                retryDelayMs: 900,
-                maxRetryDelayMs: 4000,
+                retryDelayMs: 500,
+                maxRetryDelayMs: 3000,
                 backoff: 'exponential',
               },
             },
@@ -1660,7 +1664,7 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
                 <video
                   ref={videoRef}
                   playsInline
-                  preload="metadata"
+                  preload="auto"
                   controlsList="nodownload noplaybackrate noremoteplayback"
                   disablePictureInPicture
                   disableRemotePlayback

@@ -84,12 +84,12 @@ async function resolveFromAnimeApi(params: {
             'User-Agent': BROWSER_UA,
             Accept: 'application/json',
           },
-          signal: AbortSignal.timeout(9000),
+          signal: AbortSignal.timeout(5000),
         });
         if (!res.ok) continue;
 
-        const data = (await res.json().catch(() => null)) as AnimeApiResponseShape | null;
-        if (!data || typeof data !== 'object') continue;
+        const data = (await res.json().catch(() => null)) as (AnimeApiResponseShape & { service?: string }) | null;
+        if (!data || typeof data !== 'object' || data.service === 'anime-m3u8-cloudflare-worker') continue;
 
         const rawHeaders: Record<string, string> = {
           'User-Agent': BROWSER_UA,
@@ -255,61 +255,221 @@ export async function resolveConsumetBookOrPdf(params: {
   validateUrl: SafeUrlValidator;
 }): Promise<ConsumetStreamResult | null> {
   const { query = '', mangaId = '', validateUrl } = params;
+  const cleanQuery = query.trim();
+
+  // 1. MangaDex readable chapters (skip externalUrl-only licensed entries & 0-page entries)
   try {
     let targetMangaId = mangaId.trim();
-    if (!targetMangaId && query.trim()) {
-      const searchUrl = `https://api.mangadex.org/manga?title=${encodeURIComponent(query.trim())}&limit=1`;
+    if (!targetMangaId && cleanQuery) {
+      const searchUrl = `https://api.mangadex.org/manga?title=${encodeURIComponent(cleanQuery)}&limit=5`;
       const res = await fetch(searchUrl, {
         headers: { 'User-Agent': BROWSER_UA, Accept: 'application/json' },
-        signal: AbortSignal.timeout(6000),
+        signal: AbortSignal.timeout(5000),
       });
-      if (!res.ok) return null;
-      const json = (await res.json().catch(() => null)) as { data?: Array<{ id?: string }> } | null;
-      targetMangaId = String(json?.data?.[0]?.id || '').trim();
+      if (res.ok) {
+        const json = (await res.json().catch(() => null)) as { data?: Array<{ id?: string }> } | null;
+        const candidates = Array.isArray(json?.data) ? json.data : [];
+        for (const cand of candidates) {
+          if (!cand?.id) continue;
+          const feedRes = await fetch(
+            `https://api.mangadex.org/manga/${encodeURIComponent(cand.id)}/feed?translatedLanguage[]=en&order[chapter]=asc&limit=10`,
+            {
+              headers: { 'User-Agent': BROWSER_UA, Accept: 'application/json' },
+              signal: AbortSignal.timeout(5000),
+            }
+          );
+          if (!feedRes.ok) continue;
+          const feedJson = (await feedRes.json().catch(() => null)) as {
+            data?: Array<{ id?: string; attributes?: { externalUrl?: string | null; pages?: number } }>;
+          } | null;
+          const readable = (feedJson?.data || []).find(
+            (ch) => ch?.id && !ch.attributes?.externalUrl && Number(ch.attributes?.pages ?? 1) > 0
+          );
+          if (readable?.id) {
+            targetMangaId = cand.id;
+            const serverRes = await fetch(
+              `https://api.mangadex.org/at-home/server/${encodeURIComponent(readable.id)}`,
+              {
+                headers: { 'User-Agent': BROWSER_UA, Accept: 'application/json' },
+                signal: AbortSignal.timeout(5000),
+              }
+            );
+            if (serverRes.ok) {
+              const serverJson = (await serverRes.json().catch(() => null)) as {
+                baseUrl?: string;
+                chapter?: { hash?: string; data?: string[] };
+              } | null;
+              const baseUrl = serverJson?.baseUrl;
+              const hash = serverJson?.chapter?.hash;
+              const dataFile = serverJson?.chapter?.data?.[0];
+              if (baseUrl && hash && dataFile) {
+                const safePage = validateUrl(`${baseUrl}/data/${hash}/${dataFile}`, false).toString();
+                return {
+                  url: safePage,
+                  format: 'pdf',
+                  headers: { 'User-Agent': BROWSER_UA, Referer: 'https://mangadex.org/' },
+                  provider: 'consumet-mangadex',
+                };
+              }
+            }
+          }
+        }
+      }
+    } else if (targetMangaId) {
+      const feedRes = await fetch(
+        `https://api.mangadex.org/manga/${encodeURIComponent(targetMangaId)}/feed?translatedLanguage[]=en&order[chapter]=asc&limit=10`,
+        {
+          headers: { 'User-Agent': BROWSER_UA, Accept: 'application/json' },
+          signal: AbortSignal.timeout(5000),
+        }
+      );
+      if (feedRes.ok) {
+        const feedJson = (await feedRes.json().catch(() => null)) as {
+          data?: Array<{ id?: string; attributes?: { externalUrl?: string | null; pages?: number } }>;
+        } | null;
+        const readable = (feedJson?.data || []).find(
+          (ch) => ch?.id && !ch.attributes?.externalUrl && Number(ch.attributes?.pages ?? 1) > 0
+        );
+        if (readable?.id) {
+          const serverRes = await fetch(
+            `https://api.mangadex.org/at-home/server/${encodeURIComponent(readable.id)}`,
+            {
+              headers: { 'User-Agent': BROWSER_UA, Accept: 'application/json' },
+              signal: AbortSignal.timeout(5000),
+            }
+          );
+          if (serverRes.ok) {
+            const serverJson = (await serverRes.json().catch(() => null)) as {
+              baseUrl?: string;
+              chapter?: { hash?: string; data?: string[] };
+            } | null;
+            const baseUrl = serverJson?.baseUrl;
+            const hash = serverJson?.chapter?.hash;
+            const dataFile = serverJson?.chapter?.data?.[0];
+            if (baseUrl && hash && dataFile) {
+              const safePage = validateUrl(`${baseUrl}/data/${hash}/${dataFile}`, false).toString();
+              return {
+                url: safePage,
+                format: 'pdf',
+                headers: { 'User-Agent': BROWSER_UA, Referer: 'https://mangadex.org/' },
+                provider: 'consumet-mangadex',
+              };
+            }
+          }
+        }
+      }
     }
-    if (!targetMangaId) return null;
+  } catch {}
 
-    const feedRes = await fetch(
-      `https://api.mangadex.org/manga/${encodeURIComponent(targetMangaId)}/feed?translatedLanguage[]=en&order[chapter]=asc&limit=3`,
-      {
+  // 2. Internet Archive public PDF fallback for books, documents, and courses
+  if (cleanQuery) {
+    try {
+      const searchUrl = `https://archive.org/advancedsearch.php?q=${encodeURIComponent(
+        `title:(${cleanQuery}) AND mediatype:texts AND format:PDF`
+      )}&fl[]=identifier&rows=5&output=json`;
+      const sRes = await fetch(searchUrl, {
         headers: { 'User-Agent': BROWSER_UA, Accept: 'application/json' },
-        signal: AbortSignal.timeout(6000),
+        signal: AbortSignal.timeout(5000),
+      });
+      if (sRes.ok) {
+        const sJson = (await sRes.json().catch(() => null)) as {
+          response?: { docs?: Array<{ identifier?: string }> };
+        } | null;
+        const docs = Array.isArray(sJson?.response?.docs) ? sJson.response.docs : [];
+        for (const doc of docs) {
+          if (!doc?.identifier) continue;
+          const metaRes = await fetch(
+            `https://archive.org/metadata/${encodeURIComponent(doc.identifier)}/files`,
+            {
+              headers: { 'User-Agent': BROWSER_UA, Accept: 'application/json' },
+              signal: AbortSignal.timeout(4500),
+            }
+          );
+          if (!metaRes.ok) continue;
+          const metaJson = (await metaRes.json().catch(() => null)) as {
+            result?: Array<{ name?: string; format?: string }>;
+          } | null;
+          const pdfFile = (metaJson?.result || []).find(
+            (f) => f?.name && (/\.pdf$/i.test(f.name) || /pdf/i.test(String(f.format || '')))
+          );
+          if (pdfFile?.name) {
+            const pdfUrl = `https://archive.org/download/${encodeURIComponent(doc.identifier)}/${pdfFile.name
+              .split('/')
+              .map(encodeURIComponent)
+              .join('/')}`;
+            const safePdf = validateUrl(pdfUrl, false).toString();
+            return {
+              url: safePdf,
+              format: 'pdf',
+              headers: { 'User-Agent': BROWSER_UA, Referer: 'https://archive.org/' },
+              provider: 'archive-org-pdf',
+            };
+          }
+        }
       }
-    );
-    if (!feedRes.ok) return null;
-    const feedJson = (await feedRes.json().catch(() => null)) as {
-      data?: Array<{ id?: string }>;
-    } | null;
-    const targetChapter = String(feedJson?.data?.[0]?.id || '').trim();
-    if (!targetChapter) return null;
+    } catch {}
+  }
 
-    const serverRes = await fetch(
-      `https://api.mangadex.org/at-home/server/${encodeURIComponent(targetChapter)}`,
-      {
-        headers: { 'User-Agent': BROWSER_UA, Accept: 'application/json' },
-        signal: AbortSignal.timeout(6000),
+  return null;
+}
+
+export async function resolveConsumetAudio(params: {
+  query?: string;
+  validateUrl: SafeUrlValidator;
+}): Promise<{
+  url: string;
+  format: 'mp4';
+  headers: Record<string, string>;
+  provider: string;
+} | null> {
+  const cleanQuery = String(params.query || '').trim();
+  if (!cleanQuery) return null;
+
+  try {
+    const searchUrl = `https://archive.org/advancedsearch.php?q=${encodeURIComponent(
+      `(${cleanQuery}) AND mediatype:audio`
+    )}&fl[]=identifier&rows=4&output=json`;
+    const sRes = await fetch(searchUrl, {
+      headers: { 'User-Agent': BROWSER_UA, Accept: 'application/json' },
+      signal: AbortSignal.timeout(4500),
+    });
+    if (!sRes.ok) return null;
+    const sJson = (await sRes.json().catch(() => null)) as {
+      response?: { docs?: Array<{ identifier?: string }> };
+    } | null;
+    const docs = Array.isArray(sJson?.response?.docs) ? sJson.response.docs : [];
+    for (const doc of docs) {
+      if (!doc?.identifier) continue;
+      const metaRes = await fetch(
+        `https://archive.org/metadata/${encodeURIComponent(doc.identifier)}/files`,
+        {
+          headers: { 'User-Agent': BROWSER_UA, Accept: 'application/json' },
+          signal: AbortSignal.timeout(4500),
+        }
+      );
+      if (!metaRes.ok) continue;
+      const metaJson = (await metaRes.json().catch(() => null)) as {
+        result?: Array<{ name?: string; format?: string }>;
+      } | null;
+      const audioFile = (metaJson?.result || []).find(
+        (f) => f?.name && /\.(mp3|m4a|ogg|aac)$/i.test(f.name)
+      );
+      if (audioFile?.name) {
+        const audioUrl = `https://archive.org/download/${encodeURIComponent(doc.identifier)}/${audioFile.name
+          .split('/')
+          .map(encodeURIComponent)
+          .join('/')}`;
+        const safeAudio = params.validateUrl(audioUrl, false).toString();
+        return {
+          url: safeAudio,
+          format: 'mp4',
+          headers: { 'User-Agent': BROWSER_UA, Referer: 'https://archive.org/' },
+          provider: 'archive-org-audio',
+        };
       }
-    );
-    if (!serverRes.ok) return null;
-    const serverJson = (await serverRes.json().catch(() => null)) as {
-      baseUrl?: string;
-      chapter?: { hash?: string; data?: string[] };
-    } | null;
-    const baseUrl = serverJson?.baseUrl;
-    const hash = serverJson?.chapter?.hash;
-    const dataFile = serverJson?.chapter?.data?.[0];
-
-    if (baseUrl && hash && dataFile) {
-      const pageUrl = `${baseUrl}/data/${hash}/${dataFile}`;
-      const safePage = validateUrl(pageUrl, false).toString();
-      return {
-        url: safePage,
-        format: 'pdf',
-        headers: { 'User-Agent': BROWSER_UA, Referer: 'https://mangadex.org/' },
-        provider: 'consumet-mangadex',
-      };
     }
   } catch {}
 
   return null;
 }
+

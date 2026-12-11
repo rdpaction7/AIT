@@ -257,6 +257,8 @@ export const MiniAudioPlayer: React.FC<MiniAudioPlayerProps> = ({
           body: JSON.stringify({
             mediaId: track.id,
             category: track.category,
+            title: track.title,
+            imdbId: track.imdbId ?? null,
             tmdbId: track.tmdbId ?? null,
             tmdbMediaType: track.tmdbMediaType || '',
             streamRef: track.streamRef || undefined,

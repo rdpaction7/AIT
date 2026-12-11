@@ -8,14 +8,18 @@ import { fileURLToPath } from 'url';
 import type { MediaCategory } from '../src/types.ts';
 import { premiumManager } from './premiumManager.ts';
 import {
+  extractStreamIdsFromUrl,
   fetchSeasonEpisodesMetadata,
   lookupTmdbAutoMagic,
   parseTmdbAdminInput,
+  probeSealedMediaUrl,
+  resolveLastResortEmbedFallback,
   resolveTmdbIdFromImdbOrTitle,
   resolveVumetoStream,
 } from './vumetoEngine.ts';
 import {
   resolveConsumetAnimeStream,
+  resolveConsumetAudio,
   resolveConsumetBookOrPdf,
 } from './consumetEngine.ts';
 
@@ -1944,7 +1948,7 @@ export function createApiApp(): express.Application {
     const rawRef = typeof body.streamRef === 'string' ? body.streamRef.trim() : '';
     const sealed = rawRef ? unsealToken<SealedSourcePayload>(rawRef) : null;
 
-    // 1. Admin custom embed (e.g. YouTube/Vimeo) when no Vumeto TMDB stream is applicable
+    // 1. Extract fallback IDs from any legacy sealed URLs (sleepy.lat, TMDB/IMDb URLs, embeds)
     let tmdbIdNum = Number(body.tmdbId ?? catalogMatch?.tmdbId ?? 0) || 0;
     let tmdbMediaType: 'movie' | 'tv' | '' =
       body.tmdbMediaType === 'tv' || body.tmdbMediaType === 'movie'
@@ -1952,13 +1956,23 @@ export function createApiApp(): express.Application {
         : catalogMatch?.tmdbMediaType || (category === 'tv_show' ? 'tv' : category === 'movie' ? 'movie' : '');
     const anilistIdNum = Number(body.anilistId ?? catalogMatch?.anilistId ?? 0) || null;
     const itemTitle = String(body.title || catalogMatch?.title || '').trim();
-    const itemImdbId = String(body.imdbId || catalogMatch?.imdbId || '').trim() || null;
+    let itemImdbId = String(body.imdbId || catalogMatch?.imdbId || '').trim() || null;
+
+    for (const candidateUrl of [sealed?.mediaUrl, sealed?.universalUrl, sealed?.embedUrl]) {
+      if (!candidateUrl) continue;
+      const extracted = extractStreamIdsFromUrl(candidateUrl);
+      if (!tmdbIdNum && extracted.tmdbId) tmdbIdNum = extracted.tmdbId;
+      if (!tmdbMediaType && extracted.mediaType) tmdbMediaType = extracted.mediaType;
+      if (!itemImdbId && extracted.imdbId) itemImdbId = extracted.imdbId;
+    }
 
     if (
       sealed?.sourceType === 'embed' &&
       !sealed.mediaUrl &&
       sealed.embedUrl &&
-      !tmdbIdNum
+      !tmdbIdNum &&
+      !itemImdbId &&
+      !anilistIdNum
     ) {
       res.json({
         status: 'ready',
@@ -1970,23 +1984,46 @@ export function createApiApp(): express.Application {
       return;
     }
 
-    // 2. Direct sealed media / PDF / Music stream (stored securely in Firestore media_sources streamRef)
-    if (sealed?.mediaUrl && !/sleepy\.lat/i.test(sealed.mediaUrl)) {
+    let capturedEmbedFallback = '';
+
+    // 2. Direct sealed media / PDF / Music / Universal URL (only return immediately if live & not HTML embed)
+    const directCandidates = [
+      sealed?.mediaUrl && !/sleepy\.lat/i.test(sealed.mediaUrl) ? sealed.mediaUrl : '',
+      sealed?.universalUrl && !/sleepy\.lat/i.test(sealed.universalUrl) ? sealed.universalUrl : '',
+    ].filter(Boolean);
+
+    for (const rawDirectUrl of directCandidates) {
       try {
-        const targetUrl = validatePublicUrl(unwrapWrapperPlayerUrl(sealed.mediaUrl), false).toString();
+        const targetUrl = validatePublicUrl(unwrapWrapperPlayerUrl(rawDirectUrl), false).toString();
         const hdrs = buildUpstreamHeaders(targetUrl);
+        const probeState = await probeSealedMediaUrl(
+          targetUrl,
+          hdrs,
+          category,
+          sealed?.sourceType || 'direct',
+          validatePublicUrl
+        );
+
+        if (probeState === 'html_embed') {
+          if (!capturedEmbedFallback) capturedEmbedFallback = targetUrl;
+          continue;
+        }
+        if (probeState === 'dead') {
+          continue;
+        }
+
+        const detected = sealed?.sourceType === 'pdf' ? 'pdf' : detectFormatFromHints(targetUrl, null);
+        const format = detected === 'unknown' ? (category === 'music' ? 'audio' : 'mp4') : detected;
         const { sid, leaseToken } = mintSessionAndCookie(req, res, {
           uid: userUid,
           url: targetUrl,
           headers: hdrs,
-          subtitleUrl: sealed.subtitleUrl || '',
-          format: sealed.sourceType === 'pdf' ? 'pdf' : detectFormatFromHints(targetUrl, null),
+          subtitleUrl: sealed?.subtitleUrl || '',
+          format: detected === 'pdf' ? 'pdf' : detectFormatFromHints(targetUrl, null),
           category,
-          sourceType: sealed.sourceType || 'direct',
+          sourceType: sealed?.sourceType || (detected === 'pdf' ? 'pdf' : 'direct'),
           mediaId,
         });
-        const detected = sealed.sourceType === 'pdf' ? 'pdf' : detectFormatFromHints(targetUrl, null);
-        const format = detected === 'unknown' ? (category === 'music' ? 'audio' : 'mp4') : detected;
         const cfWorkerBase = (process.env.CF_M3U8_WORKER_URL || 'https://orange-pond-d48f.tanishqlalwani202.workers.dev')
           .trim()
           .replace(/\/+$/, '');
@@ -2002,7 +2039,7 @@ export function createApiApp(): express.Application {
           status: 'ready',
           sessionId: sid,
           streamUrl: sealedStreamUrl,
-          ...(sealed.subtitleUrl
+          ...(sealed?.subtitleUrl
             ? {
                 subtitleUrl: `/api/stream/sub?sid=${encodeURIComponent(sid)}&lt=${encodeURIComponent(leaseToken)}`,
               }
@@ -2010,17 +2047,16 @@ export function createApiApp(): express.Application {
           format,
           seekSupported: format !== 'hls' && format !== 'pdf',
           rangeSupported: format !== 'hls' && format !== 'pdf',
-          hasSubtitle: Boolean(sealed.subtitleUrl),
+          hasSubtitle: Boolean(sealed?.subtitleUrl),
           pauseTimeoutSeconds: Math.floor(PAUSE_EXPIRY_MS / 1000),
         });
         return;
       } catch {
-        res.status(400).json({ status: 'error', error: 'Configured source could not be validated.' });
-        return;
+        continue;
       }
     }
 
-    // 3. Server-Side Consumet & Vumeto Resolution for Anime, Books, PDFs, Movies, and Series
+    // 3. Server-Side Multi-Server Resolution (Server 1 cinepro-org/core -> Server 2 StreamProvider -> Server 3 vidsrc-scraper -> Server 4 vumeto)
     let resolved: any = null;
     const season = Math.max(1, Number(body.season) || 1);
     const episode = Math.max(1, Number(body.episode) || 1);
@@ -2034,6 +2070,7 @@ export function createApiApp(): express.Application {
       itemTitle ||
       category === 'pdf' ||
       category === 'course' ||
+      category === 'music' ||
       catalogMatch
     ) {
       if (category === 'anime' || anilistIdNum) {
@@ -2055,7 +2092,19 @@ export function createApiApp(): express.Application {
         });
       }
 
-      if (!resolved && !tmdbIdNum && (category === 'movie' || category === 'tv_show' || category === 'anime') && (itemImdbId || itemTitle)) {
+      if (!resolved && category === 'music') {
+        resolved = await resolveConsumetAudio({
+          query: itemTitle || mediaId,
+          validateUrl: validatePublicUrl,
+        });
+      }
+
+      if (
+        !resolved &&
+        !tmdbIdNum &&
+        (category === 'movie' || category === 'tv_show' || category === 'anime') &&
+        (itemImdbId || itemTitle)
+      ) {
         const lookedUp = await resolveTmdbIdFromImdbOrTitle({
           imdbId: itemImdbId,
           title: itemTitle,
@@ -2077,29 +2126,71 @@ export function createApiApp(): express.Application {
           dub,
           anilistId: anilistIdNum,
           imdbId: itemImdbId,
+          title: itemTitle,
           forceRefresh: Boolean(body.forceRefresh),
           validateUrl: validatePublicUrl,
         });
       }
     }
 
+    // 4. Legacy sealed.embedUrl or verified last-resort embed fallback if all direct servers returned null
     if (!resolved) {
+      const legacyEmbed = sealed?.embedUrl || capturedEmbedFallback;
+      if (legacyEmbed) {
+        try {
+          const safeEmbed = validatePublicUrl(legacyEmbed, false).toString();
+          res.json({
+            status: 'ready',
+            format: 'embed',
+            rangeSupported: false,
+            embedUrl: safeEmbed,
+            pauseTimeoutSeconds: Math.floor(PAUSE_EXPIRY_MS / 1000),
+          });
+          return;
+        } catch {}
+      }
+
+      if (category === 'movie' || category === 'tv_show' || category === 'anime') {
+        const lastResort = await resolveLastResortEmbedFallback({
+          tmdbId: tmdbIdNum,
+          mediaType: tmdbMediaType,
+          season,
+          episode,
+          imdbId: itemImdbId,
+          anilistId: anilistIdNum,
+          category,
+          validateUrl: validatePublicUrl,
+        });
+        if (lastResort?.embedUrl) {
+          res.json({
+            status: 'ready',
+            format: 'embed',
+            rangeSupported: false,
+            embedUrl: lastResort.embedUrl,
+            pauseTimeoutSeconds: Math.floor(PAUSE_EXPIRY_MS / 1000),
+          });
+          return;
+        }
+      }
+
       res.status(404).json({
         status: 'error',
         errorCode: 'SOURCE_UNAVAILABLE',
-        error: 'This title is currently not available for streaming (unreleased or awaiting upstream source). Please try another title or check back closer to release.',
+        error:
+          'This title is currently not available for streaming (unreleased or awaiting upstream source). Please try another title or check back closer to release.',
       });
       return;
     }
 
+    const effectiveSubtitleUrl = resolved.subtitleUrl || sealed?.subtitleUrl || '';
     const { sid, leaseToken } = mintSessionAndCookie(req, res, {
       uid: userUid,
       url: resolved.url,
       headers: resolved.headers,
-      subtitleUrl: resolved.subtitleUrl || '',
+      subtitleUrl: effectiveSubtitleUrl,
       format: resolved.format,
       category,
-      sourceType: 'direct',
+      sourceType: resolved.format === 'pdf' ? 'pdf' : 'direct',
       mediaId,
     });
 
@@ -2119,20 +2210,22 @@ export function createApiApp(): express.Application {
         : `/api/proxy_m3u8?${qs.toString()}`;
     }
 
+    const responseFormat = category === 'music' ? 'audio' : resolved.format;
+
     res.json({
       status: 'ready',
       sessionId: sid,
       streamUrl: finalStreamUrl,
-      ...(resolved.subtitleUrl
+      ...(effectiveSubtitleUrl
         ? {
             subtitleUrl: `/api/stream/sub?sid=${encodeURIComponent(sid)}&lt=${encodeURIComponent(leaseToken)}`,
           }
         : {}),
-      format: resolved.format,
+      format: responseFormat,
       durationSeconds: resolved.durationSeconds ?? null,
-      seekSupported: resolved.format !== 'hls',
-      rangeSupported: resolved.format !== 'hls',
-      hasSubtitle: Boolean(resolved.subtitleUrl),
+      seekSupported: resolved.format !== 'hls' && resolved.format !== 'pdf',
+      rangeSupported: resolved.format !== 'hls' && resolved.format !== 'pdf',
+      hasSubtitle: Boolean(effectiveSubtitleUrl),
       pauseTimeoutSeconds: Math.floor(PAUSE_EXPIRY_MS / 1000),
     });
     return;
