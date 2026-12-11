@@ -1981,10 +1981,21 @@ export function createApiApp(): express.Application {
         });
         const detected = sealed.sourceType === 'pdf' ? 'pdf' : detectFormatFromHints(targetUrl, null);
         const format = detected === 'unknown' ? (category === 'music' ? 'audio' : 'mp4') : detected;
+        const cfWorkerBase = (process.env.CF_M3U8_WORKER_URL || 'https://orange-pond-d48f.tanishqlalwani202.workers.dev')
+          .trim()
+          .replace(/\/+$/, '');
+        const useWorkerProxyForSealed =
+          format === 'hls' && (category === 'anime' || Boolean(anilistIdNum)) && Boolean(cfWorkerBase);
+        const sealedStreamUrl = useWorkerProxyForSealed
+          ? `${cfWorkerBase}/proxy_m3u8?${new URLSearchParams({
+              url: targetUrl,
+              ...(hdrs.Referer ? { referer: hdrs.Referer } : {}),
+            }).toString()}`
+          : `/api/stream/play?sid=${encodeURIComponent(sid)}&lt=${encodeURIComponent(leaseToken)}`;
         res.json({
           status: 'ready',
           sessionId: sid,
-          streamUrl: `/api/stream/play?sid=${encodeURIComponent(sid)}&lt=${encodeURIComponent(leaseToken)}`,
+          streamUrl: sealedStreamUrl,
           ...(sealed.subtitleUrl
             ? {
                 subtitleUrl: `/api/stream/sub?sid=${encodeURIComponent(sid)}&lt=${encodeURIComponent(leaseToken)}`,
@@ -2064,11 +2075,13 @@ export function createApiApp(): express.Application {
       mediaId,
     });
 
-    const cfWorkerBase = (process.env.CF_M3U8_WORKER_URL || '').trim().replace(/\/+$/, '');
+    const cfWorkerBase = (process.env.CF_M3U8_WORKER_URL || 'https://orange-pond-d48f.tanishqlalwani202.workers.dev')
+      .trim()
+      .replace(/\/+$/, '');
     const useDirectSegmentProxy =
       resolved.format === 'hls' &&
       (Boolean(resolved.directSegmentProxy) ||
-        (category === 'anime' && Boolean(cfWorkerBase)));
+        ((category === 'anime' || Boolean(anilistIdNum)) && Boolean(cfWorkerBase)));
 
     let finalStreamUrl = `/api/stream/play?sid=${encodeURIComponent(sid)}&lt=${encodeURIComponent(leaseToken)}`;
     if (useDirectSegmentProxy) {
