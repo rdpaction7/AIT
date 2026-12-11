@@ -45,3 +45,189 @@
     }
   }
 }
+
+/* Aggregator Welcome Popup Effects */
+@keyframes ait-extreme-shake {
+  0%, 58%, 100% { transform: translate(0, 0) rotate(0deg) skewX(0deg); }
+  61% { transform: translate(-3px, 1px) rotate(-1deg) skewX(-5deg); }
+  64% { transform: translate(3px, -1px) rotate(1deg) skewX(6deg); }
+  67% { transform: translate(-2px, -1px) rotate(-0.8deg) skewX(-4deg); }
+  70% { transform: translate(2px, 1px) rotate(0.8deg) skewX(4deg); }
+  73% { transform: translate(0, 0) rotate(0deg) skewX(0deg); }
+  84% { transform: translate(-3px, 1px) rotate(-1.2deg) skewX(-6deg); }
+  87% { transform: translate(3px, -1px) rotate(1.2deg) skewX(5deg); }
+  90% { transform: translate(-2px, 0) rotate(-0.5deg) skewX(-2deg); }
+  93% { transform: translate(0, 0) rotate(0deg) skewX(0deg); }
+}
+
+@keyframes ait-glitch-clip-1 {
+  0%, 56%, 76%, 82%, 94%, 100% {
+    clip-path: inset(0 0 100% 0);
+    transform: translate(0, 0);
+  }
+  60% { clip-path: inset(12% 0 60% 0); transform: translate(-5px, -1px); }
+  64% { clip-path: inset(52% 0 18% 0); transform: translate(5px, 1px); }
+  68% { clip-path: inset(26% 0 46% 0); transform: translate(-4px, 0); }
+  85% { clip-path: inset(8% 0 68% 0); transform: translate(-5px, -1px); }
+  89% { clip-path: inset(58% 0 14% 0); transform: translate(4px, 1px); }
+}
+
+@keyframes ait-glitch-clip-2 {
+  0%, 58%, 74%, 83%, 95%, 100% {
+    clip-path: inset(100% 0 0 0);
+    transform: translate(0, 0);
+  }
+  62% { clip-path: inset(58% 0 12% 0); transform: translate(5px, 1px); }
+  66% { clip-path: inset(16% 0 58% 0); transform: translate(-5px, -1px); }
+  70% { clip-path: inset(40% 0 32% 0); transform: translate(4px, -1px); }
+  86% { clip-path: inset(64% 0 8% 0); transform: translate(5px, 1px); }
+  90% { clip-path: inset(22% 0 48% 0); transform: translate(-4px, -1px); }
+}
+
+@keyframes ait-radioactive-flicker {
+  0%, 58%, 74%, 82%, 94%, 100% {
+    opacity: 1;
+    filter: brightness(1.05);
+    text-shadow:
+      0 0 6px rgba(57, 255, 20, 0.85),
+      0 0 14px rgba(57, 255, 20, 0.45),
+      0 0 26px rgba(57, 255, 20, 0.25);
+  }
+  62%, 86% {
+    opacity: 0.92;
+    filter: brightness(1.3);
+    text-shadow:
+      0 0 10px #9eff7a,
+      0 0 22px #39ff14,
+      -3px 0 rgba(0, 255, 213, 0.85),
+      3px 0 rgba(255, 42, 109, 0.75);
+  }
+}
+
+@keyframes ait-white-shimmer {
+  0% {
+    background-position: -180% center;
+  }
+  100% {
+    background-position: 180% center;
+  }
+}
+
+@keyframes ait-white-aura {
+  0%, 100% {
+    filter: drop-shadow(0 0 6px rgba(255, 255, 255, 0.6))
+      drop-shadow(0 0 16px rgba(255, 255, 255, 0.25));
+  }
+  50% {
+    filter: drop-shadow(0 0 11px rgba(255, 255, 255, 0.95))
+      drop-shadow(0 0 26px rgba(255, 255, 255, 0.45));
+  }
+}
+
+@keyframes ait-scanline-sweep {
+  0% {
+    transform: translateY(-100%);
+  }
+  100% {
+    transform: translateY(400%);
+  }
+}
+
+@keyframes ait-popup-enter {
+  0% {
+    opacity: 0;
+    transform: scale(0.95) translateY(8px);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+.ait-popup-enter {
+  animation: ait-popup-enter 200ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.ait-radioactive-box-shake {
+  animation: none;
+}
+
+.ait-radioactive-glitch {
+  position: relative;
+  display: inline-block;
+  color: #39ff14;
+  will-change: transform, filter;
+  animation:
+    ait-extreme-shake 1.8s infinite steps(1, end),
+    ait-radioactive-flicker 1.8s infinite;
+}
+
+.ait-radioactive-glitch::before,
+.ait-radioactive-glitch::after {
+  content: attr(data-text);
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.ait-radioactive-glitch::before {
+  color: #a8ff78;
+  text-shadow: -2px 0 #00ffdd;
+  animation: ait-glitch-clip-1 1.8s infinite steps(1, end);
+}
+
+.ait-radioactive-glitch::after {
+  color: #14ff66;
+  text-shadow: 2px 0 #ff2a6d;
+  animation: ait-glitch-clip-2 1.8s infinite steps(1, end);
+}
+
+.ait-white-glow-text {
+  color: #ffffff;
+  background: linear-gradient(
+    110deg,
+    #d4d4d8 0%,
+    #ffffff 38%,
+    #ffffff 50%,
+    #e4e4e7 62%,
+    #ffffff 100%
+  );
+  background-size: 220% auto;
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+  animation:
+    ait-white-shimmer 3s ease-in-out infinite,
+    ait-white-aura 2.6s ease-in-out infinite;
+}
+
+.ait-scanlines {
+  background-image: repeating-linear-gradient(
+    0deg,
+    rgba(57, 255, 20, 0.045) 0px,
+    rgba(57, 255, 20, 0.045) 1px,
+    transparent 1px,
+    transparent 3px
+  );
+}
+
+.ait-scan-beam {
+  animation: ait-scanline-sweep 3.2s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ait-popup-enter,
+  .ait-radioactive-box-shake,
+  .ait-radioactive-glitch,
+  .ait-radioactive-glitch::before,
+  .ait-radioactive-glitch::after,
+  .ait-white-glow-text,
+  .ait-scan-beam {
+    animation: none !important;
+  }
+  .ait-white-glow-text {
+    -webkit-text-fill-color: #ffffff;
+    background: none;
+  }
+}
+

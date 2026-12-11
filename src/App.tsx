@@ -86,6 +86,7 @@ import {
 import { UserPremiumView } from './components/UserPremiumView';
 import { RewardedAdModal } from './components/RewardedAdModal';
 import { LegalView } from './components/LegalViews';
+import { AggregatorWelcomePopup } from './components/AggregatorWelcomePopup';
 
 // ============================================================================
 // NVIDIA AI API CONFIGURATION
@@ -1694,6 +1695,8 @@ export default function App() {
             }}
           />
         )}
+
+        <AggregatorWelcomePopup />
       </div>
     </ErrorBoundary>
   );
