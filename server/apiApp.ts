@@ -13,6 +13,10 @@ import {
   parseTmdbAdminInput,
   resolveVumetoStream,
 } from './vumetoEngine.ts';
+import {
+  resolveConsumetAnimeStream,
+  resolveConsumetBookOrPdf,
+} from './consumetEngine.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1855,67 +1859,84 @@ export function createApiApp(): express.Application {
       }
     }
 
-    // 3. Server-Side Vumeto Auto-Resolution for Movies, Series, and Anime
-    if (tmdbIdNum || anilistIdNum) {
-      const season = Math.max(1, Number(body.season) || 1);
-      const episode = Math.max(1, Number(body.episode) || 1);
-      const dub: 'sub' | 'dub' = body.dub === 'dub' ? 'dub' : 'sub';
+    // 3. Server-Side Consumet & Vumeto Resolution for Anime, Books, PDFs, Movies, and Series
+    let resolved: any = null;
+    const season = Math.max(1, Number(body.season) || 1);
+    const episode = Math.max(1, Number(body.episode) || 1);
+    const dub: 'sub' | 'dub' = body.dub === 'dub' ? 'dub' : 'sub';
 
-      const resolved = await resolveVumetoStream({
-        tmdbId: tmdbIdNum,
-        category,
-        tmdbMediaType,
-        season,
-        episode,
-        dub,
-        anilistId: anilistIdNum,
-        forceRefresh: Boolean(body.forceRefresh),
-        validateUrl: validatePublicUrl,
-      });
-
-      if (!resolved) {
-        res.status(404).json({
-          status: 'error',
-          errorCode: 'SOURCE_UNAVAILABLE',
-          error: 'This title is currently not available for streaming (unreleased or awaiting upstream source). Please try another title or check back closer to release.',
+    if (category === 'anime' || anilistIdNum || tmdbIdNum || category === 'pdf' || category === 'course' || catalogMatch) {
+      if (category === 'anime' || anilistIdNum) {
+        resolved = await resolveConsumetAnimeStream({
+          anilistId: anilistIdNum,
+          tmdbId: tmdbIdNum,
+          title: catalogMatch?.title || '',
+          season,
+          episode,
+          dub,
+          validateUrl: validatePublicUrl,
         });
-        return;
       }
 
-      const { sid, leaseToken } = mintSessionAndCookie(req, res, {
-        uid: userUid,
-        url: resolved.url,
-        headers: resolved.headers,
-        subtitleUrl: resolved.subtitleUrl || '',
-        format: resolved.format,
-        category,
-        sourceType: 'direct',
-        mediaId,
-      });
+      if (!resolved && (category === 'pdf' || category === 'course')) {
+        resolved = await resolveConsumetBookOrPdf({
+          query: catalogMatch?.title || mediaId,
+          validateUrl: validatePublicUrl,
+        });
+      }
 
-      res.json({
-        status: 'ready',
-        sessionId: sid,
-        streamUrl: `/api/stream/play?sid=${encodeURIComponent(sid)}&lt=${encodeURIComponent(leaseToken)}`,
-        ...(resolved.subtitleUrl
-          ? {
-              subtitleUrl: `/api/stream/sub?sid=${encodeURIComponent(sid)}&lt=${encodeURIComponent(leaseToken)}`,
-            }
-          : {}),
-        format: resolved.format,
-        durationSeconds: resolved.durationSeconds ?? null,
-        seekSupported: resolved.format !== 'hls',
-        rangeSupported: resolved.format !== 'hls',
-        hasSubtitle: Boolean(resolved.subtitleUrl),
-        pauseTimeoutSeconds: Math.floor(PAUSE_EXPIRY_MS / 1000),
+      if (!resolved && (tmdbIdNum || anilistIdNum)) {
+        resolved = await resolveVumetoStream({
+          tmdbId: tmdbIdNum,
+          category,
+          tmdbMediaType,
+          season,
+          episode,
+          dub,
+          anilistId: anilistIdNum,
+          forceRefresh: Boolean(body.forceRefresh),
+          validateUrl: validatePublicUrl,
+        });
+      }
+    }
+
+    if (!resolved) {
+      res.status(404).json({
+        status: 'error',
+        errorCode: 'SOURCE_UNAVAILABLE',
+        error: 'This title is currently not available for streaming (unreleased or awaiting upstream source). Please try another title or check back closer to release.',
       });
       return;
     }
 
-    res.status(404).json({
-      status: 'error',
-      error: 'No playable media source is configured for this title.',
+    const { sid, leaseToken } = mintSessionAndCookie(req, res, {
+      uid: userUid,
+      url: resolved.url,
+      headers: resolved.headers,
+      subtitleUrl: resolved.subtitleUrl || '',
+      format: resolved.format,
+      category,
+      sourceType: 'direct',
+      mediaId,
     });
+
+    res.json({
+      status: 'ready',
+      sessionId: sid,
+      streamUrl: `/api/stream/play?sid=${encodeURIComponent(sid)}&lt=${encodeURIComponent(leaseToken)}`,
+      ...(resolved.subtitleUrl
+        ? {
+            subtitleUrl: `/api/stream/sub?sid=${encodeURIComponent(sid)}&lt=${encodeURIComponent(leaseToken)}`,
+          }
+        : {}),
+      format: resolved.format,
+      durationSeconds: resolved.durationSeconds ?? null,
+      seekSupported: resolved.format !== 'hls',
+      rangeSupported: resolved.format !== 'hls',
+      hasSubtitle: Boolean(resolved.subtitleUrl),
+      pauseTimeoutSeconds: Math.floor(PAUSE_EXPIRY_MS / 1000),
+    });
+    return;
   });
 
   // --- POST /api/player/heartbeat: Keeps lease alive ONLY while actively playing (stops on pause -> 30m timeout) ---

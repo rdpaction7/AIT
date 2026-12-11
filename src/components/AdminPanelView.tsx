@@ -26,6 +26,7 @@ import {
   saveHomepageConfig,
   saveMediaItem,
   syncGenreCategories,
+  toggleMediaFeaturedStatus,
 } from '../services/firestoreService';
 import {
   fetchOmdbDetails,
@@ -1395,50 +1396,32 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                       <span className="text-sm text-white truncate">{item.title}</span>
                       <button
                         type="button"
-                        disabled={busy}
                         onClick={async () => {
-                          setBusy(true);
                           setErrorMsg(null);
                           setStatusMsg(null);
+                          const nextFeatured = !item.featured;
+                          const currentCat = fullCatalog ?? initialCatalog;
+                          const nextCat = currentCat.map((m) =>
+                            m.id === item.id ? { ...m, featured: nextFeatured } : m
+                          );
+                          setFullCatalog(nextCat);
+
                           try {
-                            const isBundled = item.createdBy === 'system';
-                            const secret = isBundled
-                              ? null
-                              : await fetchMediaSourceSecret(item.id).catch(() => null);
-                            await saveMediaItem(
-                              {
-                                id: isBundled ? undefined : item.id,
-                                title: item.title,
-                                description: item.description,
-                                category: item.category,
-                                genres: item.genres,
-                                releaseYear: item.releaseYear,
-                                thumbnailUrl: item.thumbnailUrl,
-                                sourceType: item.sourceType,
-                                mediaUrl: secret?.mediaUrl || '',
-                                embedUrl: secret?.embedUrl || '',
-                                universalUrl: '',
-                                subtitleUrl: secret?.subtitleUrl || '',
-                                durationSeconds: item.durationSeconds,
-                                authorOrCreator: item.authorOrCreator,
-                                featured: !item.featured,
-                                externalSourceId: secret?.externalSourceId || '',
-                                imdbId: item.imdbId ?? null,
-                                tmdbId: item.tmdbId ?? null,
-                                tmdbMediaType: item.tmdbMediaType ?? '',
-                              },
-                              user.uid
-                            );
-                            await onRefreshData();
+                            const newFeaturedIds = nextCat
+                              .filter((m) => m.featured)
+                              .map((m) => m.id);
+                            await Promise.all([
+                              saveHomepageConfig(newFeaturedIds, homepageConfig.enabledSections),
+                              toggleMediaFeaturedStatus(item.id, nextFeatured).catch(() => {}),
+                            ]);
                             setStatusMsg(
-                              `${!item.featured ? 'Featured' : 'Unfeatured'} "${item.title}".`
+                              `${nextFeatured ? 'Featured' : 'Unfeatured'} "${item.title}".`
                             );
                           } catch (err) {
                             setErrorMsg(
                               extractReadableError(err, 'Failed to toggle featured state.')
                             );
-                          } finally {
-                            setBusy(false);
+                            setFullCatalog(currentCat);
                           }
                         }}
                         className={`h-8 px-3 rounded-full border text-xs flex items-center gap-1.5 disabled:opacity-40 shrink-0 ${

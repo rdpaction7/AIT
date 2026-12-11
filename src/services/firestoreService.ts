@@ -1395,3 +1395,29 @@ export async function uploadPosterImage(file: File): Promise<string> {
   await uploadBytes(storageRef, file, { contentType: file.type || 'image/jpeg' });
   return getDownloadURL(storageRef);
 }
+
+export async function toggleMediaFeaturedStatus(mediaId: string, featured: boolean): Promise<void> {
+  const path = `media/${mediaId}`;
+  try {
+    await updateDoc(doc(db, 'media', mediaId), {
+      featured: Boolean(featured),
+      updatedAt: serverTimestamp(),
+    });
+    invalidateCatalogMetadataCache();
+  } catch {
+    try {
+      await setDoc(
+        doc(db, 'media', mediaId),
+        {
+          featured: Boolean(featured),
+          updatedAt: serverTimestamp(),
+        },
+        { merge: true }
+      );
+      invalidateCatalogMetadataCache();
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, path);
+    }
+  }
+}
+

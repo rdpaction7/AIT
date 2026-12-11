@@ -767,10 +767,10 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
           startFragPrefetch: true,
           capLevelToPlayerSize: true,
           abrEwmaDefaultEstimate: 800_000,
-          maxBufferLength: 16,
-          maxMaxBufferLength: 35,
-          maxBufferSize: 25 * 1000 * 1000,
-          backBufferLength: 25,
+          maxBufferLength: 30,
+          maxMaxBufferLength: 60,
+          maxBufferSize: 60 * 1000 * 1000,
+          backBufferLength: 30,
           xhrSetup: (xhr) => {
             xhr.withCredentials = true;
           },
@@ -1605,11 +1605,7 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
                       setQualityMenuOpen(false);
                       return;
                     }
-                    if (!controlsVisible) {
-                      scheduleHideControls();
-                    } else {
-                      togglePlay();
-                    }
+                    setControlsVisible((v) => !v);
                   }}
                   onLoadedMetadata={handleLoadedMetadata}
                   onLoadedData={() => {
@@ -2089,10 +2085,8 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
               </div>
             ) : null}
 
-            {isInitialStageLoading && (
-              <div className="pointer-events-none absolute inset-0 z-20 bg-black flex items-center justify-center">
-                <Loader2 className="w-7 h-7 text-white animate-spin" />
-              </div>
+            {(isInitialStageLoading || (buffering && !hasFirstFrame)) && (
+              <ImmersiveMonochromeLoader />
             )}
           </div>
         </div>
@@ -2189,3 +2183,85 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
     </div>
   );
 };
+
+const ImmersiveMonochromeLoader: React.FC = () => {
+  const [loadingStep, setLoadingStep] = useState(0);
+  const steps = [
+    'Establishing secure stream session...',
+    'Allocating stream buffer & transcode pipeline...',
+    'Fetching encrypted media segments...',
+    'Synchronizing multi-variant HLS playlist...',
+    'Optimizing playback frame delivery...'
+  ];
+
+  useEffect(() => {
+    const interval = setInterval(() => {
+      setLoadingStep((s) => (s + 1) % steps.length);
+    }, 2200);
+    return () => clearInterval(interval);
+  }, []);
+
+  return (
+    <div className="pointer-events-auto absolute inset-0 z-30 bg-black flex flex-col items-center justify-center p-4 sm:p-6 text-center select-none overflow-hidden">
+      {/* Background cinematic ambient rings */}
+      <div className="absolute inset-0 flex items-center justify-center opacity-15 pointer-events-none">
+        <div className="w-64 h-64 sm:w-96 sm:h-96 rounded-full border border-white animate-ping duration-1000" />
+        <div className="absolute w-40 h-40 sm:w-64 sm:h-64 rounded-full border border-neutral-400 animate-pulse" />
+      </div>
+
+      <div className="relative z-10 max-w-sm w-[calc(100%-2rem)] mx-auto border border-neutral-800 bg-neutral-950/90 backdrop-blur-md p-6 sm:p-8 rounded-3xl shadow-2xl space-y-6">
+        {/* Radar / Pulse Icon */}
+        <div className="relative w-16 h-16 sm:w-20 sm:h-20 mx-auto flex items-center justify-center">
+          <div className="absolute inset-0 rounded-full border border-white/20 animate-ping" />
+          <div className="absolute inset-2 rounded-full border border-white/40 animate-pulse" />
+          <div className="w-4 h-4 rounded-full bg-white shadow-[0_0_15px_rgba(255,255,255,0.8)]" />
+        </div>
+
+        {/* Animated Oscilloscope Waveform Bars */}
+        <div className="flex items-center justify-center gap-1.5 h-8">
+          {[0.4, 0.8, 0.3, 1, 0.6, 0.9, 0.5, 0.7, 0.2].map((scale, i) => (
+            <div
+              key={i}
+              className="w-1 bg-white rounded-full animate-pulse"
+              style={{
+                height: `${Math.max(12, scale * 32)}px`,
+                animationDuration: `${0.6 + (i % 4) * 0.2}s`,
+                animationDelay: `${i * 0.1}s`,
+              }}
+            />
+          ))}
+        </div>
+
+        {/* Status Text & Progress */}
+        <div className="space-y-2">
+          <div className="h-5 flex items-center justify-center">
+            <p className="text-xs sm:text-sm text-white font-mono tracking-wide truncate px-2">
+              {steps[loadingStep]}
+            </p>
+          </div>
+          <p className="text-[11px] text-neutral-500 font-mono">
+            AIT SECURE STREAM ENGINE
+          </p>
+        </div>
+
+        {/* Loading Progress Bar */}
+        <div className="w-full h-1 bg-neutral-900 rounded-full overflow-hidden">
+          <div className="h-full bg-white animate-loading-bar" />
+        </div>
+      </div>
+
+      <style>{`
+        @keyframes loadingBar {
+          0% { width: 10%; transform: translateX(-100%); }
+          50% { width: 70%; transform: translateX(20%); }
+          100% { width: 95% ; transform: translateX(50%); }
+        }
+        .animate-loading-bar {
+          animation: loadingBar 3s infinite ease-in-out;
+        }
+      `}</style>
+    </div>
+  );
+};
+
+
