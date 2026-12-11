@@ -11,6 +11,7 @@ import {
   fetchSeasonEpisodesMetadata,
   lookupTmdbAutoMagic,
   parseTmdbAdminInput,
+  resolveTmdbIdFromImdbOrTitle,
   resolveVumetoStream,
 } from './vumetoEngine.ts';
 import {
@@ -88,7 +89,8 @@ function isHttpsRequest(req: express.Request): boolean {
 function isAllowedSameOriginPost(req: express.Request): boolean {
   const secFetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase();
   if (secFetchSite === 'cross-site') return false;
-  const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').toLowerCase();
+  const rawHost = String(req.headers['x-forwarded-host'] || req.headers.host || '');
+  const host = rawHost.split(',')[0].trim().toLowerCase();
   const origin = String(req.headers.origin || '').trim();
   if (origin) {
     try {
@@ -1870,6 +1872,8 @@ export function createApiApp(): express.Application {
     const body = (req.body ?? {}) as {
       mediaId?: string;
       category?: string;
+      title?: string;
+      imdbId?: string | null;
       tmdbId?: number | string | null;
       tmdbMediaType?: 'movie' | 'tv' | '';
       anilistId?: number | string | null;
@@ -1941,12 +1945,14 @@ export function createApiApp(): express.Application {
     const sealed = rawRef ? unsealToken<SealedSourcePayload>(rawRef) : null;
 
     // 1. Admin custom embed (e.g. YouTube/Vimeo) when no Vumeto TMDB stream is applicable
-    const tmdbIdNum = Number(body.tmdbId ?? catalogMatch?.tmdbId ?? 0) || 0;
-    const tmdbMediaType: 'movie' | 'tv' | '' =
+    let tmdbIdNum = Number(body.tmdbId ?? catalogMatch?.tmdbId ?? 0) || 0;
+    let tmdbMediaType: 'movie' | 'tv' | '' =
       body.tmdbMediaType === 'tv' || body.tmdbMediaType === 'movie'
         ? body.tmdbMediaType
         : catalogMatch?.tmdbMediaType || (category === 'tv_show' ? 'tv' : category === 'movie' ? 'movie' : '');
     const anilistIdNum = Number(body.anilistId ?? catalogMatch?.anilistId ?? 0) || null;
+    const itemTitle = String(body.title || catalogMatch?.title || '').trim();
+    const itemImdbId = String(body.imdbId || catalogMatch?.imdbId || '').trim() || null;
 
     if (
       sealed?.sourceType === 'embed' &&
@@ -2020,12 +2026,21 @@ export function createApiApp(): express.Application {
     const episode = Math.max(1, Number(body.episode) || 1);
     const dub: 'sub' | 'dub' = body.dub === 'dub' ? 'dub' : 'sub';
 
-    if (category === 'anime' || anilistIdNum || tmdbIdNum || category === 'pdf' || category === 'course' || catalogMatch) {
+    if (
+      category === 'anime' ||
+      anilistIdNum ||
+      tmdbIdNum ||
+      itemImdbId ||
+      itemTitle ||
+      category === 'pdf' ||
+      category === 'course' ||
+      catalogMatch
+    ) {
       if (category === 'anime' || anilistIdNum) {
         resolved = await resolveConsumetAnimeStream({
           anilistId: anilistIdNum,
           tmdbId: tmdbIdNum,
-          title: catalogMatch?.title || '',
+          title: itemTitle,
           season,
           episode,
           dub,
@@ -2035,9 +2050,21 @@ export function createApiApp(): express.Application {
 
       if (!resolved && (category === 'pdf' || category === 'course')) {
         resolved = await resolveConsumetBookOrPdf({
-          query: catalogMatch?.title || mediaId,
+          query: itemTitle || mediaId,
           validateUrl: validatePublicUrl,
         });
+      }
+
+      if (!resolved && !tmdbIdNum && (category === 'movie' || category === 'tv_show' || category === 'anime') && (itemImdbId || itemTitle)) {
+        const lookedUp = await resolveTmdbIdFromImdbOrTitle({
+          imdbId: itemImdbId,
+          title: itemTitle,
+          category,
+        });
+        if (lookedUp?.tmdbId) {
+          tmdbIdNum = lookedUp.tmdbId;
+          if (!tmdbMediaType) tmdbMediaType = lookedUp.mediaType;
+        }
       }
 
       if (!resolved && (tmdbIdNum || anilistIdNum)) {
@@ -2049,6 +2076,7 @@ export function createApiApp(): express.Application {
           episode,
           dub,
           anilistId: anilistIdNum,
+          imdbId: itemImdbId,
           forceRefresh: Boolean(body.forceRefresh),
           validateUrl: validatePublicUrl,
         });

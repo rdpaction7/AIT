@@ -96,7 +96,7 @@
     },
     "HomepageConfig": {
       "title": "HomepageConfig",
-      "description": "Homepage section ordering and featured media IDs.",
+      "description": "Homepage section ordering, featured media IDs, and event flags inside enabledSections.",
       "type": "object",
       "properties": {
         "featuredIds": { "type": "array" },

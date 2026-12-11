@@ -89,6 +89,7 @@ export interface ExternalSource {
 export interface HomepageConfig {
   featuredIds: string[];
   enabledSections: string[];
+  radioactiveEvent?: boolean;
   updatedAt?: unknown;
 }
 

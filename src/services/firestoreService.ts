@@ -1106,6 +1106,20 @@ export async function deleteExternalSource(sourceId: string): Promise<void> {
 
 // --- Homepage Config ---
 
+export const RADIOACTIVE_EVENT_FLAG = '__event_radioactive_active__';
+
+function normalizeHomepageConfigDoc(raw?: HomepageConfig | null): HomepageConfig {
+  const rawSections = Array.isArray(raw?.enabledSections) ? raw!.enabledSections : [];
+  const hasFlag = rawSections.includes(RADIOACTIVE_EVENT_FLAG) || Boolean(raw?.radioactiveEvent);
+  const cleanSections = rawSections.filter((s) => Boolean(s) && s !== RADIOACTIVE_EVENT_FLAG);
+  return {
+    featuredIds: Array.isArray(raw?.featuredIds) ? raw!.featuredIds : [],
+    enabledSections: cleanSections.length > 0 ? cleanSections : DEFAULT_HOMEPAGE_SECTIONS,
+    radioactiveEvent: hasFlag,
+    updatedAt: raw?.updatedAt,
+  };
+}
+
 export async function fetchHomepageConfig(): Promise<HomepageConfig> {
   const path = 'homepage_config/main';
   try {
@@ -1114,9 +1128,10 @@ export async function fetchHomepageConfig(): Promise<HomepageConfig> {
       return {
         featuredIds: [],
         enabledSections: DEFAULT_HOMEPAGE_SECTIONS,
+        radioactiveEvent: false,
       };
     }
-    return snap.data() as HomepageConfig;
+    return normalizeHomepageConfigDoc(snap.data() as HomepageConfig);
   } catch (error) {
     handleFirestoreError(error, OperationType.GET, path);
   }
@@ -1133,9 +1148,10 @@ export function subscribeToHomepageConfig(
         onData({
           featuredIds: [],
           enabledSections: DEFAULT_HOMEPAGE_SECTIONS,
+          radioactiveEvent: false,
         });
       } else {
-        onData(snap.data() as HomepageConfig);
+        onData(normalizeHomepageConfigDoc(snap.data() as HomepageConfig));
       }
     },
     (err) => {
@@ -1146,18 +1162,38 @@ export function subscribeToHomepageConfig(
 
 export async function saveHomepageConfig(
   featuredIds: string[],
-  enabledSections: string[]
+  enabledSections: string[],
+  radioactiveEvent = false
 ): Promise<void> {
   const path = 'homepage_config/main';
   try {
+    const cleanSections = enabledSections
+      .filter((s) => Boolean(s) && s !== RADIOACTIVE_EVENT_FLAG)
+      .slice(0, 29);
+    if (radioactiveEvent) {
+      cleanSections.push(RADIOACTIVE_EVENT_FLAG);
+    }
     await setDoc(doc(db, 'homepage_config', 'main'), {
       featuredIds: featuredIds.filter(Boolean).slice(0, 100),
-      enabledSections: enabledSections.filter(Boolean).slice(0, 30),
+      enabledSections: cleanSections,
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }
+}
+
+export async function setRadioactiveEventStatus(
+  enabled: boolean,
+  currentConfig?: HomepageConfig
+): Promise<void> {
+  const featuredIds = Array.isArray(currentConfig?.featuredIds) ? currentConfig.featuredIds : [];
+  const enabledSections =
+    Array.isArray(currentConfig?.enabledSections) && currentConfig.enabledSections.length > 0
+      ? currentConfig.enabledSections
+      : DEFAULT_HOMEPAGE_SECTIONS;
+
+  await saveHomepageConfig(featuredIds, enabledSections, Boolean(enabled));
 }
 
 // --- User Profiles & Preferences ---

@@ -6,6 +6,7 @@ import {
   Edit3,
   Film,
   Plus,
+  Radiation,
   RefreshCw,
   Sparkles,
   Star,
@@ -25,6 +26,7 @@ import {
   saveExternalSource,
   saveHomepageConfig,
   saveMediaItem,
+  setRadioactiveEventStatus,
   syncGenreCategories,
   toggleMediaFeaturedStatus,
 } from '../services/firestoreService';
@@ -745,6 +747,91 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
       {/* OVERVIEW */}
       {section === 'overview' && (
         <div className="space-y-6">
+          {/* Global Radioactive Event Toggle (Off by default; live sync to every device) */}
+          <div
+            className={`rounded-2xl border p-4 sm:p-5 transition-all ${
+              homepageConfig.radioactiveEvent
+                ? 'border-[#39ff14]/60 bg-[#041404] shadow-[0_0_24px_rgba(57,255,20,0.2)]'
+                : 'border-neutral-800 bg-neutral-950/60'
+            }`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-4">
+              <div className="flex items-start gap-3 min-w-0">
+                <div
+                  className={`w-10 h-10 rounded-xl border flex items-center justify-center shrink-0 ${
+                    homepageConfig.radioactiveEvent
+                      ? 'border-[#39ff14]/60 bg-[#39ff14]/15 text-[#39ff14]'
+                      : 'border-neutral-800 bg-black text-neutral-400'
+                  }`}
+                >
+                  <Radiation
+                    className={`w-5 h-5 ${homepageConfig.radioactiveEvent ? 'animate-spin' : ''}`}
+                    style={homepageConfig.radioactiveEvent ? { animationDuration: '5s' } : undefined}
+                  />
+                </div>
+                <div className="min-w-0 space-y-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h2 className="text-sm sm:text-base font-semibold text-white">
+                      Radioactive Event Mode
+                    </h2>
+                    <span
+                      className={`px-2 py-0.5 rounded-full text-[10px] font-mono-tabular uppercase tracking-wider border ${
+                        homepageConfig.radioactiveEvent
+                          ? 'border-[#39ff14]/60 bg-[#39ff14]/15 text-[#39ff14]'
+                          : 'border-neutral-800 bg-black text-neutral-500'
+                      }`}
+                    >
+                      {homepageConfig.radioactiveEvent ? 'ACTIVE LIVE' : 'OFF (DEFAULT)'}
+                    </span>
+                  </div>
+                  <p className="text-xs text-neutral-400 leading-relaxed">
+                    Transforms the entire site across every device in real time with radioactive neon visuals, floating fallout particles, glitch scanlines, and hacked terminal errors.
+                  </p>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                disabled={busy}
+                role="switch"
+                aria-checked={Boolean(homepageConfig.radioactiveEvent)}
+                onClick={async () => {
+                  const nextState = !homepageConfig.radioactiveEvent;
+                  setBusy(true);
+                  setErrorMsg(null);
+                  setStatusMsg(null);
+                  try {
+                    await setRadioactiveEventStatus(nextState, homepageConfig);
+                    await onRefreshData();
+                    setStatusMsg(
+                      nextState
+                        ? 'Radioactive Event ACTIVATED across all devices.'
+                        : 'Radioactive Event deactivated. Site restored to normal.'
+                    );
+                  } catch (err) {
+                    setErrorMsg(
+                      extractReadableError(err, 'Failed to toggle Radioactive Event.')
+                    );
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+                className={`h-10 px-4 rounded-full text-xs font-semibold transition-all inline-flex items-center gap-2 shrink-0 disabled:opacity-50 ${
+                  homepageConfig.radioactiveEvent
+                    ? 'bg-[#39ff14] text-black hover:bg-[#6dff4f] shadow-[0_0_18px_rgba(57,255,20,0.45)]'
+                    : 'bg-white text-black hover:bg-neutral-200'
+                }`}
+              >
+                <Radiation className="w-3.5 h-3.5" />
+                <span>
+                  {homepageConfig.radioactiveEvent
+                    ? 'Disable Radioactive Event'
+                    : 'Activate Radioactive Event'}
+                </span>
+              </button>
+            </div>
+          </div>
+
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
             <div className="border border-neutral-800 rounded-2xl p-4">
               <div className="text-xs text-neutral-500">Catalog Items</div>
@@ -1351,7 +1438,11 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                 setStatusMsg(null);
                 try {
                   const featuredIds = catalog.filter((m) => m.featured).map((m) => m.id);
-                  await saveHomepageConfig(featuredIds, enabledSections);
+                  await saveHomepageConfig(
+                    featuredIds,
+                    enabledSections,
+                    Boolean(homepageConfig.radioactiveEvent)
+                  );
                   await onRefreshData();
                   setStatusMsg('Homepage sections saved.');
                 } catch (err) {
@@ -1411,7 +1502,11 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                               .filter((m) => m.featured)
                               .map((m) => m.id);
                             await Promise.all([
-                              saveHomepageConfig(newFeaturedIds, homepageConfig.enabledSections),
+                              saveHomepageConfig(
+                                newFeaturedIds,
+                                homepageConfig.enabledSections,
+                                Boolean(homepageConfig.radioactiveEvent)
+                              ),
                               toggleMediaFeaturedStatus(item.id, nextFeatured).catch(() => {}),
                             ]);
                             setStatusMsg(

@@ -222,7 +222,10 @@
   .ait-radioactive-glitch::before,
   .ait-radioactive-glitch::after,
   .ait-white-glow-text,
-  .ait-scan-beam {
+  .ait-scan-beam,
+  .ait-radioactive-mode .ait-radioactive-hud-flicker,
+  .ait-radioactive-mode h1,
+  .ait-radioactive-mode h2 {
     animation: none !important;
   }
   .ait-white-glow-text {
@@ -230,4 +233,88 @@
     background: none;
   }
 }
+
+/* Global Radioactive Event Mode (Active when Admin toggles Radioactive Event ON) */
+@keyframes ait-global-radioactive-glitch {
+  0%, 91%, 100% {
+    transform: translate(0, 0);
+    filter: none;
+  }
+  92% {
+    transform: translate(-1.5px, 0.5px);
+    filter: drop-shadow(-2px 0 rgba(0, 255, 204, 0.7)) drop-shadow(2px 0 rgba(255, 42, 109, 0.55));
+  }
+  94% {
+    transform: translate(2px, -0.5px) skewX(-1.5deg);
+  }
+  96% {
+    transform: translate(-1px, 0);
+  }
+}
+
+@keyframes ait-radioactive-border-pulse {
+  0%, 100% {
+    box-shadow: 0 0 12px rgba(57, 255, 20, 0.16), inset 0 0 8px rgba(57, 255, 20, 0.08);
+  }
+  50% {
+    box-shadow: 0 0 22px rgba(57, 255, 20, 0.34), inset 0 0 14px rgba(57, 255, 20, 0.15);
+  }
+}
+
+.ait-radioactive-mode {
+  background-color: #020802 !important;
+  color: #b9ffb0 !important;
+}
+
+.ait-radioactive-mode header,
+.ait-radioactive-mode aside,
+.ait-radioactive-mode nav {
+  background-color: rgba(3, 12, 3, 0.94) !important;
+  border-color: rgba(57, 255, 20, 0.38) !important;
+  box-shadow: 0 0 24px rgba(57, 255, 20, 0.12);
+}
+
+.ait-radioactive-mode h1,
+.ait-radioactive-mode h2,
+.ait-radioactive-mode h3 {
+  color: #39ff14 !important;
+  text-shadow: 0 0 10px rgba(57, 255, 20, 0.55);
+  animation: ait-global-radioactive-glitch 4.5s infinite steps(1, end);
+}
+
+.ait-radioactive-mode [class*="border-neutral-"] {
+  border-color: rgba(57, 255, 20, 0.35) !important;
+}
+
+.ait-radioactive-mode .bg-white {
+  background-color: #39ff14 !important;
+  color: #020902 !important;
+  box-shadow: 0 0 16px rgba(57, 255, 20, 0.45);
+}
+
+.ait-radioactive-mode .text-white {
+  color: #b9ffb0 !important;
+}
+
+.ait-radioactive-mode .text-black {
+  color: #020902 !important;
+}
+
+.ait-radioactive-mode .text-neutral-300,
+.ait-radioactive-mode .text-neutral-400,
+.ait-radioactive-mode .text-neutral-500 {
+  color: rgba(158, 255, 122, 0.78) !important;
+}
+
+.ait-radioactive-mode .ait-radioactive-card-glow {
+  animation: ait-radioactive-border-pulse 3s ease-in-out infinite;
+}
+
+/* Keep actual video & embed frames clean and watchable during Radioactive Event */
+.ait-radioactive-mode video,
+.ait-radioactive-mode iframe {
+  filter: none !important;
+  color: initial !important;
+}
+
 

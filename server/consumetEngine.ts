@@ -256,26 +256,45 @@ export async function resolveConsumetBookOrPdf(params: {
 }): Promise<ConsumetStreamResult | null> {
   const { query = '', mangaId = '', validateUrl } = params;
   try {
-    const searchUrl = mangaId
-      ? `https://api.mangadex.org/manga/${mangaId}/feed?translatedLanguage[]=en&limit=1`
-      : `https://api.mangadex.org/manga?title=${encodeURIComponent(query)}&limit=1`;
+    let targetMangaId = mangaId.trim();
+    if (!targetMangaId && query.trim()) {
+      const searchUrl = `https://api.mangadex.org/manga?title=${encodeURIComponent(query.trim())}&limit=1`;
+      const res = await fetch(searchUrl, {
+        headers: { 'User-Agent': BROWSER_UA, Accept: 'application/json' },
+        signal: AbortSignal.timeout(6000),
+      });
+      if (!res.ok) return null;
+      const json = (await res.json().catch(() => null)) as { data?: Array<{ id?: string }> } | null;
+      targetMangaId = String(json?.data?.[0]?.id || '').trim();
+    }
+    if (!targetMangaId) return null;
 
-    const res = await fetch(searchUrl, {
-      headers: { 'User-Agent': BROWSER_UA, Accept: 'application/json' },
-      signal: AbortSignal.timeout(6000),
-    });
-    if (!res.ok) return null;
-    const json = await res.json();
-    const chapterId = json?.data?.[0]?.id || json?.results?.[0]?.id;
-    if (!chapterId && !mangaId) return null;
+    const feedRes = await fetch(
+      `https://api.mangadex.org/manga/${encodeURIComponent(targetMangaId)}/feed?translatedLanguage[]=en&order[chapter]=asc&limit=3`,
+      {
+        headers: { 'User-Agent': BROWSER_UA, Accept: 'application/json' },
+        signal: AbortSignal.timeout(6000),
+      }
+    );
+    if (!feedRes.ok) return null;
+    const feedJson = (await feedRes.json().catch(() => null)) as {
+      data?: Array<{ id?: string }>;
+    } | null;
+    const targetChapter = String(feedJson?.data?.[0]?.id || '').trim();
+    if (!targetChapter) return null;
 
-    const targetChapter = chapterId || mangaId;
-    const serverRes = await fetch(`https://api.mangadex.org/at-home/server/${targetChapter}`, {
-      headers: { 'User-Agent': BROWSER_UA, Accept: 'application/json' },
-      signal: AbortSignal.timeout(6000),
-    });
+    const serverRes = await fetch(
+      `https://api.mangadex.org/at-home/server/${encodeURIComponent(targetChapter)}`,
+      {
+        headers: { 'User-Agent': BROWSER_UA, Accept: 'application/json' },
+        signal: AbortSignal.timeout(6000),
+      }
+    );
     if (!serverRes.ok) return null;
-    const serverJson = await serverRes.json();
+    const serverJson = (await serverRes.json().catch(() => null)) as {
+      baseUrl?: string;
+      chapter?: { hash?: string; data?: string[] };
+    } | null;
     const baseUrl = serverJson?.baseUrl;
     const hash = serverJson?.chapter?.hash;
     const dataFile = serverJson?.chapter?.data?.[0];

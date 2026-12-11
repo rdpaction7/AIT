@@ -14,13 +14,13 @@
       "maxProfiles": 3,
       "dailyShowLimit": 12,
       "order": 1,
-      "enabled": true,
+      "enabled": false,
       "accessScope": "all",
       "includedMediaIds": [],
       "excludedMediaIds": [],
       "includedEpisodeIds": [],
       "createdAt": "2026-12-06T13:39:09.269Z",
-      "updatedAt": "2026-12-06T13:39:09.269Z"
+      "updatedAt": "2026-12-11T12:05:45.469Z"
     },
     "tier_vip": {
       "id": "tier_vip",
@@ -36,13 +36,13 @@
       "maxProfiles": 6,
       "dailyShowLimit": 0,
       "order": 2,
-      "enabled": true,
+      "enabled": false,
       "accessScope": "all",
       "includedMediaIds": [],
       "excludedMediaIds": [],
       "includedEpisodeIds": [],
       "createdAt": "2026-12-06T13:39:09.269Z",
-      "updatedAt": "2026-12-06T13:39:09.269Z"
+      "updatedAt": "2026-12-11T12:05:49.020Z"
     },
     "tier_cinema": {
       "id": "tier_cinema",
@@ -58,13 +58,35 @@
       "maxProfiles": 2,
       "dailyShowLimit": 5,
       "order": 3,
-      "enabled": true,
+      "enabled": false,
       "accessScope": "all",
       "includedMediaIds": [],
       "excludedMediaIds": [],
       "includedEpisodeIds": [],
       "createdAt": "2026-12-06T13:39:09.269Z",
-      "updatedAt": "2026-12-06T13:39:09.269Z"
+      "updatedAt": "2026-12-11T12:05:51.081Z"
+    },
+    "tier_1796990817013_6c6xo": {
+      "name": "AIT forever",
+      "description": "Get infinite movies forever",
+      "badge": "Forever",
+      "color": "#FFFFFF",
+      "icon": "Crown",
+      "adsRequired": 1,
+      "validityDuration": 11000000000000000000,
+      "validityUnit": "days",
+      "maxProfiles": 10,
+      "dailyShowLimit": 0,
+      "order": 4,
+      "enabled": true,
+      "accessScope": "all",
+      "includedMediaIds": [],
+      "excludedMediaIds": [],
+      "includedEpisodeIds": [],
+      "id": "tier_1796990817013_6c6xo",
+      "validityHours": 264000000000000000000,
+      "createdAt": "2026-12-11T12:06:57.013Z",
+      "updatedAt": "2026-12-11T12:08:18.603Z"
     }
   },
   "settings": {
@@ -76,7 +98,22 @@
     "freeTierMaxProfiles": 1,
     "updatedAt": "2026-12-06T13:39:09.269Z"
   },
-  "entitlements": {},
+  "entitlements": {
+    "5zEEXKkxtIYoLXYW1PfLchzoeOf2": {
+      "id": "tier_1796990817013_6c6xo",
+      "userId": "5zEEXKkxtIYoLXYW1PfLchzoeOf2",
+      "tierId": "tier_1796990817013_6c6xo",
+      "tierName": "AIT forever",
+      "tierBadge": "Forever",
+      "tierColor": "#FFFFFF",
+      "status": "expired",
+      "grantedBy": "ads",
+      "expiresAt": 0,
+      "adsCompleted": 1,
+      "pendingTierId": "tier_1796990817013_6c6xo",
+      "updatedAt": "2026-12-11T12:07:58.078Z"
+    }
+  },
   "dailyUsage": {
     "5zEEXKkxtIYoLXYW1PfLchzoeOf2": {
       "2026-12-07": {
@@ -87,6 +124,15 @@
         "episodeCount": 0,
         "viewedMediaIds": [],
         "updatedAt": "2026-12-07T15:07:52.296Z"
+      },
+      "2026-12-11": {
+        "userId": "5zEEXKkxtIYoLXYW1PfLchzoeOf2",
+        "dateKey": "2026-12-11",
+        "showsCount": 0,
+        "movieCount": 0,
+        "episodeCount": 0,
+        "viewedMediaIds": [],
+        "updatedAt": "2026-12-11T12:00:59.745Z"
       }
     }
   },
@@ -103,6 +149,27 @@
       }
     ]
   },
-  "adSessions": {},
-  "totalAdsWatched": 0
+  "adSessions": {
+    "ad_1796990862466_dfb69d4cf015": {
+      "sessionId": "ad_1796990862466_dfb69d4cf015",
+      "userId": "5zEEXKkxtIYoLXYW1PfLchzoeOf2",
+      "tierId": "tier_1796990817013_6c6xo",
+      "nonce": "15495943a298d73d0d1e9978d861f402",
+      "provider": "AIT Verified Ad Network",
+      "createdAt": 1796990862466,
+      "expectedDurationSeconds": 15,
+      "verified": true
+    },
+    "ad_1796990904617_65f4adbe04f1": {
+      "sessionId": "ad_1796990904617_65f4adbe04f1",
+      "userId": "5zEEXKkxtIYoLXYW1PfLchzoeOf2",
+      "tierId": "tier_1796990817013_6c6xo",
+      "nonce": "342d427e4051a7f5397df0f577bd87e0",
+      "provider": "AIT Verified Ad Network",
+      "createdAt": 1796990904617,
+      "expectedDurationSeconds": 15,
+      "verified": false
+    }
+  },
+  "totalAdsWatched": 1
 }

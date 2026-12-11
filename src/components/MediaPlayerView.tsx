@@ -324,10 +324,12 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
       setIsPortraitViewport(window.innerHeight > window.innerWidth);
     };
     const onFsChange = () => {
-      const active = Boolean(document.fullscreenElement);
+      const doc = document as Document & { webkitFullscreenElement?: Element | null };
+      const active = Boolean(doc.fullscreenElement || doc.webkitFullscreenElement);
       setIsNativeFullscreen(active);
       syncViewport();
       if (active) {
+        setControlsVisible(true);
         try {
           (screen.orientation as { lock?: (o: string) => Promise<void> })
             ?.lock?.('landscape')
@@ -346,11 +348,13 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
     };
     syncViewport();
     document.addEventListener('fullscreenchange', onFsChange);
+    document.addEventListener('webkitfullscreenchange', onFsChange);
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('resize', syncViewport);
     window.addEventListener('orientationchange', syncViewport);
     return () => {
       document.removeEventListener('fullscreenchange', onFsChange);
+      document.removeEventListener('webkitfullscreenchange', onFsChange);
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('resize', syncViewport);
       window.removeEventListener('orientationchange', syncViewport);
@@ -591,6 +595,8 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
       const payload = {
         mediaId: item.id,
         category: item.category,
+        title: item.title,
+        imdbId: item.imdbId ?? null,
         tmdbId: item.tmdbId ?? null,
         tmdbMediaType:
           item.tmdbMediaType ||
@@ -983,9 +989,29 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
     if (isPlaying && !speedMenuOpen && !qualityMenuOpen && !isScrubbing) {
       hideControlsTimerRef.current = setTimeout(() => {
         setControlsVisible(false);
-      }, 2800);
+      }, 3200);
     }
   }, [isPlaying, speedMenuOpen, qualityMenuOpen, isScrubbing]);
+
+  const handleStageTap = useCallback(() => {
+    if (speedMenuOpen || qualityMenuOpen) {
+      setSpeedMenuOpen(false);
+      setQualityMenuOpen(false);
+      scheduleHideControls();
+      return;
+    }
+    if (!controlsVisible) {
+      scheduleHideControls();
+      return;
+    }
+    if (isPlaying) {
+      if (hideControlsTimerRef.current) {
+        clearTimeout(hideControlsTimerRef.current);
+        hideControlsTimerRef.current = null;
+      }
+      setControlsVisible(false);
+    }
+  }, [controlsVisible, isPlaying, qualityMenuOpen, scheduleHideControls, speedMenuOpen]);
 
   useEffect(() => {
     if (!isPlaying || speedMenuOpen || qualityMenuOpen || isScrubbing) {
@@ -1215,25 +1241,58 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
   };
 
   const toggleFullscreen = () => {
-    const el = isPdf ? pdfContainerRef.current : containerRef.current;
+    const el = (isPdf ? pdfContainerRef.current : containerRef.current) as
+      | (HTMLDivElement & { webkitRequestFullscreen?: () => Promise<void> | void })
+      | null;
+    const doc = document as Document & {
+      webkitFullscreenElement?: Element | null;
+      webkitExitFullscreen?: () => Promise<void> | void;
+    };
+
     if (isFullscreen) {
-      if (document.fullscreenElement) {
+      if (doc.fullscreenElement) {
         void document.exitFullscreen().catch(() => {});
+      } else if (doc.webkitFullscreenElement && doc.webkitExitFullscreen) {
+        try {
+          void Promise.resolve(doc.webkitExitFullscreen()).catch(() => {});
+        } catch {}
       }
       setSimulatedFullscreen(false);
       try {
         (screen.orientation as { unlock?: () => void })?.unlock?.();
       } catch {}
+      scheduleHideControls();
       return;
     }
 
+    scheduleHideControls();
     if (el?.requestFullscreen) {
       el.requestFullscreen()
-        .then(() => lockLandscapeOrientation())
+        .then(() => {
+          lockLandscapeOrientation();
+          scheduleHideControls();
+        })
         .catch(() => {
           setSimulatedFullscreen(true);
           lockLandscapeOrientation();
+          scheduleHideControls();
         });
+    } else if (el?.webkitRequestFullscreen) {
+      try {
+        Promise.resolve(el.webkitRequestFullscreen())
+          .then(() => {
+            lockLandscapeOrientation();
+            scheduleHideControls();
+          })
+          .catch(() => {
+            setSimulatedFullscreen(true);
+            lockLandscapeOrientation();
+            scheduleHideControls();
+          });
+      } catch {
+        setSimulatedFullscreen(true);
+        lockLandscapeOrientation();
+      }
     } else {
       setSimulatedFullscreen(true);
       lockLandscapeOrientation();
@@ -1573,7 +1632,11 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
       ) : (
         <div
           ref={containerRef}
-          onMouseMove={scheduleHideControls}
+          onPointerMove={(e) => {
+            if (e.pointerType === 'mouse') {
+              scheduleHideControls();
+            }
+          }}
           className={
             simulatedFullscreen
               ? 'fixed inset-0 z-[9999] bg-black flex items-center justify-center overflow-hidden'
@@ -1583,12 +1646,13 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
           }
         >
           <div
+            onClick={handleStageTap}
             className={
               landscapeRotated
-                ? 'relative shrink-0 w-[100dvh] h-[100vw] rotate-90 origin-center flex items-center justify-center bg-black'
+                ? 'relative shrink-0 w-[100dvh] h-[100vw] rotate-90 origin-center flex items-center justify-center bg-black touch-manipulation'
                 : isFullscreen
-                ? 'relative w-full h-full flex items-center justify-center bg-black'
-                : 'relative aspect-video w-full bg-black'
+                ? 'relative w-full h-full flex items-center justify-center bg-black touch-manipulation'
+                : 'relative aspect-video w-full bg-black touch-manipulation'
             }
           >
             {!probing && !mediaError && streamPlayUrl ? (
@@ -1603,14 +1667,6 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
                   draggable={false}
                   onDragStart={(e) => e.preventDefault()}
                   onContextMenu={(e) => e.preventDefault()}
-                  onClick={() => {
-                    if (speedMenuOpen || qualityMenuOpen) {
-                      setSpeedMenuOpen(false);
-                      setQualityMenuOpen(false);
-                      return;
-                    }
-                    setControlsVisible((v) => !v);
-                  }}
                   onLoadedMetadata={handleLoadedMetadata}
                   onLoadedData={() => {
                     setBuffering(false);
@@ -1695,7 +1751,7 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
                       'Stream playback failed or this session expired. Click Reload Stream to retry.'
                     );
                   }}
-                  className="w-full h-full max-h-full max-w-full object-contain bg-black cursor-pointer"
+                  className="relative z-0 w-full h-full max-h-full max-w-full object-contain bg-black cursor-pointer"
                 >
                   {subtitleProxyUrl && subtitlesOn && (
                     <track
@@ -1708,21 +1764,50 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
                   )}
                 </video>
 
+                {isFullscreen && (
+                  <div
+                    onClick={(e) => e.stopPropagation()}
+                    onPointerDown={(e) => {
+                      e.stopPropagation();
+                      scheduleHideControls();
+                    }}
+                    className={`absolute inset-x-0 top-0 z-30 [transform:translateZ(0)] bg-gradient-to-b from-black/85 via-black/45 to-transparent pt-[max(0.75rem,env(safe-area-inset-top))] pb-6 px-[max(1rem,env(safe-area-inset-left))] flex items-center justify-between gap-3 transition-opacity duration-200 ${
+                      controlsVisible || !isPlaying || speedMenuOpen || qualityMenuOpen
+                        ? 'opacity-100 pointer-events-auto'
+                        : 'opacity-0 pointer-events-none'
+                    }`}
+                  >
+                    <div className="min-w-0 flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={toggleFullscreen}
+                        className="w-9 h-9 rounded-full bg-black/50 border border-white/15 flex items-center justify-center text-white hover:bg-white/15 transition-colors shrink-0"
+                        aria-label="Exit fullscreen"
+                      >
+                        <ArrowLeft className="w-4 h-4" />
+                      </button>
+                      <span className="text-xs sm:text-sm font-medium text-white truncate">
+                        {effectiveTitle}
+                      </span>
+                    </div>
+                  </div>
+                )}
+
                 {seekNotice && (
-                  <div className="pointer-events-none absolute top-3 left-1/2 -translate-x-1/2 z-30 px-3 py-1.5 rounded-lg bg-black/85 border border-neutral-800 text-[11px] text-neutral-200 whitespace-nowrap max-w-[90%] truncate">
+                  <div className="pointer-events-none absolute top-14 left-1/2 -translate-x-1/2 z-30 px-3 py-1.5 rounded-lg bg-black/85 border border-neutral-800 text-[11px] text-neutral-200 whitespace-nowrap max-w-[90%] truncate">
                     {seekNotice}
                   </div>
                 )}
 
                 {buffering && hasFirstFrame && (
-                  <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/35">
+                  <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center bg-black/35">
                     <Loader2 className="w-8 h-8 text-white animate-spin" />
                   </div>
                 )}
 
-                {hasFirstFrame && !buffering && (controlsVisible || !isPlaying) && (
+                {hasFirstFrame && !buffering && (
                   <div
-                    className={`pointer-events-none absolute inset-0 flex items-center justify-center gap-6 transition-opacity duration-200 ${
+                    className={`pointer-events-none absolute inset-0 z-20 [transform:translateZ(0)] flex items-center justify-center gap-6 transition-opacity duration-200 ${
                       controlsVisible || !isPlaying ? 'opacity-100' : 'opacity-0'
                     }`}
                   >
@@ -1732,7 +1817,9 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
                         e.stopPropagation();
                         seekBy(-10);
                       }}
-                      className="pointer-events-auto w-11 h-11 rounded-full bg-black/55 border border-white/15 text-white flex items-center justify-center hover:bg-black/80 transition-colors"
+                      className={`w-11 h-11 rounded-full bg-black/55 border border-white/15 text-white flex items-center justify-center hover:bg-black/80 transition-colors ${
+                        controlsVisible || !isPlaying ? 'pointer-events-auto' : 'pointer-events-none'
+                      }`}
                       aria-label="Rewind 10 seconds"
                     >
                       <RotateCcw className="w-4 h-4" />
@@ -1744,7 +1831,9 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
                         e.stopPropagation();
                         togglePlay();
                       }}
-                      className="pointer-events-auto w-14 h-14 rounded-full bg-black/65 border border-white/25 text-white flex items-center justify-center hover:bg-black/85 transition-colors"
+                      className={`w-14 h-14 rounded-full bg-black/65 border border-white/25 text-white flex items-center justify-center hover:bg-black/85 transition-colors ${
+                        controlsVisible || !isPlaying ? 'pointer-events-auto' : 'pointer-events-none'
+                      }`}
                       aria-label={isPlaying ? 'Pause' : 'Play'}
                     >
                       {isPlaying ? (
@@ -1760,7 +1849,9 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
                         e.stopPropagation();
                         seekBy(10);
                       }}
-                      className="pointer-events-auto w-11 h-11 rounded-full bg-black/55 border border-white/15 text-white flex items-center justify-center hover:bg-black/80 transition-colors"
+                      className={`w-11 h-11 rounded-full bg-black/55 border border-white/15 text-white flex items-center justify-center hover:bg-black/80 transition-colors ${
+                        controlsVisible || !isPlaying ? 'pointer-events-auto' : 'pointer-events-none'
+                      }`}
                       aria-label="Forward 10 seconds"
                     >
                       <RotateCw className="w-4 h-4" />
@@ -1771,10 +1862,13 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
                 {/* Bottom Controls */}
                 <div
                   onClick={(e) => e.stopPropagation()}
-                  onPointerDown={scheduleHideControls}
-                  className={`absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/90 via-black/55 to-transparent pt-8 pb-2 px-3 sm:px-4 transition-opacity duration-200 ${
+                  onPointerDown={(e) => {
+                    e.stopPropagation();
+                    scheduleHideControls();
+                  }}
+                  className={`absolute inset-x-0 bottom-0 z-30 [transform:translateZ(0)] bg-gradient-to-t from-black/95 via-black/65 to-transparent pt-8 pb-[max(0.65rem,env(safe-area-inset-bottom))] px-[max(0.75rem,env(safe-area-inset-left))] sm:px-4 transition-opacity duration-200 ${
                     controlsVisible || !isPlaying || speedMenuOpen || qualityMenuOpen
-                      ? 'opacity-100'
+                      ? 'opacity-100 pointer-events-auto'
                       : 'opacity-0 pointer-events-none'
                   }`}
                 >
@@ -2206,29 +2300,29 @@ const ImmersiveMonochromeLoader: React.FC = () => {
   }, []);
 
   return (
-    <div className="pointer-events-auto absolute inset-0 z-30 bg-black flex flex-col items-center justify-center p-4 sm:p-6 text-center select-none overflow-hidden">
+    <div className="pointer-events-auto absolute inset-0 z-20 bg-black flex flex-col items-center justify-center p-2.5 sm:p-5 text-center select-none overflow-hidden">
       {/* Background cinematic ambient rings */}
       <div className="absolute inset-0 flex items-center justify-center opacity-15 pointer-events-none">
-        <div className="w-64 h-64 sm:w-96 sm:h-96 rounded-full border border-white animate-ping duration-1000" />
-        <div className="absolute w-40 h-40 sm:w-64 sm:h-64 rounded-full border border-neutral-400 animate-pulse" />
+        <div className="w-40 h-40 sm:w-80 sm:h-80 rounded-full border border-white animate-ping duration-1000" />
+        <div className="absolute w-28 h-28 sm:w-56 sm:h-56 rounded-full border border-neutral-400 animate-pulse" />
       </div>
 
-      <div className="relative z-10 max-w-sm w-[calc(100%-2rem)] mx-auto border border-neutral-800 bg-neutral-950/90 backdrop-blur-md p-6 sm:p-8 rounded-3xl shadow-2xl space-y-6">
+      <div className="relative z-10 w-full max-w-[260px] sm:max-w-sm max-h-full border border-neutral-800 bg-neutral-950/90 backdrop-blur-md p-3 sm:p-6 rounded-2xl sm:rounded-3xl shadow-2xl space-y-2 sm:space-y-4 flex flex-col justify-center overflow-hidden">
         {/* Radar / Pulse Icon */}
-        <div className="relative w-16 h-16 sm:w-20 sm:h-20 mx-auto flex items-center justify-center">
+        <div className="relative w-8 h-8 sm:w-16 sm:h-16 mx-auto flex items-center justify-center shrink-0">
           <div className="absolute inset-0 rounded-full border border-white/20 animate-ping" />
-          <div className="absolute inset-2 rounded-full border border-white/40 animate-pulse" />
-          <div className="w-4 h-4 rounded-full bg-white shadow-[0_0_15px_rgba(255,255,255,0.8)]" />
+          <div className="absolute inset-1 sm:inset-2 rounded-full border border-white/40 animate-pulse" />
+          <div className="w-2.5 h-2.5 sm:w-4 sm:h-4 rounded-full bg-white shadow-[0_0_15px_rgba(255,255,255,0.8)]" />
         </div>
 
         {/* Animated Oscilloscope Waveform Bars */}
-        <div className="flex items-center justify-center gap-1.5 h-8">
+        <div className="flex items-center justify-center gap-1 sm:gap-1.5 h-4 sm:h-7 shrink-0">
           {[0.4, 0.8, 0.3, 1, 0.6, 0.9, 0.5, 0.7, 0.2].map((scale, i) => (
             <div
               key={i}
-              className="w-1 bg-white rounded-full animate-pulse"
+              className="w-0.5 sm:w-1 bg-white rounded-full animate-pulse"
               style={{
-                height: `${Math.max(12, scale * 32)}px`,
+                height: `${Math.max(35, Math.round(scale * 100))}%`,
                 animationDuration: `${0.6 + (i % 4) * 0.2}s`,
                 animationDelay: `${i * 0.1}s`,
               }}
@@ -2237,19 +2331,19 @@ const ImmersiveMonochromeLoader: React.FC = () => {
         </div>
 
         {/* Status Text & Progress */}
-        <div className="space-y-2">
-          <div className="h-5 flex items-center justify-center">
-            <p className="text-xs sm:text-sm text-white font-mono tracking-wide truncate px-2">
+        <div className="space-y-1 sm:space-y-1.5 min-w-0">
+          <div className="min-h-[16px] sm:h-5 flex items-center justify-center">
+            <p className="text-[11px] sm:text-sm text-white font-mono tracking-wide truncate px-1">
               {steps[loadingStep]}
             </p>
           </div>
-          <p className="text-[11px] text-neutral-500 font-mono">
+          <p className="text-[9px] sm:text-[11px] text-neutral-500 font-mono truncate">
             AIT SECURE STREAM ENGINE
           </p>
         </div>
 
         {/* Loading Progress Bar */}
-        <div className="w-full h-1 bg-neutral-900 rounded-full overflow-hidden">
+        <div className="w-full h-1 bg-neutral-900 rounded-full overflow-hidden shrink-0">
           <div className="h-full bg-white animate-loading-bar" />
         </div>
       </div>

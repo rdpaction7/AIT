@@ -38,6 +38,7 @@ import {
   fetchUserLibrary,
   incrementMediaViewCount,
   isVerifiedAdminEmail,
+  subscribeToHomepageConfig,
   upsertUserLibraryEntry,
 } from './services/firestoreService';
 import { aiRecommendMedia, aiSearchCatalog } from './services/nvidiaAiService';
@@ -88,6 +89,7 @@ import { UserPremiumView } from './components/UserPremiumView';
 import { RewardedAdModal } from './components/RewardedAdModal';
 import { LegalView } from './components/LegalViews';
 import { AggregatorWelcomePopup } from './components/AggregatorWelcomePopup';
+import { RadioactiveEventOverlay } from './components/RadioactiveEventOverlay';
 
 // ============================================================================
 // NVIDIA AI API CONFIGURATION
@@ -172,6 +174,7 @@ export default function App() {
   const [homepageConfig, setHomepageConfig] = useState<HomepageConfig>({
     featuredIds: [],
     enabledSections: DEFAULT_HOMEPAGE_SECTIONS,
+    radioactiveEvent: false,
   });
 
   // Premium & Entitlement state
@@ -374,6 +377,19 @@ export default function App() {
   useEffect(() => {
     void loadCatalogData(false);
   }, [loadCatalogData]);
+
+  // Real-time global config listener so Admin toggles (like Radioactive Event) sync immediately across every device
+  useEffect(() => {
+    const unsubscribe = subscribeToHomepageConfig(
+      (cfg) => {
+        setHomepageConfig(cfg);
+      },
+      (err) => {
+        console.warn('Global homepage config sync paused:', err.message);
+      }
+    );
+    return () => unsubscribe();
+  }, []);
 
   useEffect(() => {
     void getRedirectResult(auth).catch((err) => {
@@ -1443,9 +1459,15 @@ export default function App() {
     { tab: 'profile', label: 'Profile', icon: <UserIcon className="w-5 h-5" strokeWidth={1.75} /> },
   ];
 
+  const isRadioactiveEvent = Boolean(homepageConfig.radioactiveEvent);
+
   return (
     <ErrorBoundary>
-      <div className="min-h-screen w-full max-w-full overflow-x-clip bg-black text-white flex">
+      <div
+        className={`min-h-screen w-full max-w-full overflow-x-clip bg-black text-white flex ${
+          isRadioactiveEvent ? 'ait-radioactive-mode' : ''
+        }`}
+      >
         {/* Desktop Sidebar */}
         <aside className="hidden md:flex flex-col w-56 fixed inset-y-0 left-0 border-r border-neutral-900 bg-black px-4 py-6 z-30">
           <button
@@ -1715,6 +1737,8 @@ export default function App() {
           onOpen={() => setShowCreditsPopup(true)}
           onClose={() => setShowCreditsPopup(false)}
         />
+
+        <RadioactiveEventOverlay active={isRadioactiveEvent} />
       </div>
     </ErrorBoundary>
   );
