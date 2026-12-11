@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Globe, Layers, X } from 'lucide-react';
+import { Check, Globe, Layers, X } from 'lucide-react';
 
 interface AggregatorWelcomePopupProps {
   isOpen?: boolean;
@@ -10,7 +10,7 @@ interface AggregatorWelcomePopupProps {
 const OWNER_TEXT = 'Radioactive';
 const THANKS_TEXT = 'Admin Jappi';
 const TYPEWRITER_DURATION_MS = 3400; // Completes cleanly within 3-4 seconds
-const ENTER_WAIT_SECONDS = 10;
+const ENTER_WAIT_SECONDS = 15;
 
 /**
  * Detailed traditional Punjabi Pagri / Dastar (Turban) with pleated larh folds,
@@ -183,8 +183,12 @@ export const AggregatorWelcomePopup: React.FC<AggregatorWelcomePopupProps> = ({
   const [ownerTypedCount, setOwnerTypedCount] = useState(0);
   const [thanksTypedCount, setThanksTypedCount] = useState(0);
   const [secondsLeft, setSecondsLeft] = useState(ENTER_WAIT_SECONDS);
+  const [acceptedTerms, setAcceptedTerms] = useState(false);
+  const [legalPreview, setLegalPreview] = useState<'privacy' | 'terms' | null>(null);
   const [glitchText, setGlitchText] = useState(OWNER_TEXT);
   const wasHiddenRef = useRef(false);
+
+  const canEnter = secondsLeft === 0 && acceptedTerms;
 
   const openPopup = () => {
     setInternalOpen(true);
@@ -192,7 +196,7 @@ export const AggregatorWelcomePopup: React.FC<AggregatorWelcomePopupProps> = ({
   };
 
   const handleDismiss = () => {
-    if (secondsLeft > 0) return;
+    if (!canEnter) return;
     setInternalOpen(false);
     onClose?.();
   };
@@ -222,13 +226,15 @@ export const AggregatorWelcomePopup: React.FC<AggregatorWelcomePopupProps> = ({
     };
   }, []);
 
-  // Reset & run 3.4s typewriter for both names + 10s Enter Site countdown whenever popup opens
+  // Reset & run 3.4s typewriter for both names + 15s Enter Site countdown + reset acceptance whenever popup opens
   useEffect(() => {
     if (!isOpen) return;
 
     setOwnerTypedCount(0);
     setThanksTypedCount(0);
     setSecondsLeft(ENTER_WAIT_SECONDS);
+    setAcceptedTerms(false);
+    setLegalPreview(null);
     setGlitchText(OWNER_TEXT);
 
     const ownerStepMs = Math.floor(TYPEWRITER_DURATION_MS / OWNER_TEXT.length);
@@ -269,17 +275,17 @@ export const AggregatorWelcomePopup: React.FC<AggregatorWelcomePopupProps> = ({
     };
   }, [isOpen]);
 
-  // Escape key dismissal once 10s countdown completes
+  // Escape key dismissal only once 15s countdown completes AND terms are accepted
   useEffect(() => {
     if (!isOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && secondsLeft === 0) {
+      if (e.key === 'Escape' && canEnter) {
         handleDismiss();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isOpen, secondsLeft]);
+  }, [isOpen, canEnter]);
 
   const ownerTypingDone = ownerTypedCount >= OWNER_TEXT.length;
   const thanksTypingDone = thanksTypedCount >= THANKS_TEXT.length;
@@ -348,14 +354,14 @@ export const AggregatorWelcomePopup: React.FC<AggregatorWelcomePopupProps> = ({
           }}
         />
 
-        {/* Top close button (locked during 10s wait) */}
+        {/* Top close button (locked during 15s wait and until accepted) */}
         <button
           type="button"
-          disabled={secondsLeft > 0}
+          disabled={!canEnter}
           onClick={handleDismiss}
           aria-label="Close popup"
           className={`absolute top-3 right-3 z-20 w-8 h-8 rounded-full border flex items-center justify-center transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/40 ${
-            secondsLeft > 0
+            !canEnter
               ? 'border-neutral-800/60 bg-neutral-950/60 text-neutral-700 cursor-not-allowed'
               : 'border-neutral-800 bg-neutral-950/90 text-neutral-400 hover:text-white hover:border-neutral-600'
           }`}
@@ -448,13 +454,99 @@ export const AggregatorWelcomePopup: React.FC<AggregatorWelcomePopupProps> = ({
             </div>
           </div>
 
-          {/* Primary Action: Greyed out for 10 seconds */}
+          {/* Inline Privacy & Terms Preview if tapped */}
+          {legalPreview && (
+            <div className="rounded-xl border border-neutral-800 bg-neutral-950/95 p-3 space-y-1.5 text-[11px] text-neutral-300 leading-relaxed max-h-28 overflow-y-auto">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-semibold text-white">
+                  {legalPreview === 'privacy' ? 'Privacy Policy' : 'Terms of Service'}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setLegalPreview(null)}
+                  className="text-neutral-400 hover:text-white text-[11px]"
+                >
+                  Hide
+                </button>
+              </div>
+              {legalPreview === 'privacy' ? (
+                <p>
+                  AIT only stores your optional account preferences, watchlist, and playback progress. External stream links are fetched directly from third-party hosts subject to their own privacy policies.
+                </p>
+              ) : (
+                <p>
+                  AIT acts strictly as a search index and stream aggregator without hosting or uploading any media files. By continuing, you acknowledge all content originates from external providers.
+                </p>
+              )}
+            </div>
+          )}
+
+          {/* I Accept Privacy Policy & Terms Checkbox */}
           <button
             type="button"
-            disabled={secondsLeft > 0}
+            role="checkbox"
+            aria-checked={acceptedTerms}
+            onClick={() => setAcceptedTerms((v) => !v)}
+            className="w-full flex items-center gap-2.5 rounded-xl border border-neutral-800/90 bg-neutral-950/70 px-3 py-2 text-left hover:border-neutral-700 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/40"
+          >
+            <span
+              className={`w-4 h-4 rounded flex items-center justify-center border shrink-0 transition-colors ${
+                acceptedTerms
+                  ? 'bg-white border-white text-black'
+                  : 'bg-black border-neutral-600 text-transparent'
+              }`}
+            >
+              <Check className="w-3 h-3" strokeWidth={2.75} />
+            </span>
+            <span className="text-[11.5px] text-neutral-300 leading-snug">
+              I accept{' '}
+              <span
+                role="button"
+                tabIndex={0}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setLegalPreview((prev) => (prev === 'privacy' ? null : 'privacy'));
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setLegalPreview((prev) => (prev === 'privacy' ? null : 'privacy'));
+                  }
+                }}
+                className="text-white underline underline-offset-2 hover:text-neutral-200"
+              >
+                Privacy Policy
+              </span>{' '}
+              and{' '}
+              <span
+                role="button"
+                tabIndex={0}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setLegalPreview((prev) => (prev === 'terms' ? null : 'terms'));
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setLegalPreview((prev) => (prev === 'terms' ? null : 'terms'));
+                  }
+                }}
+                className="text-white underline underline-offset-2 hover:text-neutral-200"
+              >
+                Terms of Service
+              </span>
+            </span>
+          </button>
+
+          {/* Primary Action: Greyed out for 15s AND until user taps Accept */}
+          <button
+            type="button"
+            disabled={!canEnter}
             onClick={handleDismiss}
             className={`w-full h-9 px-4 rounded-xl text-xs font-semibold transition-all whitespace-nowrap font-mono-tabular focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/50 ${
-              secondsLeft > 0
+              !canEnter
                 ? 'bg-neutral-800 text-neutral-500 border border-neutral-700/60 cursor-not-allowed'
                 : 'bg-white text-black hover:bg-neutral-200 active:scale-[0.99] cursor-pointer'
             }`}
