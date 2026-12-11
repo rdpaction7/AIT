@@ -2,8 +2,15 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Globe, Layers, X } from 'lucide-react';
 
 interface AggregatorWelcomePopupProps {
+  isOpen?: boolean;
+  onOpen?: () => void;
   onClose?: () => void;
 }
+
+const OWNER_TEXT = 'Radioactive';
+const THANKS_TEXT = 'Admin Jappi';
+const TYPEWRITER_DURATION_MS = 3400; // Completes cleanly within 3-4 seconds
+const ENTER_WAIT_SECONDS = 10;
 
 /**
  * Detailed traditional Punjabi Pagri / Dastar (Turban) with pleated larh folds,
@@ -19,7 +26,6 @@ const PunjabiHatSvg: React.FC<{ className?: string }> = ({ className = '' }) => 
     aria-hidden="true"
   >
     <defs>
-      {/* Royal crimson-gold turban fabric gradients */}
       <linearGradient id="pagriMain" x1="12" y1="22" x2="84" y2="66" gradientUnits="userSpaceOnUse">
         <stop offset="0%" stopColor="#dc2626" />
         <stop offset="48%" stopColor="#991b1b" />
@@ -57,7 +63,6 @@ const PunjabiHatSvg: React.FC<{ className?: string }> = ({ className = '' }) => 
         d="M49 26 C46 15, 53 6, 65 4 C61 10, 62 15, 58 19 C63 16, 68 15, 72 16 C64 20, 58 24, 53 28 Z"
         fill="url(#kalgiFeather)"
       />
-      {/* Delicate feather barbs */}
       <path
         d="M52 24 C54 17, 58 11, 64 7"
         stroke="#fffbeb"
@@ -87,14 +92,13 @@ const PunjabiHatSvg: React.FC<{ className?: string }> = ({ className = '' }) => 
         fill="url(#pagriMain)"
       />
 
-      {/* Overlapping Larh (pleated layers) — upper right sweep */}
+      {/* Overlapping Larh (pleated layers) */}
       <path
         d="M31 24 C45 20, 68 24, 79 38 C81 44, 77 51, 69 54 C59 44, 42 36, 26 35 C27 30, 29 26, 31 24 Z"
         fill="url(#pagriRightFold)"
         stroke="#7f1d1d"
         strokeWidth="0.75"
       />
-      {/* Upper left sweep */}
       <path
         d="M18 37 C26 26, 44 23, 58 28 C46 34, 34 44, 24 54 C17 50, 15 43, 18 37 Z"
         fill="url(#pagriLeftFold)"
@@ -118,7 +122,7 @@ const PunjabiHatSvg: React.FC<{ className?: string }> = ({ className = '' }) => 
         strokeWidth="0.7"
       />
 
-      {/* Foreground crisp pleated bands (Larh pleats) */}
+      {/* Foreground crisp pleated bands */}
       <path
         d="M14 54 C15 47, 23 42, 36 44 C42 45, 47 49, 48 55 C39 59, 24 62, 16 60 C14 58, 14 56, 14 54 Z"
         fill="url(#pagriLeftFold)"
@@ -139,7 +143,6 @@ const PunjabiHatSvg: React.FC<{ className?: string }> = ({ className = '' }) => 
         d="M15 58 C26 65, 40 66, 48 63 C56 66, 70 65, 81 58 L79 64 C68 70, 55 71, 48 68 C41 71, 28 70, 17 64 Z"
         fill="url(#pagriGoldTrim)"
       />
-      {/* Subtle geometric embroidery dots along gold zari rim */}
       <circle cx="24" cy="64.2" r="0.9" fill="#ffffff" opacity="0.85" />
       <circle cx="31" cy="65.7" r="0.9" fill="#ffffff" opacity="0.85" />
       <circle cx="38" cy="66.2" r="0.9" fill="#ffffff" opacity="0.85" />
@@ -154,7 +157,6 @@ const PunjabiHatSvg: React.FC<{ className?: string }> = ({ className = '' }) => 
         stroke="#78350f"
         strokeWidth="0.7"
       />
-      {/* Emerald & pearl inset inside Sarpech */}
       <ellipse cx="48" cy="44" rx="2.6" ry="3.8" fill="#10b981" stroke="#fef9c3" strokeWidth="0.8" />
       <circle cx="48" cy="37.2" r="1.2" fill="#ffffff" />
       <circle cx="48" cy="51.2" r="1.2" fill="#ffffff" />
@@ -170,23 +172,36 @@ const PunjabiHatSvg: React.FC<{ className?: string }> = ({ className = '' }) => 
   </svg>
 );
 
-export const AggregatorWelcomePopup: React.FC<AggregatorWelcomePopupProps> = ({ onClose }) => {
-  const [isOpen, setIsOpen] = useState(true);
-  const [glitchText, setGlitchText] = useState('Radioative');
+export const AggregatorWelcomePopup: React.FC<AggregatorWelcomePopupProps> = ({
+  isOpen: controlledOpen,
+  onOpen,
+  onClose,
+}) => {
+  const [internalOpen, setInternalOpen] = useState(true);
+  const isOpen = controlledOpen !== undefined ? controlledOpen : internalOpen;
+
+  const [ownerTypedCount, setOwnerTypedCount] = useState(0);
+  const [thanksTypedCount, setThanksTypedCount] = useState(0);
+  const [secondsLeft, setSecondsLeft] = useState(ENTER_WAIT_SECONDS);
+  const [glitchText, setGlitchText] = useState(OWNER_TEXT);
   const wasHiddenRef = useRef(false);
 
+  const openPopup = () => {
+    setInternalOpen(true);
+    onOpen?.();
+  };
+
   const handleDismiss = () => {
-    setIsOpen(false);
+    if (secondsLeft > 0) return;
+    setInternalOpen(false);
     onClose?.();
   };
 
   // Re-open automatically every time the user opens or returns to the site
   useEffect(() => {
-    setIsOpen(true);
-
     const onPageShow = (event: PageTransitionEvent) => {
       if (event.persisted) {
-        setIsOpen(true);
+        openPopup();
       }
     };
 
@@ -195,7 +210,7 @@ export const AggregatorWelcomePopup: React.FC<AggregatorWelcomePopupProps> = ({ 
         wasHiddenRef.current = true;
       } else if (document.visibilityState === 'visible' && wasHiddenRef.current) {
         wasHiddenRef.current = false;
-        setIsOpen(true);
+        openPopup();
       }
     };
 
@@ -207,28 +222,77 @@ export const AggregatorWelcomePopup: React.FC<AggregatorWelcomePopupProps> = ({ 
     };
   }, []);
 
+  // Reset & run 3.4s typewriter for both names + 10s Enter Site countdown whenever popup opens
+  useEffect(() => {
+    if (!isOpen) return;
+
+    setOwnerTypedCount(0);
+    setThanksTypedCount(0);
+    setSecondsLeft(ENTER_WAIT_SECONDS);
+    setGlitchText(OWNER_TEXT);
+
+    const ownerStepMs = Math.floor(TYPEWRITER_DURATION_MS / OWNER_TEXT.length);
+    const thanksStepMs = Math.floor(TYPEWRITER_DURATION_MS / THANKS_TEXT.length);
+
+    let ownerCount = 0;
+    const ownerTimer = window.setInterval(() => {
+      ownerCount += 1;
+      setOwnerTypedCount(ownerCount);
+      if (ownerCount >= OWNER_TEXT.length) {
+        window.clearInterval(ownerTimer);
+      }
+    }, ownerStepMs);
+
+    let thanksCount = 0;
+    const thanksTimer = window.setInterval(() => {
+      thanksCount += 1;
+      setThanksTypedCount(thanksCount);
+      if (thanksCount >= THANKS_TEXT.length) {
+        window.clearInterval(thanksTimer);
+      }
+    }, thanksStepMs);
+
+    const countdownTimer = window.setInterval(() => {
+      setSecondsLeft((prev) => {
+        if (prev <= 1) {
+          window.clearInterval(countdownTimer);
+          return 0;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+
+    return () => {
+      window.clearInterval(ownerTimer);
+      window.clearInterval(thanksTimer);
+      window.clearInterval(countdownTimer);
+    };
+  }, [isOpen]);
+
+  // Escape key dismissal once 10s countdown completes
   useEffect(() => {
     if (!isOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
+      if (e.key === 'Escape' && secondsLeft === 0) {
         handleDismiss();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isOpen]);
+  }, [isOpen, secondsLeft]);
 
-  // Brief hacked character glitch flash for "Radioative" while keeping it clearly readable
+  const ownerTypingDone = ownerTypedCount >= OWNER_TEXT.length;
+  const thanksTypingDone = thanksTypedCount >= THANKS_TEXT.length;
+
+  // Brief hacked character glitch flash for "Radioactive" after typewriter completes
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen || !ownerTypingDone) return;
     const glyphs = '410@3';
-    const target = 'Radioative';
     let timeoutId: number | undefined;
     let restoreId: number | undefined;
 
     const triggerBurst = () => {
-      const scrambled = target
-        .split('')
+      const scrambled = OWNER_TEXT.split('')
         .map((ch, idx) =>
           idx === 1 || idx === 4
             ? glyphs[Math.floor(Math.random() * glyphs.length)]
@@ -238,20 +302,29 @@ export const AggregatorWelcomePopup: React.FC<AggregatorWelcomePopupProps> = ({ 
       setGlitchText(scrambled);
 
       restoreId = window.setTimeout(() => {
-        setGlitchText(target);
+        setGlitchText(OWNER_TEXT);
       }, 95);
 
       timeoutId = window.setTimeout(triggerBurst, 2600 + Math.random() * 1400);
     };
 
-    timeoutId = window.setTimeout(triggerBurst, 1400);
+    timeoutId = window.setTimeout(triggerBurst, 800);
     return () => {
       if (timeoutId) window.clearTimeout(timeoutId);
       if (restoreId) window.clearTimeout(restoreId);
     };
-  }, [isOpen]);
+  }, [isOpen, ownerTypingDone]);
 
   if (!isOpen) return null;
+
+  const visibleOwnerText = ownerTypingDone
+    ? glitchText
+    : OWNER_TEXT.slice(0, ownerTypedCount);
+
+  const typedThanks = THANKS_TEXT.slice(0, thanksTypedCount);
+  const adminPart = typedThanks.slice(0, 6); // "Admin "
+  const hasTypedJ = typedThanks.length >= 7; // index 6 is 'J'
+  const appiRest = typedThanks.slice(7); // "appi"
 
   return (
     <div
@@ -275,12 +348,17 @@ export const AggregatorWelcomePopup: React.FC<AggregatorWelcomePopupProps> = ({ 
           }}
         />
 
-        {/* Top close button */}
+        {/* Top close button (locked during 10s wait) */}
         <button
           type="button"
+          disabled={secondsLeft > 0}
           onClick={handleDismiss}
           aria-label="Close popup"
-          className="absolute top-3 right-3 z-20 w-8 h-8 rounded-full border border-neutral-800 bg-neutral-950/90 text-neutral-400 hover:text-white hover:border-neutral-600 flex items-center justify-center transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/40"
+          className={`absolute top-3 right-3 z-20 w-8 h-8 rounded-full border flex items-center justify-center transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/40 ${
+            secondsLeft > 0
+              ? 'border-neutral-800/60 bg-neutral-950/60 text-neutral-700 cursor-not-allowed'
+              : 'border-neutral-800 bg-neutral-950/90 text-neutral-400 hover:text-white hover:border-neutral-600'
+          }`}
         >
           <X className="w-3.5 h-3.5" />
         </button>
@@ -311,19 +389,21 @@ export const AggregatorWelcomePopup: React.FC<AggregatorWelcomePopupProps> = ({ 
 
           {/* Ownership & Special Thanks Section */}
           <div className="space-y-2.5">
-            {/* Owned by Radioative (Extreme Shakes + Radioactive Green + Hacked/Glitched) */}
-            <div className="ait-radioactive-box-shake flex items-center justify-between gap-2 rounded-xl border border-[#39ff14]/40 bg-[#030e03]/95 px-3.5 py-2.5 shadow-[inset_0_0_24px_rgba(57,255,20,0.12),0_0_18px_rgba(57,255,20,0.14)]">
+            {/* Owned by Radioactive (Typewriter -> Radioactive Green + Readable Hacked Shakes) */}
+            <div className="flex items-center justify-between gap-2 rounded-xl border border-[#39ff14]/40 bg-[#030e03]/95 px-3.5 py-2.5 shadow-[inset_0_0_24px_rgba(57,255,20,0.12),0_0_18px_rgba(57,255,20,0.14)]">
               <div className="flex items-center gap-1.5 text-[11px] font-mono-tabular uppercase tracking-wider text-[#39ff14]/85 shrink-0">
                 <Layers className="w-3 h-3 text-[#39ff14] shrink-0" />
                 <span>Owned by</span>
               </div>
 
-              <div className="flex items-center gap-1.5">
+              <div className="flex items-center gap-1 min-h-[28px]">
                 <span
-                  data-text={glitchText}
-                  className="ait-radioactive-glitch font-mono-tabular text-lg sm:text-xl font-extrabold tracking-wide select-none"
+                  data-text={visibleOwnerText}
+                  className={`${
+                    ownerTypingDone ? 'ait-radioactive-glitch' : 'text-[#39ff14] drop-shadow-[0_0_8px_rgba(57,255,20,0.8)]'
+                  } font-mono-tabular text-lg sm:text-xl font-extrabold tracking-wide select-none`}
                 >
-                  {glitchText}
+                  {visibleOwnerText}
                 </span>
                 <span
                   aria-hidden="true"
@@ -332,42 +412,54 @@ export const AggregatorWelcomePopup: React.FC<AggregatorWelcomePopupProps> = ({ 
               </div>
             </div>
 
-            {/* Special thanks to Admin Jappi (Detailed Punjabi Hat on top of J + White Effects) */}
-            <div className="flex items-center justify-between gap-3 rounded-xl border border-white/15 bg-neutral-950/90 px-3.5 py-3 pt-5">
+            {/* Special thanks to Admin Jappi (Typewriter + Detailed Punjabi Hat on top of J + White Effects) */}
+            <div className="flex items-center justify-between gap-3 rounded-xl border border-white/15 bg-neutral-950/90 px-3.5 py-3 pt-5 min-h-[58px]">
               <span className="text-[11px] font-medium uppercase tracking-wider text-neutral-400 shrink-0">
                 Special thanks to
               </span>
 
-              <div className="flex items-baseline gap-2 pt-2 leading-none">
-                <span className="ait-white-glow-text text-base sm:text-lg font-bold tracking-tight leading-none">
-                  Admin
+              <div className="flex items-baseline pt-2 leading-none min-h-[26px]">
+                <span className="ait-white-glow-text text-base sm:text-lg font-bold tracking-tight leading-none whitespace-pre">
+                  {adminPart}
                 </span>
 
-                {/* "Jappi" with detailed Punjabi turban perched right on top of the "J" */}
-                <span className="relative inline-flex items-baseline text-base sm:text-lg font-bold tracking-tight leading-none">
-                  <span className="relative inline-block leading-none">
-                    {/* Detailed Punjabi Hat positioned cleanly above the J */}
-                    <span
-                      className="pointer-events-none absolute -top-[21px] sm:-top-[23px] left-1/2 -translate-x-[52%] w-8 sm:w-9 h-6 sm:h-7 z-10"
-                      aria-hidden="true"
-                    >
-                      <PunjabiHatSvg className="w-full h-full" />
+                {hasTypedJ && (
+                  <span className="relative inline-flex items-baseline text-base sm:text-lg font-bold tracking-tight leading-none">
+                    <span className="relative inline-block leading-none">
+                      <span
+                        className="pointer-events-none absolute -top-[21px] sm:-top-[23px] left-1/2 -translate-x-[52%] w-8 sm:w-9 h-6 sm:h-7 z-10"
+                        aria-hidden="true"
+                      >
+                        <PunjabiHatSvg className="w-full h-full" />
+                      </span>
+                      <span className="ait-white-glow-text relative z-0 leading-none">J</span>
                     </span>
-                    <span className="ait-white-glow-text relative z-0 leading-none">J</span>
+                    <span className="ait-white-glow-text leading-none">{appiRest}</span>
                   </span>
-                  <span className="ait-white-glow-text leading-none">appi</span>
-                </span>
+                )}
+
+                {!thanksTypingDone && (
+                  <span
+                    aria-hidden="true"
+                    className="inline-block w-[2px] h-4 bg-white ml-0.5 self-center animate-pulse shadow-[0_0_8px_#ffffff]"
+                  />
+                )}
               </div>
             </div>
           </div>
 
-          {/* Primary Action */}
+          {/* Primary Action: Greyed out for 10 seconds */}
           <button
             type="button"
+            disabled={secondsLeft > 0}
             onClick={handleDismiss}
-            className="w-full h-9 px-4 rounded-xl bg-white text-black text-xs font-semibold hover:bg-neutral-200 active:scale-[0.99] transition-all whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/50"
+            className={`w-full h-9 px-4 rounded-xl text-xs font-semibold transition-all whitespace-nowrap font-mono-tabular focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/50 ${
+              secondsLeft > 0
+                ? 'bg-neutral-800 text-neutral-500 border border-neutral-700/60 cursor-not-allowed'
+                : 'bg-white text-black hover:bg-neutral-200 active:scale-[0.99] cursor-pointer'
+            }`}
           >
-            Enter Site
+            {secondsLeft > 0 ? `Enter Site (${secondsLeft}s)` : 'Enter Site'}
           </button>
         </div>
       </div>

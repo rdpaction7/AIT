@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Award,
   Bookmark,
   BookOpen,
   Compass,
@@ -208,6 +209,9 @@ export default function App() {
   const [audioQueue, setAudioQueue] = useState<MediaItem[]>([]);
   const [audioIndex, setAudioIndex] = useState(0);
   const [audioStartSeconds, setAudioStartSeconds] = useState(0);
+
+  // Credits & Aggregator Notice Popup
+  const [showCreditsPopup, setShowCreditsPopup] = useState(true);
 
   const isAdmin = isVerifiedAdminEmail(user);
 
@@ -1147,6 +1151,7 @@ export default function App() {
           onOpenPrivacy={() => navigateTo({ name: 'privacy' })}
           onOpenTerms={() => navigateTo({ name: 'terms' })}
           onOpenPremium={() => switchTab('premium')}
+          onOpenCredits={() => setShowCreditsPopup(true)}
           onAdminSignIn={async (email, pass) => {
             await signInWithAdminPassword(email, pass);
           }}
@@ -1471,6 +1476,15 @@ export default function App() {
               );
             })}
 
+            <button
+              type="button"
+              onClick={() => setShowCreditsPopup(true)}
+              className="w-full px-3 h-11 rounded-xl flex items-center gap-3 text-sm transition-colors text-neutral-400 hover:text-white"
+            >
+              <Award className="w-5 h-5" strokeWidth={1.75} />
+              <span>Credits</span>
+            </button>
+
             {isAdmin && (
               <button
                 type="button"
@@ -1696,7 +1710,11 @@ export default function App() {
           />
         )}
 
-        <AggregatorWelcomePopup />
+        <AggregatorWelcomePopup
+          isOpen={showCreditsPopup}
+          onOpen={() => setShowCreditsPopup(true)}
+          onClose={() => setShowCreditsPopup(false)}
+        />
       </div>
     </ErrorBoundary>
   );

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { Check, LogOut, Plus, Server, Shield, Trash2, Users } from 'lucide-react';
+import { Award, Check, ChevronRight, LogOut, Plus, Server, Shield, Trash2, Users } from 'lucide-react';
 import type { User } from 'firebase/auth';
 import { authenticateJellyfin, fetchJellyfinLibraryItems } from '../services/jellyfinService';
 import {
@@ -507,6 +507,7 @@ interface ProfileViewProps {
   onOpenPrivacy?: () => void;
   onOpenTerms?: () => void;
   onOpenPremium?: () => void;
+  onOpenCredits?: () => void;
   onAdminSignIn?: (email: string, pass: string) => Promise<void>;
 }
 
@@ -521,6 +522,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   onOpenPrivacy,
   onOpenTerms,
   onOpenPremium,
+  onOpenCredits,
   onAdminSignIn,
 }) => {
   const [displayName, setDisplayName] = useState(profile?.displayName || user?.displayName || '');
@@ -717,6 +719,25 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             )}
           </div>
         </div>
+
+        {onOpenCredits && (
+          <button
+            type="button"
+            onClick={onOpenCredits}
+            className="w-full border border-neutral-800 rounded-2xl p-4 sm:p-5 flex items-center justify-between gap-3 text-left hover:border-neutral-700 hover:bg-neutral-950/60 transition-colors"
+          >
+            <div className="flex items-center gap-3 min-w-0">
+              <Award className="w-4 h-4 text-neutral-300 shrink-0" strokeWidth={1.75} />
+              <div className="min-w-0">
+                <div className="text-sm font-medium text-white">Credits</div>
+                <div className="text-xs text-neutral-400 truncate">
+                  Aggregator notice, ownership &amp; special thanks
+                </div>
+              </div>
+            </div>
+            <ChevronRight className="w-4 h-4 text-neutral-500 shrink-0" />
+          </button>
+        )}
       </div>
     );
   }
@@ -1022,6 +1043,26 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
           )}
         </div>
       </div>
+
+      {/* Credits Section */}
+      {onOpenCredits && (
+        <button
+          type="button"
+          onClick={onOpenCredits}
+          className="w-full border border-neutral-800 rounded-2xl p-5 flex items-center justify-between gap-3 text-left hover:border-neutral-700 hover:bg-neutral-950/60 transition-colors"
+        >
+          <div className="flex items-center gap-3 min-w-0">
+            <Award className="w-4 h-4 text-neutral-300 shrink-0" strokeWidth={1.75} />
+            <div className="min-w-0">
+              <div className="text-base font-semibold text-white">Credits</div>
+              <div className="text-xs text-neutral-400 truncate">
+                Aggregator notice, ownership &amp; special thanks
+              </div>
+            </div>
+          </div>
+          <ChevronRight className="w-4 h-4 text-neutral-500 shrink-0" />
+        </button>
+      )}
     </div>
   );
 };
