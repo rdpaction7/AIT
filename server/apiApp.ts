@@ -903,6 +903,53 @@ function rewriteHlsPlaylist(
   return rewritten;
 }
 
+function buildProxyM3u8Link(proxyPath: string, targetUrl: string, referer: string): string {
+  const qs = new URLSearchParams({ url: targetUrl });
+  if (referer) qs.set('referer', referer);
+  return `${proxyPath}?${qs.toString()}`;
+}
+
+function rewriteDirectSegmentM3u8(
+  playlistText: string,
+  baseUrl: string,
+  proxyPath: string,
+  referer = ''
+): string {
+  const lines = playlistText.split(/\r?\n/);
+  return lines
+    .map((line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return line;
+
+      if (trimmed.startsWith('#')) {
+        return line.replace(/URI="([^"]+)"/g, (_match, uriVal: string) => {
+          try {
+            const abs = new URL(uriVal, baseUrl).toString();
+            const parsed = validatePublicUrl(abs, false);
+            if (parsed.pathname.toLowerCase().endsWith('.m3u8')) {
+              return `URI="${buildProxyM3u8Link(proxyPath, abs, referer)}"`;
+            }
+            return `URI="${abs}"`;
+          } catch {
+            return `URI=""`;
+          }
+        });
+      }
+
+      try {
+        const abs = new URL(trimmed, baseUrl).toString();
+        const parsed = validatePublicUrl(abs, false);
+        if (parsed.pathname.toLowerCase().endsWith('.m3u8')) {
+          return buildProxyM3u8Link(proxyPath, abs, referer);
+        }
+        return abs;
+      } catch {
+        return line;
+      }
+    })
+    .join('\n');
+}
+
 function convertSrtToVtt(srtText: string): string {
   const normalized = srtText.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
   const converted = normalized.replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g, '$1.$2');
@@ -921,6 +968,103 @@ export function createApiApp(): express.Application {
       runtime: IS_SERVERLESS ? 'serverless' : 'server',
     });
   });
+
+  // --- GET /proxy_m3u8 & /api/proxy_m3u8: Low-Request M3U8 Proxy (1-2 requests/episode; direct CDN .ts/.m4s segments) ---
+  const handleProxyM3u8 = async (req: express.Request, res: express.Response) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Range');
+
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+
+    const rawUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
+    if (!rawUrl) {
+      res.status(400).json({ error: 'Missing required "url" query parameter.' });
+      return;
+    }
+
+    let safeTarget: URL;
+    try {
+      safeTarget = validatePublicUrl(rawUrl, false);
+    } catch {
+      res.status(400).json({ error: 'Invalid or restricted upstream playlist URL.' });
+      return;
+    }
+
+    let safeReferer = '';
+    const rawReferer =
+      typeof req.query.referer === 'string' ? req.query.referer.replace(/[\r\n]+/g, '').trim() : '';
+    if (rawReferer) {
+      try {
+        safeReferer = validatePublicUrl(rawReferer, false).toString();
+      } catch {
+        safeReferer = '';
+      }
+    }
+
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 15000);
+    res.on('close', () => {
+      if (!res.writableEnded) controller.abort();
+    });
+
+    try {
+      const headers: Record<string, string> = {
+        'User-Agent': BROWSER_UA,
+        Accept: 'application/vnd.apple.mpegurl, application/x-mpegurl, text/plain, */*',
+      };
+      if (safeReferer) {
+        headers.Referer = safeReferer;
+        try {
+          headers.Origin = new URL(safeReferer).origin;
+        } catch {}
+      }
+
+      const { response: upstream, finalUrl } = await safeFetchWithRedirects(safeTarget.toString(), {
+        method: 'GET',
+        headers,
+        signal: controller.signal,
+      });
+      clearTimeout(timeoutId);
+
+      if (!upstream.ok) {
+        await upstream.body?.cancel().catch(() => {});
+        res.status(upstream.status === 403 ? 403 : 502).json({
+          error: `Upstream playlist returned status ${upstream.status}.`,
+        });
+        return;
+      }
+
+      const text = await upstream.text();
+      if (!isPlaylistBody(text)) {
+        res.status(502).json({ error: 'Upstream response is not a valid M3U8 playlist.' });
+        return;
+      }
+      if (text.length > 2 * 1024 * 1024) {
+        res.status(413).json({ error: 'Playlist exceeded maximum size.' });
+        return;
+      }
+
+      const proxyPath = req.path.startsWith('/api/') ? '/api/proxy_m3u8' : '/proxy_m3u8';
+      const rewritten = rewriteDirectSegmentM3u8(text, finalUrl, proxyPath, safeReferer);
+
+      res.status(200);
+      res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
+      res.setHeader('Cache-Control', 'public, max-age=120');
+      res.send(rewritten);
+    } catch {
+      clearTimeout(timeoutId);
+      if (!res.headersSent) {
+        res.status(502).json({ error: 'Unable to fetch upstream M3U8 playlist.' });
+      }
+    }
+  };
+
+  app.options(['/proxy_m3u8', '/api/proxy_m3u8'], handleProxyM3u8);
+  app.get(['/proxy_m3u8', '/api/proxy_m3u8'], handleProxyM3u8);
 
   // --- Admin-only Source Sealing Endpoint (Hides Real Provider URLs from Users) ---
   app.post('/api/admin/seal-source', async (req, res) => {
@@ -1920,10 +2064,26 @@ export function createApiApp(): express.Application {
       mediaId,
     });
 
+    const cfWorkerBase = (process.env.CF_M3U8_WORKER_URL || '').trim().replace(/\/+$/, '');
+    const useDirectSegmentProxy =
+      resolved.format === 'hls' &&
+      (Boolean(resolved.directSegmentProxy) ||
+        (category === 'anime' && Boolean(cfWorkerBase)));
+
+    let finalStreamUrl = `/api/stream/play?sid=${encodeURIComponent(sid)}&lt=${encodeURIComponent(leaseToken)}`;
+    if (useDirectSegmentProxy) {
+      const qs = new URLSearchParams({ url: resolved.url });
+      const refHeader = resolved.headers?.Referer || resolved.headers?.referer || '';
+      if (refHeader) qs.set('referer', refHeader);
+      finalStreamUrl = cfWorkerBase
+        ? `${cfWorkerBase}/proxy_m3u8?${qs.toString()}`
+        : `/api/proxy_m3u8?${qs.toString()}`;
+    }
+
     res.json({
       status: 'ready',
       sessionId: sid,
-      streamUrl: `/api/stream/play?sid=${encodeURIComponent(sid)}&lt=${encodeURIComponent(leaseToken)}`,
+      streamUrl: finalStreamUrl,
       ...(resolved.subtitleUrl
         ? {
             subtitleUrl: `/api/stream/sub?sid=${encodeURIComponent(sid)}&lt=${encodeURIComponent(leaseToken)}`,

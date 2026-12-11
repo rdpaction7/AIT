@@ -1,0 +1,7 @@
+name = "anime-m3u8-proxy"
+main = "anime-m3u8-worker.js"
+compatibility_date = "2026-01-01"
+
+[vars]
+# Optional: set your deployed aryaniiil/anime-api FastAPI origin URL here
+# ANIME_API_ORIGIN = "https://your-anime-api.example.com"

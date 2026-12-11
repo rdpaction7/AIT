@@ -771,8 +771,12 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
           maxMaxBufferLength: 60,
           maxBufferSize: 60 * 1000 * 1000,
           backBufferLength: 30,
-          xhrSetup: (xhr) => {
-            xhr.withCredentials = true;
+          xhrSetup: (xhr, url) => {
+            const isSameOriginStreamProxy =
+              url.startsWith('/api/stream/') ||
+              (typeof window !== 'undefined' &&
+                url.startsWith(`${window.location.origin}/api/stream/`));
+            xhr.withCredentials = isSameOriginStreamProxy;
           },
           fragLoadPolicy: {
             default: {
