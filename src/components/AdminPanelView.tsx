@@ -45,7 +45,7 @@ import {
   authenticateJellyfin,
   fetchJellyfinLibraryItems,
 } from '../services/jellyfinService';
-import { categoryLabel, categoryPluralLabel, extractReadableError } from '../lib/validators';
+import { categoryLabel, categoryPluralLabel, extractReadableError, formatCompactNumber } from '../lib/validators';
 import type {
   CategoryItem,
   ExternalSource,
@@ -838,26 +838,38 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
             <div className="border border-neutral-800 rounded-2xl p-4">
               <div className="text-xs text-neutral-500">Catalog Items</div>
-              <div className="text-2xl font-semibold font-mono-tabular mt-1">
-                {stats.totalItems}
+              <div
+                className="text-2xl font-semibold font-mono-tabular mt-1"
+                title={stats.totalItems.toLocaleString()}
+              >
+                {formatCompactNumber(stats.totalItems)}
               </div>
             </div>
             <div className="border border-neutral-800 rounded-2xl p-4">
               <div className="text-xs text-neutral-500">Registered Users</div>
-              <div className="text-2xl font-semibold font-mono-tabular mt-1">
-                {loadingUsers ? '…' : stats.totalUsers}
+              <div
+                className="text-2xl font-semibold font-mono-tabular mt-1"
+                title={loadingUsers ? undefined : stats.totalUsers.toLocaleString()}
+              >
+                {loadingUsers ? '…' : formatCompactNumber(stats.totalUsers)}
               </div>
             </div>
             <div className="border border-neutral-800 rounded-2xl p-4">
               <div className="text-xs text-neutral-500">Total Plays</div>
-              <div className="text-2xl font-semibold font-mono-tabular mt-1">
-                {stats.totalViews}
+              <div
+                className="text-2xl font-semibold font-mono-tabular mt-1"
+                title={stats.totalViews.toLocaleString()}
+              >
+                {formatCompactNumber(stats.totalViews)}
               </div>
             </div>
             <div className="border border-neutral-800 rounded-2xl p-4">
               <div className="text-xs text-neutral-500">External Sources</div>
-              <div className="text-2xl font-semibold font-mono-tabular mt-1">
-                {stats.totalSources}
+              <div
+                className="text-2xl font-semibold font-mono-tabular mt-1"
+                title={stats.totalSources.toLocaleString()}
+              >
+                {formatCompactNumber(stats.totalSources)}
               </div>
             </div>
           </div>
@@ -871,8 +883,11 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                   className="flex items-center justify-between border border-neutral-900 rounded-xl px-3.5 py-2.5"
                 >
                   <span className="text-xs text-neutral-300">{categoryPluralLabel(cat)}</span>
-                  <span className="text-sm font-mono-tabular text-white">
-                    {stats.byCategory[cat]}
+                  <span
+                    className="text-sm font-mono-tabular text-white"
+                    title={stats.byCategory[cat].toLocaleString()}
+                  >
+                    {formatCompactNumber(stats.byCategory[cat])}
                   </span>
                 </div>
               ))}
@@ -1222,7 +1237,9 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
             return (
               <div className="border border-neutral-800 rounded-2xl overflow-hidden">
                 <div className="px-4 py-3 border-b border-neutral-900 flex flex-wrap items-center justify-between gap-2 text-xs text-neutral-400">
-                  <span>Catalog ({filteredAdminCatalog.length})</span>
+                  <span title={filteredAdminCatalog.length.toLocaleString()}>
+                    Catalog ({formatCompactNumber(filteredAdminCatalog.length)})
+                  </span>
                   <input
                     type="text"
                     value={catalogSearch}
@@ -1297,7 +1314,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                           onClick={() => setCatalogVisibleCount((c) => c + 100)}
                           className="h-9 px-5 rounded-full border border-neutral-800 text-xs text-white hover:bg-neutral-900"
                         >
-                          Show more ({filteredAdminCatalog.length - visibleRows.length} remaining)
+                          Show more ({formatCompactNumber(filteredAdminCatalog.length - visibleRows.length)} remaining)
                         </button>
                       </div>
                     )}

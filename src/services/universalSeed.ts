@@ -50,7 +50,7 @@ function mapRawEntriesToMediaItems(raw: RawCatalogEntry[]): MediaItem[] {
     durationSeconds: typeof entry.durationSeconds === 'number' ? entry.durationSeconds : null,
     authorOrCreator: entry.authorOrCreator || '',
     featured: idx < 12,
-    viewCount: Math.max(0, 30000 - idx),
+    viewCount: Math.max(0, 50000 - idx),
     imdbId: entry.imdbId || null,
     tmdbId: typeof entry.tmdbId === 'number' ? entry.tmdbId : null,
     tmdbMediaType:
@@ -67,7 +67,7 @@ function mapRawEntriesToMediaItems(raw: RawCatalogEntry[]): MediaItem[] {
 }
 
 /**
- * Returns the instant boot catalog items synchronously (or full 30,000 catalog once hydrated)
+ * Returns the instant boot catalog items synchronously (or full 50,000 catalog once hydrated)
  * with zero Firestore write quota usage.
  */
 export function getBundledCatalogItems(): MediaItem[] {
@@ -80,7 +80,7 @@ export function getBundledCatalogItems(): MediaItem[] {
 }
 
 /**
- * Asynchronously fetches the full 30,000-item catalog JSON from static /data/catalog30000.json
+ * Asynchronously fetches the full 50,000-item catalog JSON from static /data/catalog50000.json
  * after initial first paint so the JS bundle stays lean and startup remains instantaneous.
  */
 export async function loadFullCatalogAsync(): Promise<MediaItem[]> {
@@ -89,7 +89,7 @@ export async function loadFullCatalogAsync(): Promise<MediaItem[]> {
 
   fullCatalogInFlight = (async () => {
     try {
-      const res = await fetch('/data/catalog30000.json');
+      const res = await fetch('/data/catalog50000.json');
       if (!res.ok) return getBundledCatalogItems();
       const raw = (await res.json()) as RawCatalogEntry[];
       if (!Array.isArray(raw) || raw.length === 0) {

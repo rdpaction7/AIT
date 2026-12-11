@@ -29,7 +29,7 @@ import {
   Check,
 } from 'lucide-react';
 import { fetchEpisodes } from '../services/firestoreService';
-import { extractReadableError } from '../lib/validators';
+import { extractReadableError, formatCompactNumber } from '../lib/validators';
 import { CustomSelect } from './CustomSelect';
 import type {
   EpisodeItem,
@@ -555,7 +555,7 @@ export const AdminPremiumManager: React.FC<AdminPremiumManagerProps> = ({ catalo
                       <span className="text-neutral-200">
                         {tier.accessScope === 'all'
                           ? 'All Catalog'
-                          : `${tier.includedMediaIds.length} titles, ${tier.includedEpisodeIds?.length || 0} episodes assigned`}
+                          : `${formatCompactNumber(tier.includedMediaIds.length)} titles, ${formatCompactNumber(tier.includedEpisodeIds?.length || 0)} episodes assigned`}
                       </span>
                     </div>
                   </div>
@@ -642,7 +642,7 @@ export const AdminPremiumManager: React.FC<AdminPremiumManagerProps> = ({ catalo
                     : 'bg-neutral-900 text-neutral-300 hover:bg-neutral-800'
                 }`}
               >
-                {t.name} ({t.includedMediaIds.length} titles)
+                {t.name} ({formatCompactNumber(t.includedMediaIds.length)} titles)
               </button>
             ))}
           </div>
@@ -765,7 +765,7 @@ export const AdminPremiumManager: React.FC<AdminPremiumManagerProps> = ({ catalo
                 className="px-3 py-2 text-xs font-medium text-neutral-300 hover:text-white bg-neutral-950 border border-neutral-800 rounded-xl transition-colors inline-flex items-center gap-1.5"
               >
                 <CheckSquare className="w-3.5 h-3.5" />
-                <span>Select All ({filteredCatalog.length})</span>
+                <span>Select All ({formatCompactNumber(filteredCatalog.length)})</span>
               </button>
 
               <button
@@ -1090,8 +1090,11 @@ export const AdminPremiumManager: React.FC<AdminPremiumManagerProps> = ({ catalo
               <span className="text-[11px] text-neutral-500 uppercase tracking-wider font-semibold">
                 Total Ads Verified
               </span>
-              <p className="text-2xl font-black text-white">
-                {stats?.totalAdsWatched ?? 0}
+              <p
+                className="text-2xl font-black text-white font-mono-tabular"
+                title={(stats?.totalAdsWatched ?? 0).toLocaleString()}
+              >
+                {formatCompactNumber(stats?.totalAdsWatched ?? 0)}
               </p>
             </div>
 
@@ -1099,8 +1102,11 @@ export const AdminPremiumManager: React.FC<AdminPremiumManagerProps> = ({ catalo
               <span className="text-[11px] text-neutral-500 uppercase tracking-wider font-semibold">
                 Active Entitlements
               </span>
-              <p className="text-2xl font-black text-white">
-                {stats?.activeEntitlementsCount ?? usersList.length}
+              <p
+                className="text-2xl font-black text-white font-mono-tabular"
+                title={(stats?.activeEntitlementsCount ?? usersList.length).toLocaleString()}
+              >
+                {formatCompactNumber(stats?.activeEntitlementsCount ?? usersList.length)}
               </p>
             </div>
 
@@ -1108,8 +1114,8 @@ export const AdminPremiumManager: React.FC<AdminPremiumManagerProps> = ({ catalo
               <span className="text-[11px] text-neutral-500 uppercase tracking-wider font-semibold">
                 Active Tiers
               </span>
-              <p className="text-2xl font-black text-white">
-                {stats?.activeTiers ?? tiers.filter((t) => t.enabled).length}
+              <p className="text-2xl font-black text-white font-mono-tabular">
+                {formatCompactNumber(stats?.activeTiers ?? tiers.filter((t) => t.enabled).length)}
               </p>
             </div>
 
@@ -1117,8 +1123,11 @@ export const AdminPremiumManager: React.FC<AdminPremiumManagerProps> = ({ catalo
               <span className="text-[11px] text-neutral-500 uppercase tracking-wider font-semibold">
                 Profiles Created
               </span>
-              <p className="text-2xl font-black text-white">
-                {stats?.totalUsersWithProfiles ?? 0}
+              <p
+                className="text-2xl font-black text-white font-mono-tabular"
+                title={(stats?.totalUsersWithProfiles ?? 0).toLocaleString()}
+              >
+                {formatCompactNumber(stats?.totalUsersWithProfiles ?? 0)}
               </p>
             </div>
           </div>

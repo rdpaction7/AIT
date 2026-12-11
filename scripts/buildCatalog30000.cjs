@@ -3,11 +3,12 @@ const path = require('path');
 
 const CORE_PATH = path.resolve(__dirname, '..', 'src', 'data', 'popularCatalog5000.json');
 const PUBLIC_DIR = path.resolve(__dirname, '..', 'public', 'data');
-const FULL_PATH = path.resolve(PUBLIC_DIR, 'catalog30000.json');
+const OLD_FULL_PATH = path.resolve(PUBLIC_DIR, 'catalog30000.json');
+const FULL_PATH = path.resolve(PUBLIC_DIR, 'catalog50000.json');
 
-const TARGET_MOVIES = 18000;
-const TARGET_TV = 6000;
-const TARGET_ANIME = 6000;
+const TARGET_MOVIES = 30000;
+const TARGET_TV = 10000;
+const TARGET_ANIME = 10000;
 
 async function fetchWithTimeout(url, opts = {}, timeoutMs = 8000) {
   return fetch(url, {
@@ -242,90 +243,120 @@ async function fetchCinemetaParallel(type, seedItems, targetCount) {
   console.log(`Seed ${category}: ${list.length}/${targetCount}`);
 
   const sorts = ['top', 'imdbRating', 'year'];
-  const maxSkip = type === 'movie' ? 28000 : 12000;
+  const genres = [
+    '',
+    'Drama',
+    'Comedy',
+    'Action',
+    'Thriller',
+    'Horror',
+    'Romance',
+    'Crime',
+    'Adventure',
+    'Documentary',
+    'Animation',
+    'Mystery',
+    'Sci-Fi',
+    'Fantasy',
+    'Family',
+    'Biography',
+    'History',
+    'War',
+    'Western',
+    'Sport',
+  ];
   const BATCH_SIZE = 18;
 
-  for (const sort of sorts) {
+  for (const genre of genres) {
     if (list.length >= targetCount) break;
-    let emptyStreak = 0;
+    const genreSorts = genre ? ['top', 'year', 'imdbRating'] : sorts;
+    const maxSkip = genre ? (type === 'movie' ? 14000 : 8000) : type === 'movie' ? 22000 : 18000;
 
-    for (let skip = 0; skip <= maxSkip && list.length < targetCount; skip += 50 * BATCH_SIZE) {
-      const batchSkips = [];
-      for (let i = 0; i < BATCH_SIZE; i++) {
-        const s = skip + i * 50;
-        if (s <= maxSkip) batchSkips.push(s);
-      }
+    for (const sort of genreSorts) {
+      if (list.length >= targetCount) break;
+      let emptyStreak = 0;
 
-      const results = await Promise.all(
-        batchSkips.map(async (s) => {
-          try {
-            const url = `https://v3-cinemeta.strem.io/catalog/${type}/${sort}/skip=${s}.json`;
-            const res = await fetchWithTimeout(url, {}, 7000);
-            if (!res.ok) return [];
-            const data = await res.json().catch(() => null);
-            return Array.isArray(data?.metas) ? data.metas : [];
-          } catch {
-            return [];
-          }
-        })
-      );
-
-      let anyMetas = false;
-      for (const metas of results) {
-        if (metas.length > 0) anyMetas = true;
-        for (const meta of metas) {
-          if (list.length >= targetCount) break;
-          const tmdbId = Number(meta.moviedb_id);
-          const imdbId = String(meta.imdb_id || meta.id || '').trim();
-          const name = String(meta.name || '').trim();
-          const yMatch = String(meta.year || meta.releaseInfo || '').match(/(\d{4})/);
-          const y = yMatch ? Number(yMatch[1]) : null;
-          if (!tmdbId || !imdbId || !name || (y && y > 2025)) continue;
-          if (seenTmdb.has(tmdbId) || seenImdb.has(imdbId) || seenTitle.has(name.toLowerCase())) {
-            continue;
-          }
-
-          seenTmdb.add(tmdbId);
-          seenImdb.add(imdbId);
-          seenTitle.add(name.toLowerCase());
-
-          const runtimeMin = meta.runtime ? parseInt(meta.runtime, 10) : 0;
-          const defaultDur = category === 'tv_show' ? 2700 : 6600;
-          const creator =
-            Array.isArray(meta.director) && meta.director[0]
-              ? meta.director[0]
-              : category === 'tv_show'
-              ? 'Television Series'
-              : 'Feature Film';
-
-          list.push({
-            id: category === 'tv_show' ? `u_tv_${tmdbId}` : `u_${tmdbId}`,
-            tmdbId,
-            tmdbMediaType,
-            imdbId,
-            title: name,
-            description: meta.description
-              ? stripTags(meta.description).slice(0, 320).trim()
-              : `Stream ${name}${y ? ` (${y})` : ''} in HD.`,
-            releaseYear: y,
-            posterUrl: meta.poster || `https://images.metahub.space/poster/small/${imdbId}/img`,
-            durationSeconds: runtimeMin > 0 ? runtimeMin * 60 : defaultDur,
-            authorOrCreator: creator,
-            genres: Array.isArray(meta.genre) && meta.genre.length ? meta.genre.slice(0, 4) : ['Drama'],
-            category,
-          });
+      for (let skip = 0; skip <= maxSkip && list.length < targetCount; skip += 50 * BATCH_SIZE) {
+        const batchSkips = [];
+        for (let i = 0; i < BATCH_SIZE; i++) {
+          const s = skip + i * 50;
+          if (s <= maxSkip) batchSkips.push(s);
         }
-      }
 
-      if (!anyMetas) {
-        emptyStreak += 1;
-        if (emptyStreak >= 2) break;
-      } else {
-        emptyStreak = 0;
-      }
+        const results = await Promise.all(
+          batchSkips.map(async (s) => {
+            try {
+              const gPart = genre ? `genre=${encodeURIComponent(genre)}&` : '';
+              const url = `https://v3-cinemeta.strem.io/catalog/${type}/${sort}/${gPart}skip=${s}.json`;
+              const res = await fetchWithTimeout(url, {}, 7000);
+              if (!res.ok) return [];
+              const data = await res.json().catch(() => null);
+              return Array.isArray(data?.metas) ? data.metas : [];
+            } catch {
+              return [];
+            }
+          })
+        );
 
-      if (skip % 2500 === 0 || list.length >= targetCount) {
-        console.log(`Cinemeta ${type}/${sort} skip=${skip}: ${list.length}/${targetCount}`);
+        let anyMetas = false;
+        for (const metas of results) {
+          if (metas.length > 0) anyMetas = true;
+          for (const meta of metas) {
+            if (list.length >= targetCount) break;
+            const tmdbId = Number(meta.moviedb_id);
+            const imdbId = String(meta.imdb_id || meta.id || '').trim();
+            const name = String(meta.name || '').trim();
+            const yMatch = String(meta.year || meta.releaseInfo || '').match(/(\d{4})/);
+            const y = yMatch ? Number(yMatch[1]) : null;
+            if (!tmdbId || !imdbId || !name || (y && y > 2025)) continue;
+            if (seenTmdb.has(tmdbId) || seenImdb.has(imdbId) || seenTitle.has(name.toLowerCase())) {
+              continue;
+            }
+
+            seenTmdb.add(tmdbId);
+            seenImdb.add(imdbId);
+            seenTitle.add(name.toLowerCase());
+
+            const runtimeMin = meta.runtime ? parseInt(meta.runtime, 10) : 0;
+            const defaultDur = category === 'tv_show' ? 2700 : 6600;
+            const creator =
+              Array.isArray(meta.director) && meta.director[0]
+                ? meta.director[0]
+                : category === 'tv_show'
+                ? 'Television Series'
+                : 'Feature Film';
+
+            list.push({
+              id: category === 'tv_show' ? `u_tv_${tmdbId}` : `u_${tmdbId}`,
+              tmdbId,
+              tmdbMediaType,
+              imdbId,
+              title: name,
+              description: meta.description
+                ? stripTags(meta.description).slice(0, 320).trim()
+                : `Stream ${name}${y ? ` (${y})` : ''} in HD.`,
+              releaseYear: y,
+              posterUrl: meta.poster || `https://images.metahub.space/poster/small/${imdbId}/img`,
+              durationSeconds: runtimeMin > 0 ? runtimeMin * 60 : defaultDur,
+              authorOrCreator: creator,
+              genres: Array.isArray(meta.genre) && meta.genre.length ? meta.genre.slice(0, 4) : ['Drama'],
+              category,
+            });
+          }
+        }
+
+        if (!anyMetas) {
+          emptyStreak += 1;
+          if (emptyStreak >= 2) break;
+        } else {
+          emptyStreak = 0;
+        }
+
+        if (skip % 2500 === 0 || list.length >= targetCount) {
+          console.log(
+            `Cinemeta ${type}/${sort}${genre ? `/${genre}` : ''} skip=${skip}: ${list.length}/${targetCount}`
+          );
+        }
       }
     }
   }
@@ -338,6 +369,8 @@ async function main() {
   console.log('Reading existing catalog...');
   const seedRaw = fs.existsSync(FULL_PATH)
     ? JSON.parse(fs.readFileSync(FULL_PATH, 'utf8'))
+    : fs.existsSync(OLD_FULL_PATH)
+    ? JSON.parse(fs.readFileSync(OLD_FULL_PATH, 'utf8'))
     : JSON.parse(fs.readFileSync(CORE_PATH, 'utf8'));
 
   const seedMovies = seedRaw.filter((i) => i.category === 'movie');
@@ -352,15 +385,15 @@ async function main() {
     fetchCinemetaParallel('series', seedTv, TARGET_TV),
   ]);
 
-  const all30000 = [...movies, ...tvShows, ...anime];
+  const all50000 = [...movies, ...tvShows, ...anime];
   console.log(
-    `Done in ${((Date.now() - tStart) / 1000).toFixed(1)}s -> Movies: ${movies.length}, TV: ${tvShows.length}, Anime: ${anime.length}, Total: ${all30000.length}`
+    `Done in ${((Date.now() - tStart) / 1000).toFixed(1)}s -> Movies: ${movies.length}, TV: ${tvShows.length}, Anime: ${anime.length}, Total: ${all50000.length}`
   );
 
   if (!fs.existsSync(PUBLIC_DIR)) {
     fs.mkdirSync(PUBLIC_DIR, { recursive: true });
   }
-  fs.writeFileSync(FULL_PATH, JSON.stringify(all30000), 'utf8');
+  fs.writeFileSync(FULL_PATH, JSON.stringify(all50000), 'utf8');
   console.log(
     `Saved ${FULL_PATH} (${(fs.statSync(FULL_PATH).size / 1024 / 1024).toFixed(2)} MB)`
   );

@@ -84,6 +84,36 @@ export function formatDuration(seconds: number | null | undefined): string {
   return `${m}:${String(s).padStart(2, '0')}`;
 }
 
+export function formatCompactNumber(value: number | null | undefined): string {
+  const num = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(num)) return '0';
+  const sign = num < 0 ? '-' : '';
+  const abs = Math.abs(num);
+  if (abs < 1000) {
+    return `${sign}${Math.round(abs)}`;
+  }
+
+  const units: { threshold: number; suffix: string }[] = [
+    { threshold: 1e12, suffix: 'Tril' },
+    { threshold: 1e9, suffix: 'Bil' },
+    { threshold: 1e6, suffix: 'Mil' },
+    { threshold: 1e3, suffix: 'K' },
+  ];
+
+  for (let i = 0; i < units.length; i++) {
+    const { threshold, suffix } = units[i];
+    if (abs >= threshold) {
+      const scaled = abs / threshold;
+      const rounded = scaled >= 100 ? Math.round(scaled) : Math.round(scaled * 10) / 10;
+      if (rounded >= 1000 && i > 0) {
+        return `${sign}1${units[i - 1].suffix}`;
+      }
+      return `${sign}${rounded}${suffix}`;
+    }
+  }
+  return `${sign}${Math.round(abs)}`;
+}
+
 export function categoryLabel(cat: MediaCategory | 'videos' | 'all'): string {
   switch (cat) {
     case 'movie':

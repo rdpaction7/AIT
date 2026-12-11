@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowLeft } from 'lucide-react';
 import type { DocumentData, QueryDocumentSnapshot } from 'firebase/firestore';
-import { categoryPluralLabel } from '../lib/validators';
+import { categoryPluralLabel, formatCompactNumber } from '../lib/validators';
 import { fetchMediaPage, searchFirestoreMediaByPrefix } from '../services/firestoreService';
 import type { CategoryItem, MediaCategory, MediaItem, UserLibraryEntry } from '../types';
 import { CustomSelect } from './CustomSelect';
@@ -309,8 +309,8 @@ export const CategoryBrowseView: React.FC<CategoryBrowseViewProps> = ({
             <h1 className="text-2xl font-semibold tracking-tight text-white">
               {categoryPluralLabel(category)}
             </h1>
-            <p className="text-xs text-neutral-500 font-mono-tabular">
-              {displayCount} {displayCount === 1 ? 'item' : 'items'}
+            <p className="text-xs text-neutral-500 font-mono-tabular" title={displayCount.toLocaleString()}>
+              {formatCompactNumber(displayCount)} {displayCount === 1 ? 'item' : 'items'}
             </p>
           </div>
         </div>

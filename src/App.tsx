@@ -47,7 +47,7 @@ import {
   fetchPremiumTiers,
   fetchUserEntitlement,
 } from './services/premiumService';
-import { categoryPluralLabel, matchesTopPill } from './lib/validators';
+import { categoryPluralLabel, formatCompactNumber, matchesTopPill } from './lib/validators';
 import {
   getBundledCatalogItems,
   loadFullCatalogAsync,
@@ -1048,8 +1048,8 @@ export default function App() {
                 <div className="text-neutral-300">{c.icon}</div>
                 <div className="mt-4">
                   <div className="text-sm font-medium text-white">{c.label}</div>
-                  <div className="text-xs text-neutral-500 font-mono-tabular">
-                    {categoryCounts[c.key]} items
+                  <div className="text-xs text-neutral-500 font-mono-tabular" title={categoryCounts[c.key].toLocaleString()}>
+                    {formatCompactNumber(categoryCounts[c.key])} {categoryCounts[c.key] === 1 ? 'item' : 'items'}
                   </div>
                 </div>
               </button>
@@ -1346,8 +1346,8 @@ export default function App() {
                   <div className="text-white">{card.icon}</div>
                   <div className="mt-4">
                     <div className="text-sm font-medium text-white">{card.title}</div>
-                    <div className="text-xs text-neutral-500 font-mono-tabular">
-                      {card.count} {card.count === 1 ? 'item' : 'items'}
+                    <div className="text-xs text-neutral-500 font-mono-tabular" title={card.count.toLocaleString()}>
+                      {formatCompactNumber(card.count)} {card.count === 1 ? 'item' : 'items'}
                     </div>
                   </div>
                 </button>
@@ -1407,8 +1407,8 @@ export default function App() {
                   ? `Results for "${activeSearchQuery}"`
                   : categoryPluralLabel(topPill === 'videos' ? 'videos' : topPill === 'music' ? 'music' : topPill === 'courses' ? 'course' : 'pdf')}
               </h2>
-              <span className="text-xs text-neutral-500 font-mono-tabular">
-                {filteredCatalog.length}
+              <span className="text-xs text-neutral-500 font-mono-tabular" title={filteredCatalog.length.toLocaleString()}>
+                {formatCompactNumber(filteredCatalog.length)}
               </span>
             </div>
             {filteredCatalog.length === 0 ? (
@@ -1440,7 +1440,7 @@ export default function App() {
                       onClick={() => setHomeVisibleCount((c) => c + 48)}
                       className="h-10 px-6 rounded-full border border-neutral-800 text-xs font-medium text-white hover:bg-neutral-900"
                     >
-                      Show more ({filteredCatalog.length - homeVisibleCount} remaining)
+                      Show more ({formatCompactNumber(filteredCatalog.length - homeVisibleCount)} remaining)
                     </button>
                   </div>
                 )}

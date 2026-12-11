@@ -13,7 +13,7 @@ import {
   deleteUserProfile,
   fetchUserProfiles,
 } from '../services/premiumService';
-import { categoryLabel, extractReadableError } from '../lib/validators';
+import { categoryLabel, extractReadableError, formatCompactNumber } from '../lib/validators';
 import type {
   JellyfinConfig,
   JellyfinSession,
@@ -240,7 +240,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
         await onRefreshJellyfinConfig();
       }
       setPassword('');
-      setJfStatus(`Connected to ${session.serverName} (${items.length} items synced).`);
+      setJfStatus(`Connected to ${session.serverName} (${formatCompactNumber(items.length)} items synced).`);
     } catch (err) {
       setJfError(err instanceof Error ? err.message : 'Failed to connect to Jellyfin server.');
     } finally {
@@ -255,7 +255,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
     try {
       const items = await fetchJellyfinLibraryItems(jellyfinSession);
       onSetJellyfinSession(jellyfinSession, items);
-      setJfStatus(`Synced ${items.length} items from ${jellyfinSession.serverName}.`);
+      setJfStatus(`Synced ${formatCompactNumber(items.length)} items from ${jellyfinSession.serverName}.`);
     } catch (err) {
       setJfError(err instanceof Error ? err.message : 'Failed to sync Jellyfin library.');
     } finally {
@@ -479,7 +479,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
           {jellyfinItems.length > 0 && (
             <div className="space-y-3">
               <h3 className="text-sm font-medium text-neutral-300">
-                Synced Jellyfin Media ({jellyfinItems.length})
+                Synced Jellyfin Media ({formatCompactNumber(jellyfinItems.length)})
               </h3>
               <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4">
                 {jellyfinItems.map((item) => (
