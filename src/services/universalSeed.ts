@@ -39,7 +39,11 @@ function mapRawEntriesToMediaItems(raw: RawCatalogEntry[]): MediaItem[] {
   return raw.map((entry, idx) => ({
     id: entry.id || `u_${entry.tmdbId || entry.anilistId || entry.malId || idx}_${idx}`,
     title: entry.title,
-    description: entry.description || '',
+    description:
+      entry.description ||
+      (entry.title
+        ? `Stream ${entry.title}${entry.releaseYear ? ` (${entry.releaseYear})` : ''} in HD.`
+        : ''),
     category: entry.category || 'movie',
     genres: Array.isArray(entry.genres) ? entry.genres : [],
     releaseYear: typeof entry.releaseYear === 'number' ? entry.releaseYear : null,
@@ -50,7 +54,7 @@ function mapRawEntriesToMediaItems(raw: RawCatalogEntry[]): MediaItem[] {
     durationSeconds: typeof entry.durationSeconds === 'number' ? entry.durationSeconds : null,
     authorOrCreator: entry.authorOrCreator || '',
     featured: idx < 12,
-    viewCount: Math.max(0, 50000 - idx),
+    viewCount: Math.max(0, 120000 - idx),
     imdbId: entry.imdbId || null,
     tmdbId: typeof entry.tmdbId === 'number' ? entry.tmdbId : null,
     tmdbMediaType:
@@ -67,7 +71,7 @@ function mapRawEntriesToMediaItems(raw: RawCatalogEntry[]): MediaItem[] {
 }
 
 /**
- * Returns the instant boot catalog items synchronously (or full 50,000 catalog once hydrated)
+ * Returns the instant boot catalog items synchronously (or full 120,000 catalog once hydrated)
  * with zero Firestore write quota usage.
  */
 export function getBundledCatalogItems(): MediaItem[] {
@@ -80,7 +84,7 @@ export function getBundledCatalogItems(): MediaItem[] {
 }
 
 /**
- * Asynchronously fetches the full 50,000-item catalog JSON from static /data/catalog50000.json
+ * Asynchronously fetches the full 120,000-item catalog JSON from static /data/catalog120000.json
  * after initial first paint so the JS bundle stays lean and startup remains instantaneous.
  */
 export async function loadFullCatalogAsync(): Promise<MediaItem[]> {
@@ -89,7 +93,7 @@ export async function loadFullCatalogAsync(): Promise<MediaItem[]> {
 
   fullCatalogInFlight = (async () => {
     try {
-      const res = await fetch('/data/catalog50000.json');
+      const res = await fetch('/data/catalog120000.json');
       if (!res.ok) return getBundledCatalogItems();
       const raw = (await res.json()) as RawCatalogEntry[];
       if (!Array.isArray(raw) || raw.length === 0) {

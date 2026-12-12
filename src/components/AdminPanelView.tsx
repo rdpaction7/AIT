@@ -45,7 +45,13 @@ import {
   authenticateJellyfin,
   fetchJellyfinLibraryItems,
 } from '../services/jellyfinService';
-import { categoryLabel, categoryPluralLabel, extractReadableError, formatCompactNumber } from '../lib/validators';
+import {
+  categoryLabel,
+  categoryPluralLabel,
+  extractReadableError,
+  formatCompactNumber,
+  normalizeMediaTitleKey,
+} from '../lib/validators';
 import type {
   CategoryItem,
   ExternalSource,
@@ -350,6 +356,32 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
     []
   );
 
+  const catalogDuplicateIndex = useMemo(() => {
+    const byTmdb = new Map<number, MediaItem[]>();
+    const byImdb = new Map<string, MediaItem[]>();
+    const byTitle = new Map<string, MediaItem[]>();
+    for (const item of catalog) {
+      if (item.tmdbId) {
+        const list = byTmdb.get(item.tmdbId);
+        if (list) list.push(item);
+        else byTmdb.set(item.tmdbId, [item]);
+      }
+      const imdbNorm = (item.imdbId || '').trim().toLowerCase();
+      if (imdbNorm) {
+        const list = byImdb.get(imdbNorm);
+        if (list) list.push(item);
+        else byImdb.set(imdbNorm, [item]);
+      }
+      const tKey = normalizeMediaTitleKey(item.title);
+      if (tKey) {
+        const list = byTitle.get(tKey);
+        if (list) list.push(item);
+        else byTitle.set(tKey, [item]);
+      }
+    }
+    return { byTmdb, byImdb, byTitle };
+  }, [catalog]);
+
   if (!authorized || !user) {
     return (
       <div className="space-y-6">
@@ -399,6 +431,138 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
     setFeatured(false);
   };
 
+  const formatAlreadyExistsError = (existing: MediaItem): string => {
+    const kind =
+      existing.category === 'movie'
+        ? 'Movie'
+        : existing.category === 'tv_show'
+        ? 'TV Series'
+        : existing.category === 'anime'
+        ? 'Anime'
+        : categoryLabel(existing.category);
+    const yearStr = existing.releaseYear ? ` (${existing.releaseYear})` : '';
+    const idTag = existing.tmdbId
+      ? ` [TMDB #${existing.tmdbId}]`
+      : existing.imdbId
+      ? ` [${existing.imdbId}]`
+      : '';
+    return `${kind} already exists in catalog: "${existing.title}"${yearStr}${idTag}.`;
+  };
+
+  const findExistingInCatalog = async (params: {
+    tmdbId?: number | null;
+    imdbId?: string | null;
+    title?: string | null;
+    releaseYear?: number | null;
+    categoryHint?: 'auto' | MediaCategory;
+    mediaTypeHint?: 'movie' | 'tv' | '';
+    excludeId?: string;
+    allowDifferentIdsForRemake?: boolean;
+  }): Promise<MediaItem | null> => {
+    let sourceCatalog = catalog;
+    if (!fullCatalog) {
+      try {
+        const fullList = await loadFullCatalogAsync();
+        if (fullList.length > catalog.length) {
+          sourceCatalog = mergeCatalogWithFirestore(
+            fullList,
+            catalog.filter((m) => m.createdBy !== 'system')
+          );
+          setFullCatalog(sourceCatalog);
+        }
+      } catch {
+        // fallback to current catalog
+      }
+    }
+
+    const useLiveIndex = sourceCatalog === catalog;
+    const catHint = params.categoryHint && params.categoryHint !== 'auto' ? params.categoryHint : undefined;
+    const mediaType = params.mediaTypeHint || '';
+
+    const matchesFilter = (item: MediaItem, relaxed = false): boolean => {
+      if (params.excludeId && item.id === params.excludeId) return false;
+      if (catHint) {
+        if (item.category === catHint) return true;
+        if (!relaxed) return false;
+      }
+      if (mediaType === 'movie') return item.category === 'movie' || item.tmdbMediaType === 'movie';
+      if (mediaType === 'tv') return item.category === 'tv_show' || item.category === 'anime' || item.tmdbMediaType === 'tv';
+      return true;
+    };
+
+    const getByTmdb = (id: number): MediaItem[] =>
+      useLiveIndex
+        ? catalogDuplicateIndex.byTmdb.get(id) || []
+        : sourceCatalog.filter((m) => m.tmdbId === id);
+
+    const getByImdb = (imdb: string): MediaItem[] =>
+      useLiveIndex
+        ? catalogDuplicateIndex.byImdb.get(imdb) || []
+        : sourceCatalog.filter((m) => (m.imdbId || '').trim().toLowerCase() === imdb);
+
+    const getByTitle = (tKey: string): MediaItem[] =>
+      useLiveIndex
+        ? catalogDuplicateIndex.byTitle.get(tKey) || []
+        : sourceCatalog.filter((m) => normalizeMediaTitleKey(m.title) === tKey);
+
+    if (params.tmdbId) {
+      const candidates = getByTmdb(params.tmdbId);
+      const exact = candidates.find((c) => matchesFilter(c, false));
+      if (exact) return exact;
+    }
+
+    const cleanImdb = (params.imdbId || '').trim().toLowerCase();
+    if (cleanImdb) {
+      const candidates = getByImdb(cleanImdb);
+      const exact = candidates.find((c) => matchesFilter(c, false)) || candidates.find((c) => matchesFilter(c, true));
+      if (exact) return exact;
+    }
+
+    const cleanTitleKey = normalizeMediaTitleKey(params.title || '');
+    if (cleanTitleKey) {
+      const candidates = getByTitle(cleanTitleKey);
+      for (const c of candidates) {
+        if (!matchesFilter(c, false)) continue;
+        if (params.allowDifferentIdsForRemake) {
+          const sameTmdb = params.tmdbId && c.tmdbId && params.tmdbId === c.tmdbId;
+          const sameImdb = cleanImdb && c.imdbId && cleanImdb === c.imdbId.trim().toLowerCase();
+          const diffTmdb = params.tmdbId && c.tmdbId && params.tmdbId !== c.tmdbId;
+          const diffImdb = cleanImdb && c.imdbId && cleanImdb !== c.imdbId.trim().toLowerCase();
+          const diffYear =
+            params.releaseYear && c.releaseYear && Math.abs(params.releaseYear - c.releaseYear) >= 1;
+          if (!sameTmdb && !sameImdb && (diffTmdb || diffImdb || diffYear)) {
+            continue;
+          }
+        }
+        return c;
+      }
+    }
+
+    return null;
+  };
+
+  const parseTmdbRawForPreCheck = (
+    rawInput: string
+  ): { tmdbId?: number; mediaTypeHint?: 'movie' | 'tv'; imdbId?: string; title?: string } => {
+    const clean = rawInput.trim();
+    const urlMatch = clean.match(/themoviedb\.org\/(movie|tv)\/(\d+)/i);
+    if (urlMatch) {
+      return {
+        mediaTypeHint: urlMatch[1].toLowerCase() as 'movie' | 'tv',
+        tmdbId: Number(urlMatch[2]) || undefined,
+      };
+    }
+    const numericMatch = clean.match(/^(\d{1,10})$/);
+    if (numericMatch) {
+      return { tmdbId: Number(numericMatch[1]) || undefined };
+    }
+    const imdbMatch = clean.match(/(?:imdb\.com\/title\/)?(tt\d{5,12})/i);
+    if (imdbMatch) {
+      return { imdbId: imdbMatch[1].toLowerCase() };
+    }
+    return { title: clean };
+  };
+
   const runTmdbAutoMagicLookup = async (
     rawInput: string,
     hint: 'auto' | 'movie' | 'tv_show' | 'anime' = tmdbCategoryHint,
@@ -412,8 +576,43 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
 
     setTmdbBusy(true);
     setErrorMsg(null);
+    setStatusMsg(null);
     try {
+      // Pre-check existing catalog BEFORE fetching from TMDB
+      if (!editingId && !editingIsBundled) {
+        const parsed = parseTmdbRawForPreCheck(clean);
+        const existing = await findExistingInCatalog({
+          tmdbId: parsed.tmdbId,
+          imdbId: parsed.imdbId,
+          title: parsed.title,
+          categoryHint: hint,
+          mediaTypeHint: parsed.mediaTypeHint || '',
+        });
+        if (existing) {
+          setErrorMsg(formatAlreadyExistsError(existing));
+          return;
+        }
+      }
+
       const res = await lookupTmdbAutoMagicAdmin(clean, hint);
+
+      // Post-lookup check in case a search phrase resolved to an existing TMDB/IMDb ID
+      if (!editingId && !editingIsBundled) {
+        const existingAfter = await findExistingInCatalog({
+          tmdbId: res.tmdbId,
+          imdbId: res.imdbId,
+          title: res.title,
+          releaseYear: res.releaseYear,
+          categoryHint: res.category,
+          mediaTypeHint: res.tmdbMediaType,
+          allowDifferentIdsForRemake: true,
+        });
+        if (existingAfter) {
+          setErrorMsg(formatAlreadyExistsError(existingAfter));
+          return;
+        }
+      }
+
       setTmdbId(res.tmdbId);
       setTmdbMediaType(res.tmdbMediaType);
       setImdbId(res.imdbId || '');
@@ -437,7 +636,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
 
   // Auto-trigger TMDB Auto-Magic when admin enters numeric TMDB ID or URL
   useEffect(() => {
-    if (publishMode !== 'tmdb' || editingId) return;
+    if (publishMode !== 'tmdb' || editingId || editingIsBundled) return;
     const trimmed = tmdbInput.trim();
     if (!trimmed) return;
     const looksLikeIdOrUrl = /^\d{1,10}$/.test(trimmed) || /themoviedb\.org\//i.test(trimmed);
@@ -447,7 +646,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
       void runTmdbAutoMagicLookup(trimmed, tmdbCategoryHint, false);
     }, 450);
     return () => clearTimeout(timer);
-  }, [tmdbInput, tmdbCategoryHint, publishMode, editingId]);
+  }, [tmdbInput, tmdbCategoryHint, publishMode, editingId, editingIsBundled]);
 
   const runOmdbFetch = async (rawInput: string, force = false) => {
     const parsed = parseImdbInput(rawInput);
@@ -458,11 +657,40 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
 
     setOmdbBusy(true);
     setErrorMsg(null);
+    setStatusMsg(null);
     try {
+      // Pre-check existing catalog BEFORE fetching from OMDb
+      if (!editingId && !editingIsBundled) {
+        const existing = await findExistingInCatalog({
+          imdbId: parsed.imdbId,
+          title: parsed.title,
+          categoryHint: 'auto',
+        });
+        if (existing) {
+          setErrorMsg(formatAlreadyExistsError(existing));
+          return;
+        }
+      }
+
       const details = await fetchOmdbDetails({
         imdbId: parsed.imdbId,
         title: parsed.title,
       });
+
+      if (!editingId && !editingIsBundled) {
+        const existingAfter = await findExistingInCatalog({
+          imdbId: details.imdbId || parsed.imdbId,
+          title: details.title,
+          releaseYear: details.releaseYear,
+          categoryHint: details.category || 'movie',
+          allowDifferentIdsForRemake: true,
+        });
+        if (existingAfter) {
+          setErrorMsg(formatAlreadyExistsError(existingAfter));
+          return;
+        }
+      }
+
       setTitle(details.title);
       setDescription(details.description || '');
       setCategory(details.category || 'movie');
@@ -482,7 +710,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
   };
 
   useEffect(() => {
-    if (publishMode !== 'manual') return;
+    if (publishMode !== 'manual' || editingId || editingIsBundled) return;
     const trimmed = omdbInput.trim();
     if (!trimmed) return;
     const parsed = parseImdbInput(trimmed);
@@ -492,7 +720,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
       void runOmdbFetch(trimmed);
     }, 450);
     return () => clearTimeout(timer);
-  }, [omdbInput, publishMode]);
+  }, [omdbInput, publishMode, editingId, editingIsBundled]);
 
   const startEditItem = async (item: MediaItem) => {
     setErrorMsg(null);
@@ -573,6 +801,22 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
     setStatusMsg(null);
 
     try {
+      if (!wasEditing) {
+        const existing = await findExistingInCatalog({
+          tmdbId: tmdbId || null,
+          imdbId: imdbId.trim() || null,
+          title: title.trim(),
+          releaseYear: releaseYear ? Number(releaseYear) : null,
+          categoryHint: category,
+          mediaTypeHint: tmdbMediaType || (category === 'tv_show' ? 'tv' : category === 'movie' ? 'movie' : ''),
+          allowDifferentIdsForRemake: true,
+        });
+        if (existing) {
+          setErrorMsg(formatAlreadyExistsError(existing));
+          setBusy(false);
+          return;
+        }
+      }
       const cleanUrl = sourceUrlInput.trim();
       const activeType: MediaSourceType =
         publishMode === 'tmdb'
