@@ -86,158 +86,248 @@ async function fetchFribbMaps() {
   return { byAni, byMal };
 }
 
+function hasAnimGenre(item) {
+  return Array.isArray(item?.genres) && item.genres.some((g) => /anim/i.test(String(g)));
+}
+
+function tmdbKey(type, id) {
+  const num = Number(id) || 0;
+  if (!num) return '';
+  const t = type === 'movie' ? 'movie' : 'tv';
+  return `${t}:${num}`;
+}
+
 async function expandAnimeFast(seedAnime, fribb) {
   const seenAni = new Set();
   const seenMal = new Set();
   const seenTitle = new Set();
+  const seenExactTitle = new Set();
+  const seenAnimeTmdb = new Set();
+  const seenAnimeImdb = new Set();
+  const allAnimeTmdb = new Set();
+  const allAnimeImdb = new Set();
   const usedAnimeIds = new Set();
   const anime = [];
 
   for (const a of seedAnime) {
-    const ani = Number(a.anilistId) || 0;
-    const f = ani ? fribb.byAni.get(ani) : null;
-    const mal = Number(a.malId || f?.mal) || 0;
+    const rawAni = Number(a.anilistId) || 0;
+    const rawMal = Number(a.malId) || 0;
+    const f =
+      (rawAni ? fribb.byAni.get(rawAni) : null) ||
+      (rawMal ? fribb.byMal.get(rawMal) : null);
+    const ani = rawAni || Number(f?.ani) || 0;
+    const mal = rawMal || Number(f?.mal) || 0;
     const title = String(a.title || '').trim();
+    const exactKey = title.toLowerCase();
     const tKey = normTitle(title);
-    if (!title || !tKey || (ani && seenAni.has(ani)) || (mal && seenMal.has(mal)) || seenTitle.has(tKey)) {
+    if (
+      !title ||
+      !tKey ||
+      (ani && seenAni.has(ani)) ||
+      (mal && seenMal.has(mal)) ||
+      seenTitle.has(tKey) ||
+      seenExactTitle.has(exactKey)
+    ) {
       continue;
     }
     if (ani) seenAni.add(ani);
     if (mal) seenMal.add(mal);
     seenTitle.add(tKey);
+    seenExactTitle.add(exactKey);
+
+    const rawTmdb = Number(a.tmdbId || f?.tmdbId) || 0;
+    const rawTmdbType = a.tmdbMediaType || f?.tmdbType || 'tv';
+    const tk = tmdbKey(rawTmdbType, rawTmdb);
+    const rawImdb = String(a.imdbId || f?.imdb || '').trim().toLowerCase();
+
+    if (tk) allAnimeTmdb.add(tk);
+    if (rawImdb) allAnimeImdb.add(rawImdb);
+
+    let keepTmdb = rawTmdb || null;
+    if (tk) {
+      if (seenAnimeTmdb.has(tk)) keepTmdb = null;
+      else seenAnimeTmdb.add(tk);
+    }
+    let keepImdb = rawImdb || null;
+    if (rawImdb) {
+      if (seenAnimeImdb.has(rawImdb)) keepImdb = null;
+      else seenAnimeImdb.add(rawImdb);
+    }
 
     let uid = String(a.id || '').trim();
     if (!uid || usedAnimeIds.has(uid)) {
-      uid = ani && !usedAnimeIds.has(`u_an_al_${ani}`)
-        ? `u_an_al_${ani}`
-        : mal && !usedAnimeIds.has(`u_an_mal_${mal}`)
-        ? `u_an_mal_${mal}`
-        : `u_an_idx_${anime.length}`;
+      uid =
+        ani && !usedAnimeIds.has(`u_an_al_${ani}`)
+          ? `u_an_al_${ani}`
+          : mal && !usedAnimeIds.has(`u_an_mal_${mal}`)
+          ? `u_an_mal_${mal}`
+          : `u_an_idx_${anime.length}`;
     }
     usedAnimeIds.add(uid);
-    anime.push({ ...a, id: uid, ...(mal ? { malId: mal } : {}) });
-  }
-
-  console.log(`Seed anime: ${anime.length}/${TARGET_ANIME}`);
-  if (anime.length >= TARGET_ANIME) return anime.slice(0, TARGET_ANIME);
-
-  console.log('Downloading manami anime-offline-database...');
-  const res = await fetchWithTimeout(
-    'https://github.com/manami-project/anime-offline-database/releases/latest/download/anime-offline-database-minified.json',
-    {},
-    30000
-  );
-  if (!res.ok) throw new Error(`Manami download failed: HTTP ${res.status}`);
-  const db = await res.json();
-  const entries = Array.isArray(db?.data) ? db.data : [];
-  console.log(`Manami loaded ${entries.length} anime records.`);
-
-  const ranked = entries
-    .map((e) => {
-      let aniId = 0;
-      let malId = 0;
-      if (Array.isArray(e.sources)) {
-        for (const s of e.sources) {
-          if (typeof s !== 'string') continue;
-          const aniMatch = s.match(/anilist\.co\/anime\/(\d+)/i);
-          if (aniMatch) aniId = Number(aniMatch[1]) || 0;
-          const malMatch = s.match(/myanimelist\.net\/anime\/(\d+)/i);
-          if (malMatch) malId = Number(malMatch[1]) || 0;
-        }
-      }
-      const score = Number(e?.score?.arithmeticMean || e?.score?.median || 0);
-      const typeBoost = e.type === 'TV' ? 2 : e.type === 'MOVIE' ? 1.5 : 0.5;
-      return { raw: e, aniId, malId, rankScore: (aniId ? 5 : 0) + (malId ? 5 : 0) + typeBoost + score };
-    })
-    .filter((x) => x.aniId || x.malId)
-    .sort((a, b) => b.rankScore - a.rankScore);
-
-  const STANDARD_ANIME_GENRES = new Set([
-    'action', 'adventure', 'comedy', 'drama', 'fantasy', 'horror', 'mystery',
-    'romance', 'sci-fi', 'sports', 'supernatural', 'thriller', 'slice of life',
-    'mecha', 'isekai', 'psychological', 'music', 'mahou shoujo',
-  ]);
-
-  for (const item of ranked) {
-    if (anime.length >= TARGET_ANIME) break;
-    const e = item.raw;
-    const title = String(e.title || '').trim();
-    const tKey = normTitle(title);
-    if (!title || !tKey) continue;
-    if (
-      (item.aniId && seenAni.has(item.aniId)) ||
-      (item.malId && seenMal.has(item.malId)) ||
-      seenTitle.has(tKey)
-    ) {
-      continue;
-    }
-
-    const cross =
-      (item.aniId ? fribb.byAni.get(item.aniId) : null) ||
-      (item.malId ? fribb.byMal.get(item.malId) : null);
-
-    const isMovie = e.type === 'MOVIE';
-    const tmdbId = cross?.tmdbId || null;
-    const tmdbMediaType = cross?.tmdbType || (isMovie ? 'movie' : 'tv');
-    const imdbId = cross?.imdb || null;
-
-    if (item.aniId) seenAni.add(item.aniId);
-    if (item.malId) seenMal.add(item.malId);
-    seenTitle.add(tKey);
-
-    const rawTags = Array.isArray(e.tags) ? e.tags : [];
-    const genres = rawTags
-      .filter((t) => STANDARD_ANIME_GENRES.has(String(t).toLowerCase()))
-      .map(capitalizeTag)
-      .slice(0, 4);
-    if (genres.length === 0) genres.push('Anime');
-
-    let durationSeconds = isMovie ? 5400 : 1440;
-    if (e.duration && typeof e.duration.value === 'number' && e.duration.value > 0) {
-      durationSeconds =
-        e.duration.unit === 'MINUTES' ? e.duration.value * 60 : e.duration.value;
-    }
-
-    const year = typeof e?.animeSeason?.year === 'number' ? e.animeSeason.year : null;
-    const studio = Array.isArray(e.studios) && e.studios[0] ? capitalizeTag(e.studios[0]) : 'Anime Studio';
-
-    const baseId = tmdbId
-      ? `u_an_${tmdbMediaType}_${tmdbId}`
-      : item.aniId
-      ? `u_an_al_${item.aniId}`
-      : `u_an_mal_${item.malId}`;
-    let uniqueId = baseId;
-    if (usedAnimeIds.has(uniqueId)) {
-      uniqueId =
-        item.aniId && !usedAnimeIds.has(`u_an_al_${item.aniId}`)
-          ? `u_an_al_${item.aniId}`
-          : item.malId && !usedAnimeIds.has(`u_an_mal_${item.malId}`)
-          ? `u_an_mal_${item.malId}`
-          : `${baseId}_${anime.length}`;
-    }
-    usedAnimeIds.add(uniqueId);
 
     anime.push({
-      id: uniqueId,
-      tmdbId,
-      tmdbMediaType,
-      anilistId: item.aniId || cross?.ani || null,
-      malId: item.malId || cross?.mal || null,
-      imdbId,
-      title,
-      description: `Watch ${title}${year ? ` (${year})` : ''} in HD with sub & dub streaming.${e.episodes ? ` ${e.episodes} episodes.` : ''}`,
-      releaseYear: year,
-      posterUrl: e.picture || e.thumbnail || '',
-      durationSeconds,
-      authorOrCreator: studio,
-      genres,
-      category: 'anime',
-      totalEpisodes: Number(e.episodes) || (isMovie ? 1 : null),
+      ...a,
+      id: uid,
+      tmdbId: keepTmdb,
+      imdbId: keepImdb,
+      anilistId: ani || null,
+      malId: mal || null,
     });
   }
 
-  console.log(`Final anime count: ${anime.length}`);
-  return anime.slice(0, TARGET_ANIME);
+  console.log(`Seed anime (deduped): ${anime.length}/${TARGET_ANIME}`);
+  if (anime.length < TARGET_ANIME) {
+    console.log('Downloading manami anime-offline-database...');
+    const res = await fetchWithTimeout(
+      'https://github.com/manami-project/anime-offline-database/releases/latest/download/anime-offline-database-minified.json',
+      {},
+      30000
+    );
+    if (!res.ok) throw new Error(`Manami download failed: HTTP ${res.status}`);
+    const db = await res.json();
+    const entries = Array.isArray(db?.data) ? db.data : [];
+    console.log(`Manami loaded ${entries.length} anime records.`);
+
+    const ranked = entries
+      .map((e) => {
+        let aniId = 0;
+        let malId = 0;
+        if (Array.isArray(e.sources)) {
+          for (const s of e.sources) {
+            if (typeof s !== 'string') continue;
+            const aniMatch = s.match(/anilist\.co\/anime\/(\d+)/i);
+            if (aniMatch) aniId = Number(aniMatch[1]) || 0;
+            const malMatch = s.match(/myanimelist\.net\/anime\/(\d+)/i);
+            if (malMatch) malId = Number(malMatch[1]) || 0;
+          }
+        }
+        const score = Number(e?.score?.arithmeticMean || e?.score?.median || 0);
+        const typeBoost = e.type === 'TV' ? 2 : e.type === 'MOVIE' ? 1.5 : 0.5;
+        return {
+          raw: e,
+          aniId,
+          malId,
+          rankScore: (aniId ? 5 : 0) + (malId ? 5 : 0) + typeBoost + score,
+        };
+      })
+      .filter((x) => x.aniId || x.malId)
+      .sort((a, b) => b.rankScore - a.rankScore);
+
+    const STANDARD_ANIME_GENRES = new Set([
+      'action', 'adventure', 'comedy', 'drama', 'fantasy', 'horror', 'mystery',
+      'romance', 'sci-fi', 'sports', 'supernatural', 'thriller', 'slice of life',
+      'mecha', 'isekai', 'psychological', 'music', 'mahou shoujo',
+    ]);
+
+    for (const item of ranked) {
+      if (anime.length >= TARGET_ANIME) break;
+      const e = item.raw;
+      const title = String(e.title || '').trim();
+      const exactKey = title.toLowerCase();
+      const tKey = normTitle(title);
+      if (!title || !tKey) continue;
+
+      const cross =
+        (item.aniId ? fribb.byAni.get(item.aniId) : null) ||
+        (item.malId ? fribb.byMal.get(item.malId) : null);
+
+      const resolvedAni = item.aniId || Number(cross?.ani) || 0;
+      const resolvedMal = item.malId || Number(cross?.mal) || 0;
+
+      if (
+        (resolvedAni && seenAni.has(resolvedAni)) ||
+        (resolvedMal && seenMal.has(resolvedMal)) ||
+        seenTitle.has(tKey) ||
+        seenExactTitle.has(exactKey)
+      ) {
+        continue;
+      }
+
+      const isMovie = e.type === 'MOVIE';
+      const rawTmdbId = cross?.tmdbId || null;
+      const tmdbMediaType = cross?.tmdbType || (isMovie ? 'movie' : 'tv');
+      const rawImdbId = cross?.imdb ? String(cross.imdb).trim().toLowerCase() : null;
+
+      if (resolvedAni) seenAni.add(resolvedAni);
+      if (resolvedMal) seenMal.add(resolvedMal);
+      seenTitle.add(tKey);
+      seenExactTitle.add(exactKey);
+
+      const tk = tmdbKey(tmdbMediaType, rawTmdbId);
+      if (tk) allAnimeTmdb.add(tk);
+      if (rawImdbId) allAnimeImdb.add(rawImdbId);
+
+      let keepTmdbId = rawTmdbId;
+      if (tk) {
+        if (seenAnimeTmdb.has(tk)) keepTmdbId = null;
+        else seenAnimeTmdb.add(tk);
+      }
+      let keepImdbId = rawImdbId;
+      if (rawImdbId) {
+        if (seenAnimeImdb.has(rawImdbId)) keepImdbId = null;
+        else seenAnimeImdb.add(rawImdbId);
+      }
+
+      const rawTags = Array.isArray(e.tags) ? e.tags : [];
+      const genres = rawTags
+        .filter((t) => STANDARD_ANIME_GENRES.has(String(t).toLowerCase()))
+        .map(capitalizeTag)
+        .slice(0, 4);
+      if (genres.length === 0) genres.push('Anime');
+
+      let durationSeconds = isMovie ? 5400 : 1440;
+      if (e.duration && typeof e.duration.value === 'number' && e.duration.value > 0) {
+        durationSeconds =
+          e.duration.unit === 'MINUTES' ? e.duration.value * 60 : e.duration.value;
+      }
+
+      const year = typeof e?.animeSeason?.year === 'number' ? e.animeSeason.year : null;
+      const studio = Array.isArray(e.studios) && e.studios[0] ? capitalizeTag(e.studios[0]) : 'Anime Studio';
+
+      const baseId = keepTmdbId
+        ? `u_an_${tmdbMediaType}_${keepTmdbId}`
+        : resolvedAni
+        ? `u_an_al_${resolvedAni}`
+        : `u_an_mal_${resolvedMal}`;
+      let uniqueId = baseId;
+      if (usedAnimeIds.has(uniqueId)) {
+        uniqueId =
+          resolvedAni && !usedAnimeIds.has(`u_an_al_${resolvedAni}`)
+            ? `u_an_al_${resolvedAni}`
+            : resolvedMal && !usedAnimeIds.has(`u_an_mal_${resolvedMal}`)
+            ? `u_an_mal_${resolvedMal}`
+            : `${baseId}_${anime.length}`;
+      }
+      usedAnimeIds.add(uniqueId);
+
+      anime.push({
+        id: uniqueId,
+        tmdbId: keepTmdbId,
+        tmdbMediaType,
+        anilistId: resolvedAni || null,
+        malId: resolvedMal || null,
+        imdbId: keepImdbId,
+        title,
+        description: `Watch ${title}${year ? ` (${year})` : ''} in HD with sub & dub streaming.${e.episodes ? ` ${e.episodes} episodes.` : ''}`,
+        releaseYear: year,
+        posterUrl: e.picture || e.thumbnail || '',
+        durationSeconds,
+        authorOrCreator: studio,
+        genres,
+        category: 'anime',
+        totalEpisodes: Number(e.episodes) || (isMovie ? 1 : null),
+      });
+    }
+  }
+
+  const finalAnime = anime.slice(0, TARGET_ANIME);
+  console.log(`Final anime count: ${finalAnime.length}`);
+  return {
+    anime: finalAnime,
+    animeImdbSet: allAnimeImdb,
+    animeTmdbSet: allAnimeTmdb,
+    animeTitleSet: seenTitle,
+  };
 }
 
 async function fetchImdbRatingsMap() {
@@ -276,63 +366,23 @@ async function expandFromImdbBasics(
   ratingsMap,
   seedMovies,
   seedTv,
+  animeGuards,
   targetMovies,
   targetTv
 ) {
-  const movieSeenTmdb = new Set();
-  const movieSeenImdb = new Set();
-  const movieSeenTitleYear = new Set();
-  const movieSeenIds = new Set();
-  const movies = [];
+  const { animeImdbSet, animeTmdbSet, animeTitleSet } = animeGuards;
 
+  // Collect all seed IMDb IDs so we can verify real IMDb titleType while streaming title.basics
+  const seedImdbLookup = new Set();
   for (const m of seedMovies) {
-    const tmdb = Number(m.tmdbId) || 0;
-    const imdb = String(m.imdbId || '').trim();
-    const tKey = normTitle(m.title);
-    const tyKey = `${tKey}:${m.releaseYear || ''}`;
-    if (!tKey || !m.id || movieSeenIds.has(m.id)) continue;
-    if (tmdb && movieSeenTmdb.has(tmdb)) continue;
-    if (imdb && movieSeenImdb.has(imdb)) continue;
-    if (movieSeenTitleYear.has(tyKey)) continue;
-    movieSeenIds.add(m.id);
-    if (tmdb) movieSeenTmdb.add(tmdb);
-    if (imdb) movieSeenImdb.add(imdb);
-    movieSeenTitleYear.add(tyKey);
-    movies.push(m);
+    const im = String(m.imdbId || '').trim().toLowerCase();
+    if (im) seedImdbLookup.add(im);
   }
-
-  const tvSeenTmdb = new Set();
-  const tvSeenImdb = new Set();
-  const tvSeenTitleYear = new Set();
-  const tvSeenIds = new Set();
-  const tvShows = [];
-
   for (const s of seedTv) {
-    const tmdb = Number(s.tmdbId) || 0;
-    const imdb = String(s.imdbId || '').trim();
-    const tKey = normTitle(s.title);
-    const tyKey = `${tKey}:${s.releaseYear || ''}`;
-    if (!tKey || !s.id || tvSeenIds.has(s.id)) continue;
-    if (tmdb && tvSeenTmdb.has(tmdb)) continue;
-    if (imdb && tvSeenImdb.has(imdb)) continue;
-    if (tvSeenTitleYear.has(tyKey)) continue;
-    tvSeenIds.add(s.id);
-    if (tmdb) tvSeenTmdb.add(tmdb);
-    if (imdb) tvSeenImdb.add(imdb);
-    tvSeenTitleYear.add(tyKey);
-    tvShows.push(s);
+    const im = String(s.imdbId || '').trim().toLowerCase();
+    if (im) seedImdbLookup.add(im);
   }
-
-  console.log(
-    `Seed movies: ${movies.length}/${targetMovies}, Seed TV: ${tvShows.length}/${targetTv}`
-  );
-
-  if (movies.length >= targetMovies && tvShows.length >= targetTv) {
-    return {
-      movies: movies.slice(0, targetMovies),
-      tvShows: tvShows.slice(0, targetTv),
-    };
-  }
+  const seedImdbRealType = new Map();
 
   console.log('Streaming IMDb title.basics.tsv.gz...');
   const res = await fetch('https://datasets.imdbws.com/title.basics.tsv.gz', {
@@ -359,14 +409,18 @@ async function expandFromImdbBasics(
     scanned += 1;
     const cols = line.split('\t');
     if (cols.length < 9) continue;
-    const tconst = cols[0];
+    const tconst = cols[0].toLowerCase();
     const titleType = cols[1];
+    if (seedImdbLookup.has(tconst)) {
+      seedImdbRealType.set(tconst, titleType);
+    }
+
     const isMovieType = titleType === 'movie' || titleType === 'tvMovie';
     const isTvType = titleType === 'tvSeries' || titleType === 'tvMiniSeries';
     if (!isMovieType && !isTvType) continue;
     if (cols[4] !== '0') continue; // skip adult titles
 
-    const score = ratingsMap.get(tconst);
+    const score = ratingsMap.get(cols[0]);
     if (!score) continue;
 
     const yearRaw = cols[5];
@@ -383,9 +437,7 @@ async function expandFromImdbBasics(
         ? genresRaw.split(',').slice(0, 4)
         : ['Drama'];
 
-    // Skip Anime tagged Animation in TV if already anime? Keep all distinct TV series/movies per user request
     if (isMovieType) {
-      if (movieSeenImdb.has(tconst)) continue;
       movieCandidates.push({
         score,
         tconst,
@@ -396,7 +448,6 @@ async function expandFromImdbBasics(
         isMain: titleType === 'movie' ? 1 : 0,
       });
     } else {
-      if (tvSeenImdb.has(tconst)) continue;
       tvCandidates.push({
         score,
         tconst,
@@ -413,20 +464,86 @@ async function expandFromImdbBasics(
     `Scanned ${scanned} IMDb rows -> Movie candidates: ${movieCandidates.length}, TV candidates: ${tvCandidates.length}`
   );
 
+  // Global cross-category IMDb & TMDB sets pre-seeded with Anime claims
+  const globalSeenImdb = new Set(animeImdbSet);
+  const globalSeenTmdb = new Set(animeTmdbSet);
+
+  const movieSeenTitle = new Set();
+  const movieSeenIds = new Set();
+  const movies = [];
+
+  for (const m of seedMovies) {
+    const imdb = String(m.imdbId || '').trim().toLowerCase();
+    const tk = tmdbKey(m.tmdbMediaType || 'movie', m.tmdbId);
+    const tKey = normTitle(m.title);
+    if (!tKey || !m.id || movieSeenIds.has(m.id)) continue;
+    if (tk && globalSeenTmdb.has(tk)) continue;
+    if (imdb && globalSeenImdb.has(imdb)) continue;
+    if (movieSeenTitle.has(tKey)) continue;
+    if (animeTitleSet.has(tKey) && hasAnimGenre(m)) continue;
+
+    // Reject mis-mapped seed movies whose IMDb ID is actually a TV series/episode
+    if (imdb && seedImdbRealType.has(imdb)) {
+      const realType = seedImdbRealType.get(imdb);
+      if (realType === 'tvSeries' || realType === 'tvMiniSeries' || realType === 'tvEpisode') {
+        continue;
+      }
+    }
+
+    movieSeenIds.add(m.id);
+    if (tk) globalSeenTmdb.add(tk);
+    if (imdb) globalSeenImdb.add(imdb);
+    movieSeenTitle.add(tKey);
+    movies.push(imdb && imdb !== m.imdbId ? { ...m, imdbId: imdb } : m);
+  }
+
+  const tvSeenTitle = new Set();
+  const tvSeenIds = new Set();
+  const tvShows = [];
+
+  for (const s of seedTv) {
+    const imdb = String(s.imdbId || '').trim().toLowerCase();
+    const tk = tmdbKey(s.tmdbMediaType || 'tv', s.tmdbId);
+    const tKey = normTitle(s.title);
+    if (!tKey || !s.id || tvSeenIds.has(s.id)) continue;
+    if (tk && globalSeenTmdb.has(tk)) continue;
+    if (imdb && globalSeenImdb.has(imdb)) continue;
+    if (tvSeenTitle.has(tKey)) continue;
+    if (animeTitleSet.has(tKey) && hasAnimGenre(s)) continue;
+
+    // Reject mis-mapped seed TV shows whose IMDb ID is actually a movie/short
+    if (imdb && seedImdbRealType.has(imdb)) {
+      const realType = seedImdbRealType.get(imdb);
+      if (realType === 'movie' || realType === 'tvMovie' || realType === 'short') {
+        continue;
+      }
+    }
+
+    tvSeenIds.add(s.id);
+    if (tk) globalSeenTmdb.add(tk);
+    if (imdb) globalSeenImdb.add(imdb);
+    tvSeenTitle.add(tKey);
+    tvShows.push(imdb && imdb !== s.imdbId ? { ...s, imdbId: imdb } : s);
+  }
+
+  console.log(
+    `Validated seed movies: ${movies.length}/${targetMovies}, seed TV: ${tvShows.length}/${targetTv}`
+  );
+
   movieCandidates.sort((a, b) => (b.isMain - a.isMain) || (b.score - a.score));
   tvCandidates.sort((a, b) => (b.isMain - a.isMain) || (b.score - a.score));
 
   for (const c of movieCandidates) {
     if (movies.length >= targetMovies) break;
     const tKey = normTitle(c.title);
-    const tyKey = `${tKey}:${c.year}`;
-    if (!tKey || movieSeenImdb.has(c.tconst) || movieSeenTitleYear.has(tyKey)) continue;
+    if (!tKey || globalSeenImdb.has(c.tconst) || movieSeenTitle.has(tKey)) continue;
+    if (animeTitleSet.has(tKey) && c.genres.some((g) => /anim/i.test(g))) continue;
     const id = `u_im_${c.tconst}`;
     if (movieSeenIds.has(id)) continue;
 
     movieSeenIds.add(id);
-    movieSeenImdb.add(c.tconst);
-    movieSeenTitleYear.add(tyKey);
+    globalSeenImdb.add(c.tconst);
+    movieSeenTitle.add(tKey);
 
     movies.push({
       id,
@@ -447,14 +564,14 @@ async function expandFromImdbBasics(
   for (const c of tvCandidates) {
     if (tvShows.length >= targetTv) break;
     const tKey = normTitle(c.title);
-    const tyKey = `${tKey}:${c.year}`;
-    if (!tKey || tvSeenImdb.has(c.tconst) || tvSeenTitleYear.has(tyKey)) continue;
+    if (!tKey || globalSeenImdb.has(c.tconst) || tvSeenTitle.has(tKey)) continue;
+    if (animeTitleSet.has(tKey) && c.genres.some((g) => /anim/i.test(g))) continue;
     const id = `u_im_tv_${c.tconst}`;
-    if (tvSeenIds.has(id)) continue;
+    if (tvSeenIds.has(id) || movieSeenIds.has(id)) continue;
 
     tvSeenIds.add(id);
-    tvSeenImdb.add(c.tconst);
-    tvSeenTitleYear.add(tyKey);
+    globalSeenImdb.add(c.tconst);
+    tvSeenTitle.add(tKey);
 
     tvShows.push({
       id,
@@ -498,12 +615,17 @@ async function main() {
     fetchImdbRatingsMap(),
   ]);
 
-  const [anime, expanded] = await Promise.all([
-    expandAnimeFast(seedAnime, fribb),
-    expandFromImdbBasics(ratingsMap, seedMovies, seedTv, TARGET_MOVIES, TARGET_TV),
-  ]);
+  const animeResult = await expandAnimeFast(seedAnime, fribb);
+  const { anime, animeImdbSet, animeTmdbSet, animeTitleSet } = animeResult;
 
-  const { movies, tvShows } = expanded;
+  const { movies, tvShows } = await expandFromImdbBasics(
+    ratingsMap,
+    seedMovies,
+    seedTv,
+    { animeImdbSet, animeTmdbSet, animeTitleSet },
+    TARGET_MOVIES,
+    TARGET_TV
+  );
 
   // Global unique-ID guarantee across all categories
   const globalIds = new Set();
