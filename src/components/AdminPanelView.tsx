@@ -75,6 +75,8 @@ interface AdminPanelViewProps {
   homepageConfig: HomepageConfig;
   aiConfig: NvidiaAiConfig;
   omdbConfig?: OmdbApiConfig;
+  expectedCounts?: Record<MediaCategory | 'videos', number>;
+  fullCatalogLoaded?: boolean;
   onBack: () => void;
   onRefreshData: () => Promise<void>;
   initialSection?: string;
@@ -148,6 +150,8 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
   homepageConfig,
   aiConfig: _aiConfig,
   omdbConfig: _omdbConfig,
+  expectedCounts,
+  fullCatalogLoaded = false,
   onBack,
   onRefreshData: onParentRefreshData,
   initialSection,
@@ -338,15 +342,25 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
       totalViews += item.viewCount || 0;
       if (item.featured) featuredCount += 1;
     }
+    const effectiveLoaded = fullCatalogLoaded || Boolean(fullCatalog);
+    if (!effectiveLoaded && expectedCounts) {
+      for (const cat of ALL_CATEGORIES) {
+        byCategory[cat] = Math.max(byCategory[cat], expectedCounts[cat] || 0);
+      }
+    }
+    const totalItems =
+      !effectiveLoaded && expectedCounts
+        ? ALL_CATEGORIES.reduce((sum, c) => sum + byCategory[c], 0)
+        : catalog.length;
     return {
-      totalItems: catalog.length,
+      totalItems,
       byCategory,
       totalViews,
       featuredCount,
       totalUsers: usersList.length,
       totalSources: externalSources.length,
     };
-  }, [catalog, usersList.length, externalSources.length]);
+  }, [catalog, expectedCounts, fullCatalogLoaded, fullCatalog, usersList.length, externalSources.length]);
 
   const catMediaTypeOptions = useMemo(
     () => [

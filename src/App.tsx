@@ -49,10 +49,12 @@ import {
 } from './services/premiumService';
 import { categoryPluralLabel, formatCompactNumber, matchesTopPill } from './lib/validators';
 import {
+  fetchCatalogStatsAsync,
   getBundledCatalogItems,
   loadFullCatalogAsync,
   mergeCatalogWithFirestore,
   normalizeMediaTitleKey,
+  type CatalogStatsSnapshot,
 } from './services/universalSeed';
 import type {
   ActiveTab,
@@ -170,6 +172,8 @@ export default function App() {
   const [loadingCatalog, setLoadingCatalog] = useState(true);
   const [catalogError, setCatalogError] = useState<string | null>(null);
   const [catalog, setCatalog] = useState<MediaItem[]>([]);
+  const [catalogStats, setCatalogStats] = useState<CatalogStatsSnapshot | null>(null);
+  const [fullCatalogLoaded, setFullCatalogLoaded] = useState(false);
   const [categories, setCategories] = useState<CategoryItem[]>([]);
   const [externalSources, setExternalSources] = useState<ExternalSource[]>([]);
   const [homepageConfig, setHomepageConfig] = useState<HomepageConfig>({
@@ -214,8 +218,16 @@ export default function App() {
   const [audioIndex, setAudioIndex] = useState(0);
   const [audioStartSeconds, setAudioStartSeconds] = useState(0);
 
-  // Credits & Aggregator Notice Popup
-  const [showCreditsPopup, setShowCreditsPopup] = useState(true);
+  // Credits & Aggregator Notice Popup (auto-shown only on first visit)
+  const CREDITS_POPUP_SEEN_KEY = 'ait_credits_popup_seen_v1';
+  const [showCreditsPopup, setShowCreditsPopup] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return true;
+    try {
+      return window.localStorage.getItem(CREDITS_POPUP_SEEN_KEY) !== '1';
+    } catch {
+      return true;
+    }
+  });
 
   const isAdmin = isVerifiedAdminEmail(user);
 
@@ -344,14 +356,22 @@ export default function App() {
     setLoadingCatalog(true);
     setCatalogError(null);
     const bundled = getBundledCatalogItems();
+    const statsPromise = fetchCatalogStatsAsync(force)
+      .then((stats) => {
+        if (stats) setCatalogStats(stats);
+        return stats;
+      })
+      .catch(() => null);
+
     try {
-      const [mediaList, cats, hpConfig] = await Promise.all([
+      const [mediaList, cats, hpConfig, stats] = await Promise.all([
         fetchAllMedia(6000, force).catch(() => [] as MediaItem[]),
         fetchCategories().catch(() => [] as CategoryItem[]),
         fetchHomepageConfig().catch(() => ({
           featuredIds: [],
           enabledSections: DEFAULT_HOMEPAGE_SECTIONS,
         })),
+        statsPromise,
       ]);
       setCatalog(mergeCatalogWithFirestore(bundled, mediaList));
       setCategories(cats);
@@ -364,10 +384,11 @@ export default function App() {
       }
       setLoadingCatalog(false);
 
-      // Hydrate remaining items (up to 30,000 total) in the background after initial paint
-      void loadFullCatalogAsync().then((fullList) => {
+      // Hydrate full catalog (compressed transfer + Cache API local reuse) after initial paint
+      void loadFullCatalogAsync(stats?.catalogUrl, stats?.mtimeMs).then((fullList) => {
         if (fullList.length > bundled.length) {
           setCatalog(mergeCatalogWithFirestore(fullList, mediaList));
+          setFullCatalogLoaded(true);
         }
       });
     } catch (err) {
@@ -865,6 +886,26 @@ export default function App() {
     return counts;
   }, [combinedCatalog]);
 
+  // Reflect true live catalog counts dynamically from /api/catalog/stats while hydrating full catalog
+  const displayCategoryCounts = useMemo(() => {
+    if (fullCatalogLoaded || !catalogStats) return categoryCounts;
+    const movie = Math.max(categoryCounts.movie, catalogStats.counts.movie || 0);
+    const tv_show = Math.max(categoryCounts.tv_show, catalogStats.counts.tv_show || 0);
+    const anime = Math.max(categoryCounts.anime, catalogStats.counts.anime || 0);
+    const music = Math.max(categoryCounts.music, catalogStats.counts.music || 0);
+    const course = Math.max(categoryCounts.course, catalogStats.counts.course || 0);
+    const pdf = Math.max(categoryCounts.pdf, catalogStats.counts.pdf || 0);
+    return {
+      videos: movie + tv_show + anime,
+      movie,
+      tv_show,
+      anime,
+      music,
+      course,
+      pdf,
+    };
+  }, [categoryCounts, catalogStats, fullCatalogLoaded]);
+
   const activeTab: ActiveTab | null = view.name === 'tab' ? view.tab : null;
 
   const renderMainContent = () => {
@@ -888,6 +929,8 @@ export default function App() {
           homepageConfig={homepageConfig}
           aiConfig={NVIDIA_AI_CONFIG}
           omdbConfig={OMDB_API_CONFIG}
+          expectedCounts={displayCategoryCounts}
+          fullCatalogLoaded={fullCatalogLoaded}
           initialSection={view.subSection}
           onBack={navigateBack}
           onRefreshData={() => loadCatalogData(true)}
@@ -903,6 +946,8 @@ export default function App() {
           catalog={combinedCatalog}
           categories={categories}
           libraryMap={libraryMap}
+          totalCount={displayCategoryCounts[view.category]}
+          expectedCounts={displayCategoryCounts}
           onBack={navigateBack}
           onSelectMedia={(id) => navigateTo({ name: 'detail', mediaId: id })}
           onToggleBookmark={handleToggleBookmark}
@@ -1048,8 +1093,8 @@ export default function App() {
                 <div className="text-neutral-300">{c.icon}</div>
                 <div className="mt-4">
                   <div className="text-sm font-medium text-white">{c.label}</div>
-                  <div className="text-xs text-neutral-500 font-mono-tabular" title={categoryCounts[c.key].toLocaleString()}>
-                    {formatCompactNumber(categoryCounts[c.key])} {categoryCounts[c.key] === 1 ? 'item' : 'items'}
+                  <div className="text-xs text-neutral-500 font-mono-tabular" title={displayCategoryCounts[c.key].toLocaleString()}>
+                    {formatCompactNumber(displayCategoryCounts[c.key])} {displayCategoryCounts[c.key] === 1 ? 'item' : 'items'}
                   </div>
                 </div>
               </button>
@@ -1223,25 +1268,25 @@ export default function App() {
       {
         key: 'videos',
         title: 'Videos',
-        count: categoryCounts.videos,
+        count: displayCategoryCounts.videos,
         icon: <Film className="w-5 h-5" strokeWidth={1.5} />,
       },
       {
         key: 'music',
         title: 'Music',
-        count: categoryCounts.music,
+        count: displayCategoryCounts.music,
         icon: <Music className="w-5 h-5" strokeWidth={1.5} />,
       },
       {
         key: 'pdf',
         title: 'Reading',
-        count: categoryCounts.pdf,
+        count: displayCategoryCounts.pdf,
         icon: <BookOpen className="w-5 h-5" strokeWidth={1.5} />,
       },
       {
         key: 'course',
         title: 'Learning',
-        count: categoryCounts.course,
+        count: displayCategoryCounts.course,
         icon: <GraduationCap className="w-5 h-5" strokeWidth={1.5} />,
       },
     ];
@@ -1773,7 +1818,14 @@ export default function App() {
         <AggregatorWelcomePopup
           isOpen={showCreditsPopup}
           onOpen={() => setShowCreditsPopup(true)}
-          onClose={() => setShowCreditsPopup(false)}
+          onClose={() => {
+            setShowCreditsPopup(false);
+            try {
+              window.localStorage.setItem(CREDITS_POPUP_SEEN_KEY, '1');
+            } catch {
+              // ignore storage quota errors
+            }
+          }}
         />
 
         <RadioactiveEventOverlay active={isRadioactiveEvent} />

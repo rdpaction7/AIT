@@ -651,6 +651,32 @@ async function main() {
     `Saved ${FULL_PATH} (${(fs.statSync(FULL_PATH).size / 1024 / 1024).toFixed(2)} MB)`
   );
 
+  const gzPath = `${FULL_PATH}.gz`;
+  fs.writeFileSync(gzPath, zlib.gzipSync(Buffer.from(JSON.stringify(dedupAll), 'utf8'), { level: 9 }));
+  console.log(
+    `Saved ${gzPath} (${(fs.statSync(gzPath).size / 1024 / 1024).toFixed(2)} MB)`
+  );
+
+  const statsSnapshot = {
+    total: dedupAll.length,
+    counts: {
+      videos: movies.length + tvShows.length + anime.length,
+      movie: movies.length,
+      tv_show: tvShows.length,
+      anime: anime.length,
+      music: 0,
+      course: 0,
+      pdf: 0,
+    },
+    catalogUrl: `/data/${path.basename(FULL_PATH)}`,
+    mtimeMs: Math.floor(fs.statSync(FULL_PATH).mtimeMs),
+  };
+  fs.writeFileSync(
+    path.resolve(PUBLIC_DIR, 'catalog-stats.json'),
+    JSON.stringify(statsSnapshot),
+    'utf8'
+  );
+
   const core3000 = [
     ...movies.slice(0, 1500),
     ...tvShows.slice(0, 750),

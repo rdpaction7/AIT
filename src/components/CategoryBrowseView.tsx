@@ -14,6 +14,7 @@ interface CategoryBrowseViewProps {
   categories: CategoryItem[];
   libraryMap: Record<string, UserLibraryEntry>;
   totalCount?: number;
+  expectedCounts?: Record<MediaCategory | 'videos', number>;
   onBack: () => void;
   onSelectMedia: (mediaId: string, candidate?: MediaItem) => void;
   onToggleBookmark?: (item: MediaItem) => void;
@@ -29,6 +30,7 @@ export const CategoryBrowseView: React.FC<CategoryBrowseViewProps> = ({
   categories,
   libraryMap,
   totalCount,
+  expectedCounts,
   onBack,
   onSelectMedia,
   onToggleBookmark,
@@ -284,10 +286,15 @@ export const CategoryBrowseView: React.FC<CategoryBrowseViewProps> = ({
     });
   }, [baseItems, searchTerm, selectedGenre, sortBy]);
 
-  const isFiltered = Boolean(searchTerm.trim() || selectedGenre !== 'all' || (category === 'videos' && videoSubFilter !== 'all'));
+  const hasTextOrGenreFilter = Boolean(searchTerm.trim() || selectedGenre !== 'all');
+  const activeExpectedCount =
+    !hasTextOrGenreFilter
+      ? expectedCounts?.[effectiveQueryCategory] ??
+        (category === 'videos' && videoSubFilter === 'all' ? totalCount : totalCount && category !== 'videos' ? totalCount : undefined)
+      : undefined;
   const displayCount =
-    !isFiltered && typeof totalCount === 'number' && totalCount > filteredItems.length
-      ? totalCount
+    typeof activeExpectedCount === 'number' && activeExpectedCount > filteredItems.length
+      ? activeExpectedCount
       : filteredItems.length;
 
   const canLoadMoreLocal = filteredItems.length > visibleCount;

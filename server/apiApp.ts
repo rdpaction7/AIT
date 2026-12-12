@@ -5,6 +5,7 @@ import fs from 'fs';
 import path from 'path';
 import { Readable } from 'stream';
 import { fileURLToPath } from 'url';
+import zlib from 'zlib';
 import type { MediaCategory } from '../src/types.ts';
 import { premiumManager } from './premiumManager.ts';
 import {
@@ -1519,17 +1520,46 @@ export function createApiApp(): express.Application {
     }
   });
 
-  // --- 120,000-Item Multi-Category Catalog Index (Movies, TV Series, Anime) ---
+  // --- Dynamic Multi-Category Catalog Index (Movies, TV Series, Anime, etc.) ---
   function resolveCatalogJsonPath(): string {
+    const dirs = [
+      path.resolve(ROOT_DIR, 'public', 'data'),
+      path.resolve(process.cwd(), 'public', 'data'),
+      path.resolve(ROOT_DIR, 'dist', 'data'),
+      path.resolve(process.cwd(), 'dist', 'data'),
+    ];
+    let bestDynamicPath = '';
+    let bestDynamicCount = -1;
+    let bestIsUncompressed = false;
+    for (const dir of dirs) {
+      try {
+        if (!fs.existsSync(dir)) continue;
+        const files = fs.readdirSync(dir);
+        for (const f of files) {
+          const m = /^catalog(\d+)\.json(\.gz)?$/i.exec(f);
+          if (!m) continue;
+          const num = parseInt(m[1], 10) || 0;
+          const isRaw = !m[2];
+          const full = path.join(dir, f);
+          if (num > bestDynamicCount || (num === bestDynamicCount && isRaw && !bestIsUncompressed)) {
+            bestDynamicCount = num;
+            bestDynamicPath = full;
+            bestIsUncompressed = isRaw;
+          }
+        }
+      } catch {
+        // ignore unreadable dir
+      }
+    }
+    if (bestDynamicPath) return bestDynamicPath;
+
     const candidates = [
       path.resolve(ROOT_DIR, 'public', 'data', 'catalog120000.json'),
+      path.resolve(ROOT_DIR, 'public', 'data', 'catalog120000.json.gz'),
       path.resolve(process.cwd(), 'public', 'data', 'catalog120000.json'),
+      path.resolve(process.cwd(), 'public', 'data', 'catalog120000.json.gz'),
       path.resolve(ROOT_DIR, 'dist', 'data', 'catalog120000.json'),
-      path.resolve(process.cwd(), 'dist', 'data', 'catalog120000.json'),
-      path.resolve(ROOT_DIR, 'public', 'data', 'catalog50000.json'),
-      path.resolve(process.cwd(), 'public', 'data', 'catalog50000.json'),
-      path.resolve(ROOT_DIR, 'public', 'data', 'catalog30000.json'),
-      path.resolve(process.cwd(), 'public', 'data', 'catalog30000.json'),
+      path.resolve(ROOT_DIR, 'dist', 'data', 'catalog120000.json.gz'),
       path.resolve(ROOT_DIR, 'src', 'data', 'popularCatalog5000.json'),
       path.resolve(process.cwd(), 'src', 'data', 'popularCatalog5000.json'),
     ];
@@ -1539,7 +1569,7 @@ export function createApiApp(): express.Application {
     return candidates[0];
   }
 
-  const CATALOG_JSON_PATH = resolveCatalogJsonPath();
+  let currentCatalogJsonPath = resolveCatalogJsonPath();
   let lastLoadedCatalogMtimeMs = 0;
   let lastCatalogMtimeCheckMs = 0;
 
@@ -1567,17 +1597,40 @@ export function createApiApp(): express.Application {
   }
 
   let catalogSearchIndex: CatalogSearchCard[] = [];
+  let catalogCategoryCounts: Record<MediaCategory | 'videos', number> = {
+    videos: 0,
+    movie: 0,
+    tv_show: 0,
+    anime: 0,
+    music: 0,
+    course: 0,
+    pdf: 0,
+  };
   const catalogById = new Map<string, CatalogSearchCard>();
   const catalogByTmdb = new Map<string, CatalogSearchCard>();
+
+  function readCatalogListFromPath(filePath: string): Array<Record<string, unknown>> {
+    const rawBuf = fs.readFileSync(filePath);
+    const jsonText = filePath.toLowerCase().endsWith('.gz')
+      ? zlib.gunzipSync(rawBuf).toString('utf8')
+      : rawBuf.toString('utf8');
+    const parsed = JSON.parse(jsonText);
+    return Array.isArray(parsed) ? parsed : [];
+  }
 
   function refreshCatalogIndexFromDisk(force = false) {
     const now = Date.now();
     if (!force && now - lastCatalogMtimeCheckMs < 30000) return;
     lastCatalogMtimeCheckMs = now;
     try {
-      const stat = fs.statSync(CATALOG_JSON_PATH);
+      const resolved = resolveCatalogJsonPath();
+      if (resolved !== currentCatalogJsonPath) {
+        currentCatalogJsonPath = resolved;
+        lastLoadedCatalogMtimeMs = 0;
+      }
+      const stat = fs.statSync(currentCatalogJsonPath);
       if (!force && stat.mtimeMs <= lastLoadedCatalogMtimeMs) return;
-      const list = JSON.parse(fs.readFileSync(CATALOG_JSON_PATH, 'utf8')) as Array<{
+      const list = readCatalogListFromPath(currentCatalogJsonPath) as Array<{
         id?: string;
         tmdbId?: number;
         tmdbMediaType?: 'movie' | 'tv';
@@ -1597,9 +1650,24 @@ export function createApiApp(): express.Application {
         const nextIndex: CatalogSearchCard[] = [];
         const nextById = new Map<string, CatalogSearchCard>();
         const nextByTmdb = new Map<string, CatalogSearchCard>();
+        const nextCounts: Record<MediaCategory | 'videos', number> = {
+          videos: 0,
+          movie: 0,
+          tv_show: 0,
+          anime: 0,
+          music: 0,
+          course: 0,
+          pdf: 0,
+        };
         for (const item of list) {
           const cat: MediaCategory =
-            item?.category === 'tv_show' || item?.category === 'anime' ? item.category : 'movie';
+            item?.category === 'tv_show' ||
+            item?.category === 'anime' ||
+            item?.category === 'music' ||
+            item?.category === 'course' ||
+            item?.category === 'pdf'
+              ? item.category
+              : 'movie';
           const mType: 'movie' | 'tv' =
             item?.tmdbMediaType === 'tv' || cat === 'tv_show' ? 'tv' : 'movie';
           const tmdbNum = Number(item?.tmdbId) || 0;
@@ -1635,6 +1703,10 @@ export function createApiApp(): express.Application {
             createdBy: '',
           };
           nextIndex.push(card);
+          nextCounts[cat] = (nextCounts[cat] || 0) + 1;
+          if (cat === 'movie' || cat === 'tv_show' || cat === 'anime') {
+            nextCounts.videos += 1;
+          }
           nextById.set(itemId, card);
           if (tmdbNum) {
             nextByTmdb.set(`${mType}:${tmdbNum}`, card);
@@ -1642,6 +1714,7 @@ export function createApiApp(): express.Application {
           }
         }
         catalogSearchIndex = nextIndex;
+        catalogCategoryCounts = nextCounts;
         catalogById.clear();
         for (const [k, v] of nextById) catalogById.set(k, v);
         catalogByTmdb.clear();
@@ -1653,6 +1726,109 @@ export function createApiApp(): express.Application {
     }
   }
   refreshCatalogIndexFromDisk(true);
+
+  const gzipDataCache = new Map<
+    string,
+    { mtimeMs: number; gzipped: Buffer }
+  >();
+
+  app.get('/api/catalog/stats', (_req, res) => {
+    refreshCatalogIndexFromDisk(false);
+    const filename = path.basename(currentCatalogJsonPath).replace(/\.gz$/i, '');
+    const catalogUrl = filename.startsWith('catalog') ? `/data/${filename}` : '/data/catalog120000.json';
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      total: catalogSearchIndex.length,
+      counts: catalogCategoryCounts,
+      catalogUrl,
+      mtimeMs: lastLoadedCatalogMtimeMs,
+    });
+  });
+
+  // Serve compressed /data/*.json responses to slash mobile transfer sizes (~40MB -> ~4.7MB)
+  app.get('/data/:filename', (req, res, next) => {
+    const filename = String(req.params.filename || '');
+    if (!/^[a-zA-Z0-9_.-]+\.json$/i.test(filename)) {
+      next();
+      return;
+    }
+    const candidateDirs = [
+      path.resolve(ROOT_DIR, 'public', 'data'),
+      path.resolve(process.cwd(), 'public', 'data'),
+      path.resolve(ROOT_DIR, 'dist', 'data'),
+      path.resolve(process.cwd(), 'dist', 'data'),
+    ];
+    let rawPath = '';
+    let gzPath = '';
+    for (const dir of candidateDirs) {
+      const candidate = path.join(dir, filename);
+      const candidateGz = `${candidate}.gz`;
+      if (!rawPath && fs.existsSync(candidate)) rawPath = candidate;
+      if (!gzPath && fs.existsSync(candidateGz)) gzPath = candidateGz;
+    }
+    if (!rawPath && !gzPath) {
+      next();
+      return;
+    }
+
+    const acceptEncoding = String(req.headers['accept-encoding'] || '').toLowerCase();
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Vary', 'Accept-Encoding');
+    res.setHeader('Cache-Control', 'public, max-age=300');
+
+    if (acceptEncoding.includes('gzip')) {
+      if (gzPath) {
+        res.setHeader('Content-Encoding', 'gzip');
+        res.sendFile(gzPath);
+        return;
+      }
+      const stat = fs.statSync(rawPath);
+      const cached = gzipDataCache.get(rawPath);
+      if (cached && cached.mtimeMs === stat.mtimeMs) {
+        res.setHeader('Content-Encoding', 'gzip');
+        res.send(cached.gzipped);
+        return;
+      }
+      fs.readFile(rawPath, (readErr, rawBuf) => {
+        if (readErr) {
+          next();
+          return;
+        }
+        zlib.gzip(rawBuf, { level: 6 }, (gzErr, gzBuf) => {
+          if (gzErr) {
+            res.send(rawBuf);
+            return;
+          }
+          gzipDataCache.set(rawPath, {
+            mtimeMs: stat.mtimeMs,
+            gzipped: gzBuf,
+          });
+          res.setHeader('Content-Encoding', 'gzip');
+          res.send(gzBuf);
+        });
+      });
+      return;
+    }
+
+    if (rawPath) {
+      res.sendFile(rawPath);
+      return;
+    }
+    // Client didn't advertise gzip and only .gz exists on disk
+    fs.readFile(gzPath, (readErr, gzBuf) => {
+      if (readErr) {
+        next();
+        return;
+      }
+      zlib.gunzip(gzBuf, (unErr, rawBuf) => {
+        if (unErr) {
+          next();
+          return;
+        }
+        res.send(rawBuf);
+      });
+    });
+  });
 
   app.get('/api/catalog/search', (req, res) => {
     refreshCatalogIndexFromDisk(false);

@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Check, Globe, Layers, X } from 'lucide-react';
 
 interface AggregatorWelcomePopupProps {
@@ -172,12 +172,21 @@ const PunjabiHatSvg: React.FC<{ className?: string }> = ({ className = '' }) => 
   </svg>
 );
 
+const CREDITS_POPUP_SEEN_KEY = 'ait_credits_popup_seen_v1';
+
 export const AggregatorWelcomePopup: React.FC<AggregatorWelcomePopupProps> = ({
   isOpen: controlledOpen,
-  onOpen,
+  onOpen: _onOpen,
   onClose,
 }) => {
-  const [internalOpen, setInternalOpen] = useState(true);
+  const [internalOpen, setInternalOpen] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return true;
+    try {
+      return window.localStorage.getItem(CREDITS_POPUP_SEEN_KEY) !== '1';
+    } catch {
+      return true;
+    }
+  });
   const isOpen = controlledOpen !== undefined ? controlledOpen : internalOpen;
 
   const [ownerTypedCount, setOwnerTypedCount] = useState(0);
@@ -186,45 +195,19 @@ export const AggregatorWelcomePopup: React.FC<AggregatorWelcomePopupProps> = ({
   const [acceptedTerms, setAcceptedTerms] = useState(false);
   const [legalPreview, setLegalPreview] = useState<'privacy' | 'terms' | null>(null);
   const [glitchText, setGlitchText] = useState(OWNER_TEXT);
-  const wasHiddenRef = useRef(false);
 
   const canEnter = secondsLeft === 0 && acceptedTerms;
 
-  const openPopup = () => {
-    setInternalOpen(true);
-    onOpen?.();
-  };
-
   const handleDismiss = () => {
     if (!canEnter) return;
+    try {
+      window.localStorage.setItem(CREDITS_POPUP_SEEN_KEY, '1');
+    } catch {
+      // ignore storage quota errors
+    }
     setInternalOpen(false);
     onClose?.();
   };
-
-  // Re-open automatically every time the user opens or returns to the site
-  useEffect(() => {
-    const onPageShow = (event: PageTransitionEvent) => {
-      if (event.persisted) {
-        openPopup();
-      }
-    };
-
-    const onVisibilityChange = () => {
-      if (document.visibilityState === 'hidden') {
-        wasHiddenRef.current = true;
-      } else if (document.visibilityState === 'visible' && wasHiddenRef.current) {
-        wasHiddenRef.current = false;
-        openPopup();
-      }
-    };
-
-    window.addEventListener('pageshow', onPageShow);
-    document.addEventListener('visibilitychange', onVisibilityChange);
-    return () => {
-      window.removeEventListener('pageshow', onPageShow);
-      document.removeEventListener('visibilitychange', onVisibilityChange);
-    };
-  }, []);
 
   // Reset & run 3.4s typewriter for both names + 15s Enter Site countdown + reset acceptance whenever popup opens
   useEffect(() => {
