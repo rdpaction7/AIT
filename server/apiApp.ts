@@ -971,7 +971,7 @@ export function createApiApp(): express.Application {
   app.get('/api/health', (_req, res) => {
     res.json({
       status: 'ok',
-      service: 'ait-media-platform',
+      service: 'luffi-media-platform',
       runtime: IS_SERVERLESS ? 'serverless' : 'server',
     });
   });
@@ -1201,7 +1201,7 @@ export function createApiApp(): express.Application {
   });
 
   // ==========================================
-  // --- AIT Premium & Rewarded Ad Endpoints ---
+  // --- Luffi Premium & Rewarded Ad Endpoints ---
   // ==========================================
 
   app.get('/api/premium/tiers', async (req, res) => {
@@ -1934,7 +1934,7 @@ export function createApiApp(): express.Application {
       res.status(403).json({
         status: 'error',
         errorCode: 'SESSION_UNAUTHORIZED',
-        error: 'Sign in required inside the AIT player to stream.',
+        error: 'Sign in required inside the Luffi player to stream.',
       });
       return { ok: false };
     }
@@ -2112,7 +2112,7 @@ export function createApiApp(): express.Application {
         res.status(403).json({
           status: 'error',
           error: 'PREMIUM_REQUIRED',
-          message: access.reason || 'This title requires an active AIT Premium tier pass.',
+          message: access.reason || 'This title requires an active Luffi Premium tier pass.',
           requiredTier: access.requiredTier,
         });
         return;

@@ -1,4 +1,4 @@
-# AIT - Alive Internet Theory
+# Luffi
 
 ## Universal Movie URL Generator Prompt
 

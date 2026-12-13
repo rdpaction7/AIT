@@ -357,7 +357,7 @@ export const AggregatorWelcomePopup: React.FC<AggregatorWelcomePopupProps> = ({
           <div className="space-y-1.5 pr-7">
             <div className="flex items-center gap-1.5 text-[11px] text-neutral-400">
               <Globe className="w-3 h-3 text-neutral-300 shrink-0" />
-              <span>AIT Stream Aggregator</span>
+              <span>Luffi Stream Aggregator</span>
             </div>
 
             <h2
@@ -454,11 +454,11 @@ export const AggregatorWelcomePopup: React.FC<AggregatorWelcomePopupProps> = ({
               </div>
               {legalPreview === 'privacy' ? (
                 <p>
-                  AIT only stores your optional account preferences, watchlist, and playback progress. External stream links are fetched directly from third-party hosts subject to their own privacy policies.
+                  Luffi only stores your optional account preferences, watchlist, and playback progress. External stream links are fetched directly from third-party hosts subject to their own privacy policies.
                 </p>
               ) : (
                 <p>
-                  AIT acts strictly as a search index and stream aggregator without hosting or uploading any media files. By continuing, you acknowledge all content originates from external providers.
+                  Luffi acts strictly as a search index and stream aggregator without hosting or uploading any media files. By continuing, you acknowledge all content originates from external providers.
                 </p>
               )}
             </div>

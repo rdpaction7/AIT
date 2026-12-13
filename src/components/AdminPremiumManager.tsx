@@ -830,7 +830,7 @@ export const AdminPremiumManager: React.FC<AdminPremiumManagerProps> = ({ catalo
                             {item.description || 'No description'}
                           </p>
                           <div className="flex items-center gap-2 text-[11px] text-neutral-500">
-                            <span>{item.authorOrCreator || 'AIT'}</span>
+                            <span>{item.authorOrCreator || 'Luffi'}</span>
                             {item.releaseYear && <span>• {item.releaseYear}</span>}
                           </div>
                         </div>
@@ -1269,7 +1269,7 @@ export const AdminPremiumManager: React.FC<AdminPremiumManagerProps> = ({ catalo
                     type="text"
                     value={editingTier.name || ''}
                     onChange={(e) => setEditingTier({ ...editingTier, name: e.target.value })}
-                    placeholder="e.g. AIT Gold Pass"
+                    placeholder="e.g. Luffi Gold Pass"
                     className="w-full h-10 px-3 bg-neutral-900 border border-neutral-800 rounded-xl text-white focus:outline-none"
                   />
                 </div>

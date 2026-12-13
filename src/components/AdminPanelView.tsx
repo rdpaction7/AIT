@@ -958,7 +958,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
           [
             ['overview', 'Overview'],
             ['content', 'Content'],
-            ['premium', 'AIT Premium'],
+            ['premium', 'Luffi Premium'],
             ['categories', 'Categories'],
             ['homepage', 'Homepage'],
             ['sources', 'Sources'],
@@ -2147,7 +2147,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
         </div>
       )}
 
-      {/* AIT PREMIUM MANAGER */}
+      {/* LUFFI PREMIUM MANAGER */}
       {section === 'premium' && <AdminPremiumManager catalog={catalog} />}
 
       {/* Floating Save Feedback Toast */}

@@ -17,11 +17,11 @@ const IS_SERVERLESS = Boolean(
   process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME || process.env.NOW_REGION
 );
 const DATA_DIR = IS_SERVERLESS
-  ? path.join(os.tmpdir(), 'ait-data')
+  ? path.join(os.tmpdir(), 'luffi-data')
   : path.resolve(__dirname, '..', 'data');
 const STORE_FILE = path.join(DATA_DIR, 'premium_data.json');
 
-const AD_SESSION_SECRET = process.env.AD_SESSION_SECRET || 'ait-super-secure-ad-hmac-2026';
+const AD_SESSION_SECRET = process.env.AD_SESSION_SECRET || 'luffi-super-secure-ad-hmac-2026';
 
 interface AdSessionRecord {
   sessionId: string;
@@ -47,7 +47,7 @@ interface PremiumStoreData {
 const DEFAULT_SETTINGS: PremiumGlobalSettings = {
   resetHourUtc: 0,
   adProviderEnabled: true,
-  adProviderName: 'AIT Verified Ad Network',
+  adProviderName: 'Luffi Verified Ad Network',
   adDurationSeconds: 15,
   freeTierDailyShowLimit: 3,
   freeTierMaxProfiles: 1,
@@ -57,7 +57,7 @@ const DEFAULT_SETTINGS: PremiumGlobalSettings = {
 const DEFAULT_TIERS: Record<string, PremiumTier> = {
   tier_gold: {
     id: 'tier_gold',
-    name: 'AIT Gold Pass',
+    name: 'Luffi Gold Pass',
     description: 'Unlock full catalog access, HD streams, and up to 3 device profiles for 24 hours by watching 3 verified ads.',
     badge: 'GOLD',
     color: '#EAB308',
@@ -79,7 +79,7 @@ const DEFAULT_TIERS: Record<string, PremiumTier> = {
   },
   tier_vip: {
     id: 'tier_vip',
-    name: 'AIT VIP Pass',
+    name: 'Luffi VIP Pass',
     description: 'Unlimited viewing across movies, series, and masterclasses with 6 family profiles for 3 days.',
     badge: 'VIP',
     color: '#A855F7',
@@ -469,7 +469,7 @@ class PremiumManager {
     const nonce = crypto.randomBytes(16).toString('hex');
     const createdAt = Date.now();
     const durationSeconds = this.data.settings.adDurationSeconds || 15;
-    const provider = this.data.settings.adProviderName || 'AIT Ad Network';
+    const provider = this.data.settings.adProviderName || 'Luffi Ad Network';
 
     // Store session record
     const record: AdSessionRecord = {

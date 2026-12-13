@@ -1425,7 +1425,7 @@ export default function App() {
         ) : combinedCatalog.length === 0 ? (
           <div className="border border-neutral-800 rounded-2xl p-8 text-center space-y-4">
             <h2 className="text-base font-medium text-white">
-              {isAdmin ? 'Your AIT catalog is empty' : 'Catalog is empty'}
+              {isAdmin ? 'Your Luffi catalog is empty' : 'Catalog is empty'}
             </h2>
             <p className="text-sm text-neutral-400 max-w-md mx-auto">
               {isAdmin
@@ -1558,7 +1558,7 @@ export default function App() {
             onClick={() => switchTab('home')}
             className="text-left px-3 mb-8 focus-visible:outline-none"
           >
-            <span className="text-lg font-semibold tracking-tight text-white">AIT</span>
+            <span className="text-lg font-semibold tracking-tight text-white">Luffi</span>
           </button>
 
           <nav className="flex-1 space-y-1">
@@ -1620,7 +1620,7 @@ export default function App() {
           {/* Desktop Sidebar Aggregator & Legal Links */}
           <div className="pt-4 mt-auto border-t border-neutral-900/80 space-y-2">
             <p className="text-[11px] text-neutral-500 leading-snug">
-              AIT is a stream aggregator. Content is indexed from external providers.
+              Luffi is a stream aggregator. Content is indexed from external providers.
             </p>
             <div className="flex items-center gap-2 text-[11px] text-neutral-400">
               <button
@@ -1655,7 +1655,7 @@ export default function App() {
               onClick={() => switchTab('home')}
               className="text-base font-semibold tracking-tight text-white"
             >
-              AIT
+              Luffi
             </button>
 
             <div className="flex items-center gap-2">
@@ -1725,7 +1725,7 @@ export default function App() {
             {view.name !== 'player' && (
               <footer className="mt-16 pt-8 border-t border-neutral-900 text-xs text-neutral-500 flex flex-col sm:flex-row items-center justify-between gap-4">
                 <div className="space-y-1 text-center sm:text-left">
-                  <div className="font-medium text-neutral-300">Alive Internet Theory (AIT)</div>
+                  <div className="font-medium text-neutral-300">Luffi</div>
                   <div className="text-neutral-500 max-w-md">
                     Unified media indexer & stream aggregator. Media is streamed on demand from external hosts and personal servers without platform file storage.
                   </div>

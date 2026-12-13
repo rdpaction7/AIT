@@ -116,7 +116,7 @@ export const UserPremiumView: React.FC<UserPremiumViewProps> = ({
             <ArrowLeft className="w-4 h-4" strokeWidth={1.75} />
           </button>
           <div>
-            <h1 className="text-2xl font-semibold tracking-tight text-white">AIT Premium</h1>
+            <h1 className="text-2xl font-semibold tracking-tight text-white">Luffi Premium</h1>
             <p className="text-xs text-neutral-500">
               Watch verified ads to unlock temporary passes, extra profiles, and higher daily quotas.
             </p>
@@ -373,7 +373,7 @@ export const UserPremiumView: React.FC<UserPremiumViewProps> = ({
 
       {/* How It Works */}
       <div className="p-6 rounded-2xl bg-black border border-neutral-800 space-y-4">
-        <h3 className="text-sm font-semibold text-white">How AIT Passes Work</h3>
+        <h3 className="text-sm font-semibold text-white">How Luffi Passes Work</h3>
         <div className="grid grid-cols-1 md:grid-cols-3 gap-5 text-xs">
           <div className="space-y-1">
             <div className="text-neutral-500 font-mono-tabular">01</div>

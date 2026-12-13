@@ -321,7 +321,7 @@ export const MiniAudioPlayer: React.FC<MiniAudioPlayerProps> = ({
     if ('mediaSession' in navigator) {
       navigator.mediaSession.metadata = new MediaMetadata({
         title: track.title,
-        artist: track.authorOrCreator || 'AIT',
+        artist: track.authorOrCreator || 'Luffi',
         artwork: track.thumbnailUrl ? [{ src: track.thumbnailUrl }] : [],
       });
       navigator.mediaSession.setActionHandler('play', () => {

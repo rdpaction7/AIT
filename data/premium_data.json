@@ -2,7 +2,7 @@
   "tiers": {
     "tier_gold": {
       "id": "tier_gold",
-      "name": "AIT Gold Pass",
+      "name": "Luffi Gold Pass",
       "description": "Unlock full catalog access, HD streams, and up to 3 device profiles for 24 hours by watching 3 verified ads.",
       "badge": "GOLD",
       "color": "#EAB308",
@@ -24,7 +24,7 @@
     },
     "tier_vip": {
       "id": "tier_vip",
-      "name": "AIT VIP Pass",
+      "name": "Luffi VIP Pass",
       "description": "Unlimited viewing across movies, series, and masterclasses with 6 family profiles for 3 days.",
       "badge": "VIP",
       "color": "#A855F7",
@@ -67,7 +67,7 @@
       "updatedAt": "2026-12-11T12:05:51.081Z"
     },
     "tier_1796990817013_6c6xo": {
-      "name": "AIT forever",
+      "name": "Luffi forever",
       "description": "Get infinite movies forever",
       "badge": "Forever",
       "color": "#FFFFFF",
@@ -92,7 +92,7 @@
   "settings": {
     "resetHourUtc": 0,
     "adProviderEnabled": true,
-    "adProviderName": "AIT Verified Ad Network",
+    "adProviderName": "Luffi Verified Ad Network",
     "adDurationSeconds": 15,
     "freeTierDailyShowLimit": 3,
     "freeTierMaxProfiles": 1,
@@ -103,7 +103,7 @@
       "id": "tier_1796990817013_6c6xo",
       "userId": "5zEEXKkxtIYoLXYW1PfLchzoeOf2",
       "tierId": "tier_1796990817013_6c6xo",
-      "tierName": "AIT forever",
+      "tierName": "Luffi forever",
       "tierBadge": "Forever",
       "tierColor": "#FFFFFF",
       "status": "expired",
@@ -155,7 +155,7 @@
       "userId": "5zEEXKkxtIYoLXYW1PfLchzoeOf2",
       "tierId": "tier_1796990817013_6c6xo",
       "nonce": "15495943a298d73d0d1e9978d861f402",
-      "provider": "AIT Verified Ad Network",
+      "provider": "Luffi Verified Ad Network",
       "createdAt": 1796990862466,
       "expectedDurationSeconds": 15,
       "verified": true
@@ -165,7 +165,7 @@
       "userId": "5zEEXKkxtIYoLXYW1PfLchzoeOf2",
       "tierId": "tier_1796990817013_6c6xo",
       "nonce": "342d427e4051a7f5397df0f577bd87e0",
-      "provider": "AIT Verified Ad Network",
+      "provider": "Luffi Verified Ad Network",
       "createdAt": 1796990904617,
       "expectedDurationSeconds": 15,
       "verified": false

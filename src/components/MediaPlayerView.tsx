@@ -1571,7 +1571,7 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
                     onClick={onOpenPremium}
                     className="h-9 px-5 rounded-full bg-white text-black text-xs font-medium hover:bg-neutral-200 transition-colors"
                   >
-                    Open AIT Premium
+                    Open Luffi Premium
                   </button>
                 ) : (
                   <button
@@ -1620,7 +1620,7 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
                   onClick={onOpenPremium}
                   className="h-9 px-4 rounded-full bg-white text-black text-xs font-medium hover:bg-neutral-200 transition-colors"
                 >
-                  Open AIT Premium
+                  Open Luffi Premium
                 </button>
               ) : (
                 <button
@@ -2301,7 +2301,7 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
                   >
                     {restrictionError.tierName
                       ? `Unlock ${restrictionError.tierName}`
-                      : 'Open AIT Premium'}
+                      : 'Open Luffi Premium'}
                   </button>
                 ) : (
                   <div className="flex flex-wrap items-center justify-center gap-2">
@@ -2489,7 +2489,7 @@ const ImmersiveMonochromeLoader: React.FC = () => {
             </p>
           </div>
           <p className="text-[9px] sm:text-[11px] text-neutral-500 font-mono truncate">
-            AIT SECURE STREAM ENGINE
+            LUFFI SECURE STREAM ENGINE
           </p>
         </div>
 

@@ -1,4 +1,4 @@
-# Security Specification — AIT (Alive Internet Theory)
+# Security Specification — Luffi
 
 ## 1. Data Invariants
 1. **Admin Authority**: Only verified admin emails (`sapnalalwani0000@gmail.com`, `tanishqlalwani202@gmail.com` with `request.auth.token.email_verified == true`) have admin write permissions over `/media`, `/media/{mediaId}/episodes`, `/categories`, `/external_sources`, `/homepage_config`, `/premium_tiers`, `/premium_settings`, and user management fields (`status`, `role`) on `/users`.

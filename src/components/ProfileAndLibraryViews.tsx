@@ -625,7 +625,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       <div className="space-y-6 max-w-md mx-auto">
         <h1 className="text-2xl font-semibold tracking-tight text-white text-center">Profile</h1>
         <div className="border border-neutral-800 rounded-2xl p-6 sm:p-8 space-y-5 bg-black">
-          <h2 className="text-base font-medium text-white text-center">Sign in to AIT</h2>
+          <h2 className="text-base font-medium text-white text-center">Sign in to Luffi</h2>
           <p className="text-xs text-neutral-400 text-center">
             Google sign-in or authorized admin email/password access. Other accounts are disabled by admin.
           </p>
@@ -696,7 +696,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         <div className="border border-neutral-800 rounded-2xl p-5 space-y-2 text-xs text-neutral-400">
           <div className="font-medium text-white text-sm">Stream Aggregator Notice</div>
           <p className="leading-relaxed">
-            Alive Internet Theory (AIT) indexes and aggregates media from authorized third-party providers and personal servers. AIT does not host media files on its servers.
+            Luffi indexes and aggregates media from authorized third-party providers and personal servers. Luffi does not host media files on its servers.
           </p>
           <div className="flex items-center gap-3 pt-1 text-neutral-300">
             {onOpenTerms && (
@@ -1020,7 +1020,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       <div className="border border-neutral-800 rounded-2xl p-5 space-y-3">
         <h2 className="text-base font-semibold text-white">Platform & Stream Aggregation</h2>
         <p className="text-xs text-neutral-400 leading-relaxed">
-          Alive Internet Theory (AIT) operates as a search index and stream aggregator. AIT does not host, store, or broadcast media files on platform servers. Content is streamed directly from authorized external endpoints or your personal media server.
+          Luffi operates as a search index and stream aggregator. Luffi does not host, store, or broadcast media files on platform servers. Content is streamed directly from authorized external endpoints or your personal media server.
         </p>
         <div className="flex flex-wrap items-center gap-3 pt-1">
           {onOpenTerms && (

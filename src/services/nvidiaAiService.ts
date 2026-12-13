@@ -112,7 +112,7 @@ export async function aiSearchCatalog(
       {
         role: 'system',
         content:
-          'You are the search intent parser for AIT (Alive Internet Theory). Given a user search query and a JSON catalog of real media items, return ONLY valid JSON with keys: "matchedIds" (array of matching item IDs ordered by relevance, empty array if none match), "interpretation" (1 concise sentence explaining the search intent), and "detectedCategory" (one of "all", "movie", "tv_show", "anime", "music", "course", "pdf"). Never invent IDs not present in the catalog.',
+          'You are the search intent parser for Luffi. Given a user search query and a JSON catalog of real media items, return ONLY valid JSON with keys: "matchedIds" (array of matching item IDs ordered by relevance, empty array if none match), "interpretation" (1 concise sentence explaining the search intent), and "detectedCategory" (one of "all", "movie", "tv_show", "anime", "music", "course", "pdf"). Never invent IDs not present in the catalog.',
       },
       {
         role: 'user',

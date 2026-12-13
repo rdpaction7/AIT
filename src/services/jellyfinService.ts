@@ -2,7 +2,7 @@ import { safeParseJsonResponse } from '../lib/safeJson';
 import type { JellyfinSession, MediaCategory, MediaItem } from '../types';
 
 function buildEmbyAuthHeader(token?: string): string {
-  const base = 'MediaBrowser Client="AIT", Device="Web", DeviceId="ait-web-client", Version="1.0.0"';
+  const base = 'MediaBrowser Client="Luffi", Device="Web", DeviceId="luffi-web-client", Version="1.0.0"';
   return token ? `${base}, Token="${token}"` : base;
 }
 

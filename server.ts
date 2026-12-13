@@ -29,11 +29,11 @@ async function startServer() {
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`AIT server listening on port ${PORT}`);
+    console.log(`Luffi server listening on port ${PORT}`);
   });
 }
 
 startServer().catch((err) => {
-  console.error('Failed to start AIT server:', err);
+  console.error('Failed to start Luffi server:', err);
   process.exit(1);
 });
