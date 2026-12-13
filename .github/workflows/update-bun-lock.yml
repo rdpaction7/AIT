@@ -1,0 +1,115 @@
+name: Update Bun Lockfile
+
+on:
+  push:
+    paths:
+      - "package.json"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-bun-lock-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  update-bun-lock:
+    name: Sync bun.lock with package.json
+    runs-on: ubuntu-latest
+    # Prevent infinite loops: only run on branch heads, skip bot actors and sync commits
+    if: >-
+      startsWith(github.ref, 'refs/heads/') &&
+      github.actor != 'github-actions[bot]' &&
+      !startsWith(github.event.head_commit.message, 'chore(deps): sync bun.lock')
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          fetch-depth: 1
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Validate package.json
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -f package.json ]; then
+            echo "::error::package.json not found at repository root."
+            exit 1
+          fi
+          if ! bun -e "JSON.parse(await Bun.file('package.json').text())"; then
+            echo "::error::package.json contains invalid JSON."
+            exit 1
+          fi
+
+      - name: Regenerate bun.lock
+        shell: bash
+        run: |
+          set -euo pipefail
+          bun install
+          if [ ! -f bun.lock ]; then
+            echo "::error::bun install finished without generating bun.lock."
+            exit 1
+          fi
+
+      - name: Verify Cloudflare Pages frozen-lockfile compatibility
+        shell: bash
+        run: |
+          set -euo pipefail
+          bun install --frozen-lockfile
+
+      - name: Commit and push updated bun.lock
+        shell: bash
+        env:
+          BRANCH_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "$(git status --porcelain -- bun.lock)" ]; then
+            echo "bun.lock is already synchronized with package.json."
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add -- bun.lock
+          if git diff --cached --quiet -- bun.lock; then
+            echo "No staged changes in bun.lock."
+            exit 0
+          fi
+
+          git commit -m "chore(deps): sync bun.lock with package.json"
+
+          max_attempts=3
+          attempt=1
+          while [ "$attempt" -le "$max_attempts" ]; do
+            if git push origin "HEAD:refs/heads/${BRANCH_NAME}"; then
+              echo "Successfully pushed updated bun.lock to ${BRANCH_NAME}."
+              exit 0
+            fi
+
+            if [ "$attempt" -eq "$max_attempts" ]; then
+              echo "::error::Failed to push updated bun.lock to ${BRANCH_NAME} after ${max_attempts} attempts. Verify GitHub Actions workflow permissions (Read and write) and branch protection rules."
+              exit 1
+            fi
+
+            echo "Push rejected (attempt ${attempt}/${max_attempts}). Fetching latest ${BRANCH_NAME} and re-syncing bun.lock..."
+            git fetch --depth=1 origin "${BRANCH_NAME}"
+            git reset --hard FETCH_HEAD
+            bun install
+            bun install --frozen-lockfile
+
+            if [ -z "$(git status --porcelain -- bun.lock)" ]; then
+              echo "bun.lock is already synchronized on ${BRANCH_NAME}."
+              exit 0
+            fi
+
+            git add -- bun.lock
+            git commit -m "chore(deps): sync bun.lock with package.json"
+            attempt=$((attempt + 1))
+          done
