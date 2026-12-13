@@ -7,6 +7,10 @@ import { Readable } from 'stream';
 import { fileURLToPath } from 'url';
 import zlib from 'zlib';
 import type { MediaCategory } from '../src/types.ts';
+import {
+  createLicenseEnforcementMiddleware,
+  registerLicenseGateRoutes,
+} from './licenseGate.ts';
 import { premiumManager } from './premiumManager.ts';
 import {
   extractStreamIdsFromUrl,
@@ -975,6 +979,10 @@ export function createApiApp(): express.Application {
       runtime: IS_SERVERLESS ? 'serverless' : 'server',
     });
   });
+
+  // --- Mandatory Luffi License Gate Routes & Backend Data Protection ---
+  registerLicenseGateRoutes(app);
+  app.use(createLicenseEnforcementMiddleware());
 
   // --- GET /proxy_m3u8 & /api/proxy_m3u8: Low-Request M3U8 Proxy (1-2 requests/episode; direct CDN .ts/.m4s segments) ---
   const handleProxyM3u8 = async (req: express.Request, res: express.Response) => {

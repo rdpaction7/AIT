@@ -1,0 +1,5 @@
+{
+  "supabaseUrl": "https://hqaliqmofztrusdmnbjo.supabase.co",
+  "publishableKey": "sb_publishable_e9lhu3NJK9MMZ1hSvphSaA_nEKgNWw6",
+  "edgeFunctionName": "verify-license"
+}

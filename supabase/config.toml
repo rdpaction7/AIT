@@ -1,0 +1,7 @@
+project_id = "hqaliqmofztrusdmnbjo"
+
+[functions.verify-license]
+verify_jwt = false
+
+[functions.validate-session]
+verify_jwt = false
