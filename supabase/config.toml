@@ -5,3 +5,6 @@ verify_jwt = false
 
 [functions.validate-session]
 verify_jwt = false
+
+[functions.rapid-endpoint]
+verify_jwt = false
