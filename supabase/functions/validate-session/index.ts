@@ -8,7 +8,7 @@ declare const Deno: {
 
 Deno.serve(async (req: Request) => {
   const url = new URL(req.url);
-  const targetUrl = `${url.origin}/functions/v1/verify-license`;
+  const targetUrl = `${url.origin}/functions/v1/rapid-endpoint`;
 
   const forwardHeaders = new Headers();
   for (const name of [

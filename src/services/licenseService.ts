@@ -84,11 +84,11 @@ function getEdgeConfig() {
   const edgeFn = String(
     import.meta.env.VITE_LICENSE_EDGE_FUNCTION_NAME ||
       licensePublicConfig.edgeFunctionName ||
-      'verify-license'
+      'rapid-endpoint'
   )
     .trim()
     .replace(/[^a-zA-Z0-9_-]/g, '');
-  return { url, anonKey, edgeFn: edgeFn || 'verify-license' };
+  return { url, anonKey, edgeFn: edgeFn || 'rapid-endpoint' };
 }
 
 function readStoredEdgeSessionToken(): string {
@@ -186,7 +186,10 @@ async function callSupabaseEdgeFunction(
       body: JSON.stringify(payload),
     });
     const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
-    if (res.status === 404 || data.code === 'NOT_FOUND') {
+    const isMissingFunction404 =
+      data.code === 'NOT_FOUND' ||
+      (res.status === 404 && !data.errorCode && typeof data.valid !== 'boolean');
+    if (isMissingFunction404) {
       return {
         ok: false,
         status: 502,

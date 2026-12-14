@@ -341,7 +341,7 @@ function getLicenseSupabaseConfig() {
     process.env.LICENSE_EDGE_FUNCTION_NAME ||
     process.env.VITE_LICENSE_EDGE_FUNCTION_NAME ||
     fileCfg.edgeFunctionName ||
-    'verify-license'
+    'rapid-endpoint'
   )
     .trim()
     .replace(/[^a-zA-Z0-9_-]/g, '');
@@ -350,7 +350,7 @@ function getLicenseSupabaseConfig() {
     url,
     anonKey,
     serviceRoleKey,
-    edgeFunctionName: edgeFunctionName || 'verify-license',
+    edgeFunctionName: edgeFunctionName || 'rapid-endpoint',
     bearerKey: serviceRoleKey || anonKey,
   };
 }
@@ -414,7 +414,10 @@ async function invokeEdgeVerifyLicense(
     });
     clearTimeout(timer);
     const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
-    if (res.status === 404) {
+    const isMissingFunction404 =
+      data.code === 'NOT_FOUND' ||
+      (res.status === 404 && !data.errorCode && typeof data.valid !== 'boolean');
+    if (isMissingFunction404) {
       return {
         ok: false,
         status: 502,
