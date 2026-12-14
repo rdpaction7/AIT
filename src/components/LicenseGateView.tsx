@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { AlertCircle, ArrowLeft, KeyRound, Loader2, LogIn } from 'lucide-react';
+import { AlertCircle, ArrowLeft, ExternalLink, KeyRound, Loader2, LogIn } from 'lucide-react';
 import { isAdminEmail } from '../lib/firebaseAuth';
 
 export type GateStep = 'signin' | 'key';
@@ -217,7 +217,7 @@ export const LicenseGateView: React.FC<LicenseGateViewProps> = ({
             </button>
           </form>
 
-          <div className="pt-3 border-t border-neutral-900 flex justify-center">
+          <div className="pt-3 border-t border-neutral-900 flex items-center justify-between gap-3">
             <button
               type="button"
               onClick={() => {
@@ -231,6 +231,16 @@ export const LicenseGateView: React.FC<LicenseGateViewProps> = ({
               <ArrowLeft className="w-3.5 h-3.5" strokeWidth={1.75} />
               <span>Switch account</span>
             </button>
+
+            <a
+              href="https://gen.luffi.tech"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-neutral-800 bg-neutral-950 text-xs font-medium text-neutral-200 hover:text-white hover:border-neutral-600 transition-colors"
+            >
+              <span>Get key</span>
+              <ExternalLink className="w-3 h-3" strokeWidth={1.75} />
+            </a>
           </div>
         </div>
       </div>
