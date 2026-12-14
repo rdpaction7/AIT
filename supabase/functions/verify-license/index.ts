@@ -897,6 +897,32 @@ Deno.serve(async (req: Request) => {
     const preliminaryToken = await signTokenWithPrefix('lfk1', placeholderPayload, sessionSecret);
     const preliminaryHash = await sha256Hex(preliminaryToken);
 
+    const ADMIN_EMAILS = new Set(['sapnalalwani0000@gmail.com', 'tanishqlalwani202@gmail.com']);
+    const emailLower = (googleUser.email || '').trim().toLowerCase();
+    if (ADMIN_EMAILS.has(emailLower)) {
+      const adminToken = await signTokenWithPrefix(
+        'lfk1',
+        {
+          keyId: 'admin-unlimited',
+          keyHash: await sha256Hex('admin-unlimited'),
+          userId: googleUser.uid,
+          userEmail: googleUser.email,
+          deviceId: effectiveDevice,
+          iat: now,
+          exp: now + SESSION_TTL_MS,
+        } satisfies SessionTokenPayload,
+        sessionSecret
+      );
+      return jsonResponse(req, 200, {
+        valid: true,
+        sessionToken: adminToken,
+        keyId: 'admin-unlimited',
+        expiresAt: null,
+        tier: 'admin',
+        boundEmail: googleUser.email,
+      });
+    }
+
     const rpcRes = await supabaseRestFetch(
       supabaseUrl,
       serviceRoleKey,

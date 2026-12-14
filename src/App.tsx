@@ -1,5 +1,6 @@
 import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import { onAuthStateChanged, signOut } from 'firebase/auth';
+import { AggregatorWelcomePopup } from './components/AggregatorWelcomePopup';
 import {
   LicenseCheckingScreen,
   LicenseGateView,
@@ -16,12 +17,23 @@ import {
 } from './services/licenseService';
 
 // Strictly defer loading the main Luffi application (and all Firestore, catalog,
-// navigation, player, and admin modules) until server-side license + account verification succeeds.
+// navigation, player, and admin modules) until aggregator popup and license verification succeed.
 const LuffiMainApp = lazy(() => import('./LuffiMainApp'));
 
 type GateStatus = 'checking' | 'locked' | 'authorized';
 
+const CREDITS_POPUP_SEEN_KEY = 'ait_credits_popup_seen_v1';
+
 export default function App() {
+  const [showAggregatorPopup, setShowAggregatorPopup] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return true;
+    try {
+      return window.localStorage.getItem(CREDITS_POPUP_SEEN_KEY) !== '1';
+    } catch {
+      return true;
+    }
+  });
+
   const [status, setStatus] = useState<GateStatus>('checking');
   const [gateStep, setGateStep] = useState<GateStep>('signin');
   const [gateError, setGateError] = useState<string | null>(null);
@@ -101,8 +113,9 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    if (showAggregatorPopup) return;
     void verifyAccess(true);
-  }, [verifyAccess]);
+  }, [showAggregatorPopup, verifyAccess]);
 
   // Periodically revalidate on tab refocus so revoked or expired keys lock immediately
   useEffect(() => {
@@ -215,6 +228,18 @@ export default function App() {
     setGateError(null);
     setGateStep('signin');
   }, []);
+
+  // Show Aggregator Welcome Popup FIRST before license gate and app load
+  if (showAggregatorPopup) {
+    return (
+      <div className="min-h-screen w-full bg-black">
+        <AggregatorWelcomePopup
+          isOpen={showAggregatorPopup}
+          onClose={() => setShowAggregatorPopup(false)}
+        />
+      </div>
+    );
+  }
 
   if (status === 'checking') {
     return <LicenseCheckingScreen />;
