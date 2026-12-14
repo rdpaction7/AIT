@@ -228,20 +228,26 @@ export async function logoutLicenseSession(): Promise<void> {
 
 export async function checkLicenseSession(): Promise<LicenseStatusResponse> {
   const deviceId = getOrCreateDeviceId();
+  const storedEdgeToken = readStoredEdgeSessionToken();
 
   // 1. Primary path: verify HttpOnly server-signed cookie via backend API
   try {
+    const reqHeaders: Record<string, string> = {
+      'x-luffi-device-id': deviceId,
+    };
+    if (storedEdgeToken && storedEdgeToken !== 'admin-bypass') {
+      reqHeaders['x-luffi-edge-token'] = storedEdgeToken;
+    }
     const res = await fetch('/api/license/session', {
       method: 'GET',
       credentials: 'include',
       cache: 'no-store',
-      headers: {
-        'x-luffi-device-id': deviceId,
-      },
+      headers: reqHeaders,
     });
     if (await isJsonResponse(res)) {
       const data = (await res.json()) as LicenseStatusResponse;
       if (data.authorized) {
+        writeStoredEdgeSessionToken('');
         return data;
       }
       // Backend explicitly said unauthorized; never trust any client fallback token when backend is present

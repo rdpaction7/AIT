@@ -2,17 +2,19 @@
  * Server-side Vumeto Streaming Resolver, TMDB Auto-Magic Lookup, and Season/Episode Resolver.
  * Runs exclusively on the server; upstream URLs and headers never leave the backend.
  */
-import crypto from 'crypto';
 import type { MediaCategory } from '../src/types.ts';
 
 const VUMETO_BASE = 'https://vumeto.xyz';
 const ANIEMBED_BASE = 'https://aniembed.se';
 const ANIMEX_API_BASE = 'https://pp.animex.one';
 const VIDROCK_BASE = 'https://vidrock.net';
-const VIDROCK_KEY = Buffer.from(
-  '7f3e9c2a8b5d1f4e6a9c3b7d2e5f8a1c4b6d9e2f5a8c1b4d7e9f2a5c8b1d4e7f',
-  'hex'
-);
+const VIDROCK_KEY_HEX = '7f3e9c2a8b5d1f4e6a9c3b7d2e5f8a1c4b6d9e2f5a8c1b4d7e9f2a5c8b1d4e7f';
+
+function getEnv(name: string): string {
+  if (typeof process === 'undefined' || !process.env) return '';
+  const val = process.env[name];
+  return typeof val === 'string' ? val.trim() : '';
+}
 
 const BROWSER_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -515,15 +517,38 @@ async function resolveFromAniembed(
   }
 }
 
-function decryptVidrockToken(b64u: string): string {
-  const raw = Buffer.from(b64u, 'base64url');
+let vidrockCryptoKeyPromise: Promise<CryptoKey> | null = null;
+
+function getVidrockCryptoKey(): Promise<CryptoKey> {
+  if (!vidrockCryptoKeyPromise) {
+    const keyBytes = new Uint8Array(VIDROCK_KEY_HEX.length / 2);
+    for (let i = 0; i < keyBytes.length; i += 1) {
+      keyBytes[i] = parseInt(VIDROCK_KEY_HEX.slice(i * 2, i * 2 + 2), 16);
+    }
+    vidrockCryptoKeyPromise = crypto.subtle.importKey('raw', keyBytes, { name: 'AES-GCM' }, false, ['decrypt']);
+  }
+  return vidrockCryptoKeyPromise;
+}
+
+function base64UrlToBytes(b64u: string): Uint8Array<ArrayBuffer> {
+  const norm = b64u.replace(/-/g, '+').replace(/_/g, '/');
+  const padded = norm + '='.repeat((4 - (norm.length % 4)) % 4);
+  const bin = atob(padded);
+  const out = new Uint8Array(new ArrayBuffer(bin.length));
+  for (let i = 0; i < bin.length; i += 1) {
+    out[i] = bin.charCodeAt(i);
+  }
+  return out;
+}
+
+async function decryptVidrockToken(b64u: string): Promise<string> {
+  const raw = base64UrlToBytes(b64u);
   if (raw.length < 28) throw new Error('Invalid ciphertext');
-  const iv = raw.subarray(0, 12);
-  const tag = raw.subarray(raw.length - 16);
-  const ct = raw.subarray(12, raw.length - 16);
-  const dec = crypto.createDecipheriv('aes-256-gcm', VIDROCK_KEY, iv);
-  dec.setAuthTag(tag);
-  return Buffer.concat([dec.update(ct), dec.final()]).toString('utf8');
+  const iv = new Uint8Array(raw.buffer.slice(0, 12));
+  const ctAndTag = new Uint8Array(raw.buffer.slice(12));
+  const key = await getVidrockCryptoKey();
+  const plainBuf = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, ctAndTag);
+  return new TextDecoder().decode(plainBuf);
 }
 
 async function fetchOpenSubtitleUrl(params: {
@@ -751,7 +776,7 @@ export async function resolveVidrockStream(params: {
         const rawEntryUrl = String(entry.url).trim();
         const decrypted = /^https?:\/\//i.test(rawEntryUrl)
           ? rawEntryUrl
-          : decryptVidrockToken(rawEntryUrl);
+          : await decryptVidrockToken(rawEntryUrl);
         const safeUrl = validateUrl(decrypted, false).toString();
         const isHls =
           String(entry.type || '').toLowerCase() === 'hls' ||
@@ -1265,7 +1290,7 @@ async function resolveServer1Cinepro(params: {
     validateUrl,
   } = params;
 
-  const cineproBase = (process.env.CINEPRO_BASE_URL || '').trim().replace(/\/+$/, '');
+  const cineproBase = getEnv('CINEPRO_BASE_URL').replace(/\/+$/, '');
   if (cineproBase) {
     const ext = await resolveFromExternalServiceJson({
       urls:
@@ -1397,7 +1422,7 @@ async function resolveServer2StreamProvider(params: {
 }): Promise<ResolvedVumetoStream | null> {
   const { tmdbId, mediaType, season, episode, validateUrl } = params;
 
-  const base = (process.env.STREAM_PROVIDER_BASE_URL || '').trim().replace(/\/+$/, '');
+  const base = getEnv('STREAM_PROVIDER_BASE_URL').replace(/\/+$/, '');
   if (base) {
     const ext = await resolveFromExternalServiceJson({
       urls:
@@ -1448,7 +1473,7 @@ async function resolveServer3VidsrcScraper(params: {
 }): Promise<ResolvedVumetoStream | null> {
   const { tmdbId, mediaType, season, episode, validateUrl } = params;
 
-  const base = (process.env.VIDSRC_SCRAPER_BASE_URL || '').trim().replace(/\/+$/, '');
+  const base = getEnv('VIDSRC_SCRAPER_BASE_URL').replace(/\/+$/, '');
   if (base) {
     const ext = await resolveFromExternalServiceJson({
       urls:
@@ -1887,7 +1912,7 @@ export async function lookupTmdbAutoMagic(params: {
   }
 
   // 1. Optional direct TMDB API if TMDB_API_KEY is present in server env
-  const tmdbApiKey = (process.env.TMDB_API_KEY || '').trim();
+  const tmdbApiKey = getEnv('TMDB_API_KEY');
   const tryMediaOrder: Array<'movie' | 'tv'> =
     preferredType === 'tv' ? ['tv', 'movie'] : ['movie', 'tv'];
 
@@ -2259,7 +2284,7 @@ export async function fetchSeasonEpisodesMetadata(params: {
   }
 
   // 1. Optional direct TMDB API if configured
-  const tmdbApiKey = (process.env.TMDB_API_KEY || '').trim();
+  const tmdbApiKey = getEnv('TMDB_API_KEY');
   if (tmdbApiKey) {
     try {
       const [showRes, seasonRes] = await Promise.all([

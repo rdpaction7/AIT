@@ -22,9 +22,10 @@ export interface ConsumetStreamResult {
 const DEFAULT_CF_M3U8_WORKER_URL = 'https://orange-pond-d48f.tanishqlalwani202.workers.dev';
 
 function getAnimeApiBaseUrl(): string {
-  const primary = (process.env.ANIME_API_BASE_URL || '').trim().replace(/\/+$/, '');
+  const env = typeof process !== 'undefined' && process.env ? process.env : undefined;
+  const primary = (env?.ANIME_API_BASE_URL || '').trim().replace(/\/+$/, '');
   if (primary) return primary;
-  const worker = (process.env.CF_M3U8_WORKER_URL || DEFAULT_CF_M3U8_WORKER_URL).trim().replace(/\/+$/, '');
+  const worker = (env?.CF_M3U8_WORKER_URL || DEFAULT_CF_M3U8_WORKER_URL).trim().replace(/\/+$/, '');
   return worker;
 }
 

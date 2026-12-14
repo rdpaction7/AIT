@@ -5,9 +5,10 @@
 import type { SafeUrlValidator } from './vumetoEngine.ts';
 import type { MediaCategory } from '../src/types.ts';
 
-const JIKAN_BASE = (process.env.JIKAN_API_BASE || 'https://api.jikan.moe/v4').replace(/\/+$/, '');
-const HIANIME_BASE = (process.env.HIANIME_BASE_URL || 'https://zanix.tr').replace(/\/+$/, '');
-const HIANIME_API_URL = (process.env.HIANIME_API_URL || '').replace(/\/+$/, '');
+const _env = typeof process !== 'undefined' && process.env ? process.env : undefined;
+const JIKAN_BASE = (_env?.JIKAN_API_BASE || 'https://api.jikan.moe/v4').replace(/\/+$/, '');
+const HIANIME_BASE = (_env?.HIANIME_BASE_URL || 'https://zanix.tr').replace(/\/+$/, '');
+const HIANIME_API_URL = (_env?.HIANIME_API_URL || '').replace(/\/+$/, '');
 const ANIZIP_BASE = 'https://api.ani.zip';
 const ANILIST_GRAPHQL = 'https://graphql.anilist.co';
 const KITSU_BASE = 'https://kitsu.io/api/edge';
