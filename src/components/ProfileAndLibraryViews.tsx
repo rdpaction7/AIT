@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Award, Check, ChevronRight, LogOut, Plus, Server, Shield, Trash2, Users } from 'lucide-react';
 import type { User } from 'firebase/auth';
 import { authenticateJellyfin, fetchJellyfinLibraryItems } from '../services/jellyfinService';
+import { isAdminEmail } from '../lib/firebaseAuth';
 import {
   clearJellyfinConfig,
   isVerifiedAdminEmail,
@@ -649,6 +650,12 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             onSubmit={async (e) => {
               e.preventDefault();
               if (!onAdminSignIn) return;
+              if (!isAdminEmail(adminEmailInput)) {
+                setAdminAuthErr(
+                  'Email sign-in is disabled for non-admin accounts. Please use Continue with Google.'
+                );
+                return;
+              }
               setAdminAuthBusy(true);
               setAdminAuthErr(null);
               try {

@@ -451,14 +451,40 @@ async function verifyFirebaseUserToken(
     throw new Error('Invalid authentication token.');
   }
   const data = (await resp.json().catch(() => ({}))) as {
-    users?: Array<{ localId?: string; email?: string; emailVerified?: boolean }>;
+    users?: Array<{
+      localId?: string;
+      email?: string;
+      emailVerified?: boolean;
+      providerUserInfo?: Array<{ providerId?: string }>;
+    }>;
   };
   const user = data.users?.[0];
   if (!user || !user.localId) {
     throw new Error('User not found.');
   }
   const email = user.email || '';
-  const isAdmin = Boolean(user.emailVerified && ADMIN_EMAILS.has(email.toLowerCase()));
+  const emailLower = email.toLowerCase();
+  const isListedAdminEmail = Boolean(emailLower && ADMIN_EMAILS.has(emailLower));
+
+  // Enforce non-admin email sign-in disablement server-side too
+  let signInProvider = '';
+  try {
+    const tokenParts = idToken.split('.');
+    if (tokenParts.length === 3) {
+      const payload = JSON.parse(Buffer.from(tokenParts[1], 'base64url').toString('utf8')) as {
+        firebase?: { sign_in_provider?: string };
+      };
+      signInProvider = String(payload.firebase?.sign_in_provider || '').toLowerCase();
+    }
+  } catch {
+    signInProvider = '';
+  }
+
+  if (!isListedAdminEmail && signInProvider && signInProvider !== 'google.com') {
+    throw new Error('Email sign-in is disabled for non-admin accounts.');
+  }
+
+  const isAdmin = Boolean(user.emailVerified && isListedAdminEmail);
   return { uid: user.localId, email, isAdmin };
 }
 

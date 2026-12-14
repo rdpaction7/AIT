@@ -16,6 +16,7 @@ export interface LicenseCookiePayload {
   edgeToken: string;
   keyId: string;
   keyHint: string;
+  boundEmail?: string;
   deviceId: string;
   tier: string;
   expiresAt: string | null;
@@ -27,6 +28,7 @@ export interface LicenseVerifyResult {
   authorized: boolean;
   keyId?: string;
   keyHint?: string;
+  boundEmail?: string;
   tier?: string;
   expiresAt?: string | null;
   errorCode?: string;
@@ -341,6 +343,7 @@ async function verifyLicenseRequest(
       authorized: true,
       keyId: cached.keyId,
       keyHint: sealed.keyHint,
+      boundEmail: sealed.boundEmail,
       tier: cached.tier,
       expiresAt: cached.expiresAt,
     };
@@ -369,6 +372,7 @@ async function verifyLicenseRequest(
   const expiresAt = (edgeRes.data.expiresAt ?? sealed.expiresAt ?? null) as string | null;
   const tier = String(edgeRes.data.tier || sealed.tier || 'standard');
   const keyId = String(edgeRes.data.keyId || sealed.keyId);
+  const boundEmail = String(edgeRes.data.boundEmail || sealed.boundEmail || '');
 
   verifiedSessionCache.set(cacheKey, {
     valid: true,
@@ -386,9 +390,72 @@ async function verifyLicenseRequest(
     authorized: true,
     keyId,
     keyHint: sealed.keyHint,
+    boundEmail,
     tier,
     expiresAt,
   };
+}
+
+function resolveDeviceId(req: express.Request, bodyDeviceId?: string): string {
+  const raw =
+    typeof bodyDeviceId === 'string' && bodyDeviceId.trim()
+      ? bodyDeviceId.trim().slice(0, 128)
+      : String(req.headers['x-luffi-device-id'] || '').trim().slice(0, 128);
+  if (raw) return raw;
+  return crypto
+    .createHash('sha256')
+    .update(`${req.headers['user-agent'] || ''}:${req.ip || ''}`)
+    .digest('hex')
+    .slice(0, 24);
+}
+
+function issueAuthorizedCookieResponse(
+  req: express.Request,
+  res: express.Response,
+  edgeData: Record<string, unknown>,
+  keyHint: string,
+  deviceId: string
+): void {
+  const now = Date.now();
+  const expiresAt = (edgeData.expiresAt ?? null) as string | null;
+  const keyExpMs = expiresAt ? Date.parse(expiresAt) : 0;
+  const cookieExpMs =
+    keyExpMs && !Number.isNaN(keyExpMs)
+      ? Math.min(now + LICENSE_SESSION_MAX_MS, keyExpMs)
+      : now + LICENSE_SESSION_MAX_MS;
+  const maxAgeSeconds = Math.max(60, Math.floor((cookieExpMs - now) / 1000));
+  const boundEmail = String(edgeData.boundEmail || '');
+
+  const payload: LicenseCookiePayload = {
+    edgeToken: String(edgeData.sessionToken),
+    keyId: String(edgeData.keyId || ''),
+    keyHint,
+    boundEmail,
+    deviceId,
+    tier: String(edgeData.tier || 'standard'),
+    expiresAt,
+    iat: now,
+    exp: cookieExpMs,
+  };
+
+  const sealedCookie = sealLicensePayload(payload);
+  const cacheKey = crypto.createHash('sha256').update(payload.edgeToken).digest('hex');
+  verifiedSessionCache.set(cacheKey, {
+    valid: true,
+    verifiedAt: now,
+    expiresAt,
+    tier: payload.tier,
+    keyId: payload.keyId,
+  });
+
+  res.setHeader('Set-Cookie', formatLicenseSetCookie(req, sealedCookie, maxAgeSeconds));
+  res.json({
+    authorized: true,
+    keyHint: payload.keyHint,
+    boundEmail,
+    tier: payload.tier,
+    expiresAt,
+  });
 }
 
 export function registerLicenseGateRoutes(app: express.Application): void {
@@ -408,12 +475,13 @@ export function registerLicenseGateRoutes(app: express.Application): void {
     res.json({
       authorized: true,
       keyHint: result.keyHint,
+      boundEmail: result.boundEmail,
       tier: result.tier,
       expiresAt: result.expiresAt,
     });
   });
 
-  // Activate a license key via the Supabase Edge Function
+  // Step 1: Precheck license key validity (returns pendingToken requiring Google account link)
   app.post('/api/license/activate', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     if (!isAllowedSameOriginPost(req)) {
@@ -423,11 +491,6 @@ export function registerLicenseGateRoutes(app: express.Application): void {
 
     const body = (req.body ?? {}) as { licenseKey?: string; deviceId?: string };
     const licenseKey = typeof body.licenseKey === 'string' ? body.licenseKey.trim() : '';
-    const rawDeviceId =
-      typeof body.deviceId === 'string' && body.deviceId.trim()
-        ? body.deviceId.trim().slice(0, 128)
-        : String(req.headers['x-luffi-device-id'] || '').trim().slice(0, 128);
-
     if (!licenseKey) {
       res.status(400).json({
         authorized: false,
@@ -437,18 +500,84 @@ export function registerLicenseGateRoutes(app: express.Application): void {
       return;
     }
 
-    const deviceId =
-      rawDeviceId ||
-      crypto
-        .createHash('sha256')
-        .update(`${req.headers['user-agent'] || ''}:${req.ip || ''}`)
-        .digest('hex')
-        .slice(0, 24);
-
+    const deviceId = resolveDeviceId(req, body.deviceId);
     const edgeRes = await invokeEdgeVerifyLicense(
       {
-        action: 'activate',
+        action: 'precheck',
         licenseKey,
+        deviceId,
+      },
+      deviceId,
+      String(req.headers['user-agent'] || ''),
+      String(req.headers['x-forwarded-for'] || req.ip || '')
+    );
+
+    if (!edgeRes.ok || typeof edgeRes.data.pendingToken !== 'string') {
+      res.status(edgeRes.status >= 400 ? edgeRes.status : 403).json({
+        authorized: false,
+        errorCode: String(edgeRes.data.errorCode || 'INVALID_KEY'),
+        error: String(edgeRes.data.error || 'Invalid license key.'),
+      });
+      return;
+    }
+
+    res.json({
+      authorized: false,
+      requiresGoogleLink: true,
+      pendingToken: edgeRes.data.pendingToken,
+      keyHint: maskLicenseKey(licenseKey),
+      alreadyBound: Boolean(edgeRes.data.alreadyBound),
+      tier: String(edgeRes.data.tier || 'standard'),
+      expiresAt: (edgeRes.data.expiresAt ?? null) as string | null,
+    });
+  });
+
+  // Step 2: Bind validated license key to Google account and grant session cookie
+  app.post('/api/license/bind-google', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (!isAllowedSameOriginPost(req)) {
+      res.status(403).json({ authorized: false, errorCode: 'FORBIDDEN_ORIGIN', error: 'Cross-site request blocked.' });
+      return;
+    }
+
+    const body = (req.body ?? {}) as {
+      pendingToken?: string;
+      licenseKey?: string;
+      keyHint?: string;
+      firebaseIdToken?: string;
+      deviceId?: string;
+    };
+
+    const firebaseIdToken =
+      typeof body.firebaseIdToken === 'string' ? body.firebaseIdToken.trim() : '';
+    const pendingToken = typeof body.pendingToken === 'string' ? body.pendingToken.trim() : '';
+    const licenseKey = typeof body.licenseKey === 'string' ? body.licenseKey.trim() : '';
+
+    if (!firebaseIdToken) {
+      res.status(400).json({
+        authorized: false,
+        errorCode: 'GOOGLE_AUTH_REQUIRED',
+        error: 'Please sign in with Google to bind your license key.',
+      });
+      return;
+    }
+
+    if (!pendingToken && !licenseKey) {
+      res.status(400).json({
+        authorized: false,
+        errorCode: 'MISSING_KEY',
+        error: 'License verification expired. Please enter your license key again.',
+      });
+      return;
+    }
+
+    const deviceId = resolveDeviceId(req, body.deviceId);
+    const edgeRes = await invokeEdgeVerifyLicense(
+      {
+        action: 'bind_google',
+        pendingToken: pendingToken || undefined,
+        licenseKey: licenseKey || undefined,
+        firebaseIdToken,
         deviceId,
       },
       deviceId,
@@ -459,49 +588,68 @@ export function registerLicenseGateRoutes(app: express.Application): void {
     if (!edgeRes.ok || typeof edgeRes.data.sessionToken !== 'string') {
       res.status(edgeRes.status >= 400 ? edgeRes.status : 403).json({
         authorized: false,
-        errorCode: String(edgeRes.data.errorCode || 'INVALID_KEY'),
-        error: String(edgeRes.data.error || 'Invalid license key.'),
+        errorCode: String(edgeRes.data.errorCode || 'BIND_FAILED'),
+        error: String(edgeRes.data.error || 'Unable to bind license key to Google account.'),
       });
       return;
     }
 
-    const now = Date.now();
-    const expiresAt = (edgeRes.data.expiresAt ?? null) as string | null;
-    const keyExpMs = expiresAt ? Date.parse(expiresAt) : 0;
-    const cookieExpMs =
-      keyExpMs && !Number.isNaN(keyExpMs)
-        ? Math.min(now + LICENSE_SESSION_MAX_MS, keyExpMs)
-        : now + LICENSE_SESSION_MAX_MS;
-    const maxAgeSeconds = Math.max(60, Math.floor((cookieExpMs - now) / 1000));
+    const hint =
+      typeof body.keyHint === 'string' && body.keyHint.trim()
+        ? body.keyHint.trim()
+        : licenseKey
+        ? maskLicenseKey(licenseKey)
+        : '••••';
 
-    const payload: LicenseCookiePayload = {
-      edgeToken: edgeRes.data.sessionToken,
-      keyId: String(edgeRes.data.keyId || ''),
-      keyHint: maskLicenseKey(licenseKey),
+    issueAuthorizedCookieResponse(req, res, edgeRes.data, hint, deviceId);
+  });
+
+  // Cross-device login: Sign in with Google without entering key if account already owns an active key
+  app.post('/api/license/google-login', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (!isAllowedSameOriginPost(req)) {
+      res.status(403).json({ authorized: false, errorCode: 'FORBIDDEN_ORIGIN', error: 'Cross-site request blocked.' });
+      return;
+    }
+
+    const body = (req.body ?? {}) as { firebaseIdToken?: string; deviceId?: string };
+    const firebaseIdToken =
+      typeof body.firebaseIdToken === 'string' ? body.firebaseIdToken.trim() : '';
+
+    if (!firebaseIdToken) {
+      res.status(400).json({
+        authorized: false,
+        errorCode: 'GOOGLE_AUTH_REQUIRED',
+        error: 'Please sign in with Google to continue.',
+      });
+      return;
+    }
+
+    const deviceId = resolveDeviceId(req, body.deviceId);
+    const edgeRes = await invokeEdgeVerifyLicense(
+      {
+        action: 'google_login',
+        firebaseIdToken,
+        deviceId,
+      },
       deviceId,
-      tier: String(edgeRes.data.tier || 'standard'),
-      expiresAt,
-      iat: now,
-      exp: cookieExpMs,
-    };
+      String(req.headers['user-agent'] || ''),
+      String(req.headers['x-forwarded-for'] || req.ip || '')
+    );
 
-    const sealedCookie = sealLicensePayload(payload);
-    const cacheKey = crypto.createHash('sha256').update(payload.edgeToken).digest('hex');
-    verifiedSessionCache.set(cacheKey, {
-      valid: true,
-      verifiedAt: now,
-      expiresAt,
-      tier: payload.tier,
-      keyId: payload.keyId,
-    });
+    if (!edgeRes.ok || typeof edgeRes.data.sessionToken !== 'string') {
+      res.status(edgeRes.status >= 400 ? edgeRes.status : 404).json({
+        authorized: false,
+        errorCode: String(edgeRes.data.errorCode || 'NO_BOUND_KEY'),
+        error: String(
+          edgeRes.data.error || 'No license key is linked to this Google account yet.'
+        ),
+        googleEmail: edgeRes.data.googleEmail,
+      });
+      return;
+    }
 
-    res.setHeader('Set-Cookie', formatLicenseSetCookie(req, sealedCookie, maxAgeSeconds));
-    res.json({
-      authorized: true,
-      keyHint: payload.keyHint,
-      tier: payload.tier,
-      expiresAt,
-    });
+    issueAuthorizedCookieResponse(req, res, edgeRes.data, 'Google-linked', deviceId);
   });
 
   // Clear license authorization cookie

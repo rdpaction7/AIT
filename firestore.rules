@@ -20,8 +20,17 @@ service cloud.firestore {
       return resource.data;
     }
 
+    function isAdminEmailToken() {
+      return request.auth.token.email is string
+        && request.auth.token.email.lower() in ['sapnalalwani0000@gmail.com', 'tanishqlalwani202@gmail.com'];
+    }
+
     function isSignedIn() {
-      return request.auth != null;
+      return request.auth != null
+        && (
+          request.auth.token.firebase.sign_in_provider == 'google.com'
+          || isAdminEmailToken()
+        );
     }
 
     function isVerified() {
@@ -33,9 +42,7 @@ service cloud.firestore {
     }
 
     function isAdmin() {
-      return isVerified()
-        && request.auth.token.email is string
-        && request.auth.token.email.lower() in ['sapnalalwani0000@gmail.com', 'tanishqlalwani202@gmail.com'];
+      return isVerified() && isAdminEmailToken();
     }
 
     function isValidString(val, minLen, maxLen) {

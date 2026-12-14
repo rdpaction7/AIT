@@ -22,7 +22,7 @@ import {
   signOut,
   type User,
 } from 'firebase/auth';
-import { auth, formatAuthError, googleProvider, popupResolver, signInWithAdminPassword } from './lib/firebase';
+import { auth, formatAuthError, googleProvider, isAllowedAuthSession, popupResolver, signInWithAdminPassword } from './lib/firebase';
 import {
   DEFAULT_HOMEPAGE_SECTIONS,
   DEFAULT_PREFERENCES,
@@ -456,6 +456,28 @@ export default function App() {
     });
 
     const unsub = onAuthStateChanged(auth, (firebaseUser) => {
+      if (firebaseUser && !isAllowedAuthSession(firebaseUser)) {
+        void signOut(auth);
+        setUser(null);
+        setAuthReady(true);
+        setAuthError({
+          code: 'auth/email-signin-disabled',
+          message:
+            'Email sign-in is disabled for non-admin accounts. Please use Continue with Google.',
+        });
+        setProfile(null);
+        setLibraryEntries([]);
+        setSearchHistory([]);
+        setJellyfinConfig(null);
+        setExternalSources([]);
+        setUserEntitlement(null);
+        setAudioQueue([]);
+        setAudioIndex(0);
+        void fetch('/api/player/revoke', { method: 'POST', credentials: 'include' }).catch(() => {});
+        void refreshPremiumState();
+        return;
+      }
+
       setUser(firebaseUser);
       setAuthReady(true);
       if (firebaseUser) {
