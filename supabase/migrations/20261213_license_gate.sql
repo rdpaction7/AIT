@@ -180,13 +180,14 @@ BEGIN
   SELECT to_jsonb(k)
   INTO v_row
   FROM public.keys k
-  WHERE coalesce(
-    to_jsonb(k)->>'key',
-    to_jsonb(k)->>'license_key',
-    to_jsonb(k)->>'code',
-    to_jsonb(k)->>'token',
-    ''
-  ) = v_clean_key
+  WHERE EXISTS (
+    SELECT 1 FROM jsonb_each_text(to_jsonb(k)) kv
+    WHERE kv.key NOT IN ('id', 'status', 'created_at', 'activated_at', 'expires_at', 'bound_at', 'bound_user_id', 'bound_email', 'user_id', 'device_id', 'ip_hash', 'user_agent')
+      AND (
+        upper(trim(kv.value)) = upper(v_clean_key)
+        OR upper(trim(replace(kv.value, '-', ''))) = upper(trim(replace(v_clean_key, '-', '')))
+      )
+  )
   LIMIT 1;
 
   IF v_row IS NULL THEN
@@ -208,7 +209,7 @@ BEGIN
   v_bound_uid := trim(coalesce(v_row->>'bound_user_id', ''));
   v_bound_email := trim(coalesce(v_row->>'bound_email', ''));
 
-  IF v_revoked OR v_is_revoked OR v_status IN ('revoked', 'disabled', 'inactive', 'banned') THEN
+  IF v_revoked OR v_is_revoked OR coalesce((v_row->>'is_active')::boolean, true) = false OR v_status IN ('revoked', 'disabled', 'inactive', 'banned') THEN
     RETURN jsonb_build_object(
       'valid', false,
       'error_code', 'REVOKED_KEY',
@@ -299,13 +300,14 @@ BEGIN
   SELECT to_jsonb(k)
   INTO v_row
   FROM public.keys k
-  WHERE coalesce(
-    to_jsonb(k)->>'key',
-    to_jsonb(k)->>'license_key',
-    to_jsonb(k)->>'code',
-    to_jsonb(k)->>'token',
-    ''
-  ) = v_clean_key
+  WHERE EXISTS (
+    SELECT 1 FROM jsonb_each_text(to_jsonb(k)) kv
+    WHERE kv.key NOT IN ('id', 'status', 'created_at', 'activated_at', 'expires_at', 'bound_at', 'bound_user_id', 'bound_email', 'user_id', 'device_id', 'ip_hash', 'user_agent')
+      AND (
+        upper(trim(kv.value)) = upper(v_clean_key)
+        OR upper(trim(replace(kv.value, '-', ''))) = upper(trim(replace(v_clean_key, '-', '')))
+      )
+  )
   LIMIT 1
   FOR UPDATE;
 
@@ -328,7 +330,7 @@ BEGIN
   v_bound_uid := trim(coalesce(v_row->>'bound_user_id', ''));
   v_bound_email := lower(trim(coalesce(v_row->>'bound_email', '')));
 
-  IF v_revoked OR v_is_revoked OR v_status IN ('revoked', 'disabled', 'inactive', 'banned') THEN
+  IF v_revoked OR v_is_revoked OR coalesce((v_row->>'is_active')::boolean, true) = false OR v_status IN ('revoked', 'disabled', 'inactive', 'banned') THEN
     RETURN jsonb_build_object(
       'valid', false,
       'error_code', 'REVOKED_KEY',

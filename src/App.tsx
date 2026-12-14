@@ -1,13 +1,13 @@
 import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
-import { onAuthStateChanged } from 'firebase/auth';
+import { onAuthStateChanged, signOut } from 'firebase/auth';
 import {
   LicenseCheckingScreen,
   LicenseGateView,
-  type PendingLicenseLink,
+  type GateStep,
 } from './components/LicenseGateView';
-import { auth } from './lib/firebaseAuth';
+import { auth, isAllowedAuthSession } from './lib/firebaseAuth';
 import {
-  activateLicenseKey,
+  authenticateAdminEmailForGate,
   authenticateGoogleForGate,
   bindGoogleAccountToLicense,
   checkLicenseSession,
@@ -16,22 +16,34 @@ import {
 } from './services/licenseService';
 
 // Strictly defer loading the main Luffi application (and all Firestore, catalog,
-// navigation, player, and admin modules) until server-side license + Google verification succeeds.
+// navigation, player, and admin modules) until server-side license + account verification succeeds.
 const LuffiMainApp = lazy(() => import('./LuffiMainApp'));
 
 type GateStatus = 'checking' | 'locked' | 'authorized';
 
 export default function App() {
   const [status, setStatus] = useState<GateStatus>('checking');
+  const [gateStep, setGateStep] = useState<GateStep>('signin');
   const [gateError, setGateError] = useState<string | null>(null);
-  const [pendingLink, setPendingLink] = useState<PendingLicenseLink | null>(null);
-  const [currentGoogleEmail, setCurrentGoogleEmail] = useState<string | null>(
-    () => auth.currentUser?.email ?? null
-  );
+  const [signedInEmail, setSignedInEmail] = useState<string | null>(null);
+  const [currentGoogleEmail, setCurrentGoogleEmail] = useState<string | null>(() => {
+    const u = auth.currentUser;
+    return u && isAllowedAuthSession(u) ? u.email ?? null : null;
+  });
   const lastRevalidateAtRef = useRef<number>(0);
 
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, (user) => {
+      if (user && !isAllowedAuthSession(user)) {
+        void signOut(auth);
+        setCurrentGoogleEmail(null);
+        setSignedInEmail(null);
+        setGateStep('signin');
+        setGateError(
+          'Email sign-in is disabled for non-admin accounts. Please use Sign in with Google.'
+        );
+        return;
+      }
       setCurrentGoogleEmail(user?.email ?? null);
     });
     return () => unsubscribe();
@@ -41,30 +53,35 @@ export default function App() {
     if (isInitialCheck) {
       setStatus('checking');
 
-      // Handle mobile Google OAuth redirect completion before checking cookie/session
+      // Complete mobile Google OAuth redirect if returning from signInWithRedirect
       const redirectOutcome = await completePendingGoogleRedirectIfAny();
       if (redirectOutcome.handled) {
         const res = redirectOutcome.response;
         if (res?.authorized) {
           lastRevalidateAtRef.current = Date.now();
-          setPendingLink(null);
           setGateError(null);
           setStatus('authorized');
           return;
         }
-        if (
-          redirectOutcome.pendingState?.mode === 'bind' &&
-          res?.errorCode !== 'PENDING_EXPIRED' &&
-          res?.errorCode !== 'MISSING_KEY'
-        ) {
-          setPendingLink({
-            pendingToken: redirectOutcome.pendingState.pendingToken,
-            keyHint: redirectOutcome.pendingState.keyHint,
-            alreadyBound: redirectOutcome.pendingState.alreadyBound,
-          });
-        } else {
-          setPendingLink(null);
+        if (res?.errorCode === 'NO_BOUND_KEY') {
+          setSignedInEmail(
+            redirectOutcome.signedInEmail || res.googleEmail || auth.currentUser?.email || null
+          );
+          setGateStep('key');
+          setGateError(null);
+          setStatus('locked');
+          return;
         }
+        if (res?.errorCode === 'REVOKED_KEY' || res?.errorCode === 'EXPIRED_KEY') {
+          setSignedInEmail(
+            redirectOutcome.signedInEmail || res.googleEmail || auth.currentUser?.email || null
+          );
+          setGateStep('key');
+          setGateError(res.error || 'Please enter a valid license key.');
+          setStatus('locked');
+          return;
+        }
+        setGateStep('signin');
         setGateError(res?.error || 'Google authentication failed. Please try again.');
         setStatus('locked');
         return;
@@ -74,10 +91,10 @@ export default function App() {
     const res = await checkLicenseSession();
     lastRevalidateAtRef.current = Date.now();
     if (res.authorized) {
-      setPendingLink(null);
       setGateError(null);
       setStatus('authorized');
     } else {
+      setGateStep('signin');
       setGateError(res.error || null);
       setStatus('locked');
     }
@@ -99,45 +116,45 @@ export default function App() {
     return () => document.removeEventListener('visibilitychange', handleVisibility);
   }, [status, verifyAccess]);
 
-  const handleActivate = useCallback(async (licenseKey: string) => {
-    const res = await activateLicenseKey(licenseKey);
-    if (res.requiresGoogleLink && res.pendingToken) {
-      setGateError(null);
-      setPendingLink({
-        pendingToken: res.pendingToken,
-        keyHint: res.keyHint,
-        alreadyBound: res.alreadyBound,
-      });
-      return { authorized: false, requiresGoogleLink: true };
-    }
-    if (res.authorized) {
-      lastRevalidateAtRef.current = Date.now();
-      setPendingLink(null);
-      setGateError(null);
-      setStatus('authorized');
-      return { authorized: true };
-    }
-    const message = res.error || 'Invalid license key.';
-    setGateError(message);
-    return { authorized: false, error: message };
-  }, []);
-
-  const handleBindGoogle = useCallback(
-    async (useExistingAccount = false) => {
-      if (!pendingLink) {
-        return {
-          authorized: false,
-          error: 'Please enter your license key first.',
-        };
+  const handleAccountLookupOutcome = useCallback(
+    (
+      res: Awaited<ReturnType<typeof unlockWithGoogleAccount>>,
+      accountEmail: string
+    ) => {
+      if (res.authorized) {
+        lastRevalidateAtRef.current = Date.now();
+        setGateError(null);
+        setSignedInEmail(null);
+        setStatus('authorized');
+        return { authorized: true };
       }
 
+      if (res.errorCode === 'NO_BOUND_KEY') {
+        setSignedInEmail(accountEmail || res.googleEmail || null);
+        setGateStep('key');
+        setGateError(null);
+        return { authorized: false, needsKey: true };
+      }
+
+      if (res.errorCode === 'REVOKED_KEY' || res.errorCode === 'EXPIRED_KEY') {
+        setSignedInEmail(accountEmail || res.googleEmail || null);
+        setGateStep('key');
+        const msg = res.error || 'Your linked key is no longer active. Enter a new key.';
+        setGateError(msg);
+        return { authorized: false, needsKey: true, error: msg };
+      }
+
+      const message = res.error || 'Unable to verify account license.';
+      setGateError(message);
+      return { authorized: false, error: message };
+    },
+    []
+  );
+
+  const handleGoogleSignIn = useCallback(
+    async (useExistingAccount = false) => {
       const googleAuth = await authenticateGoogleForGate(
-        {
-          mode: 'bind',
-          pendingToken: pendingLink.pendingToken,
-          keyHint: pendingLink.keyHint,
-          alreadyBound: pendingLink.alreadyBound,
-        },
+        { mode: 'login' },
         { useExistingIfSignedIn: useExistingAccount }
       );
 
@@ -145,58 +162,58 @@ export default function App() {
         return { authorized: false, redirected: true };
       }
 
-      const res = await bindGoogleAccountToLicense({
-        pendingToken: pendingLink.pendingToken,
-        keyHint: pendingLink.keyHint,
-        firebaseIdToken: googleAuth.idToken,
-      });
-
-      if (res.authorized) {
-        lastRevalidateAtRef.current = Date.now();
-        setPendingLink(null);
-        setGateError(null);
-        setStatus('authorized');
-        return { authorized: true };
-      }
-
-      const message = res.error || 'Unable to bind license key to this Google account.';
-      if (res.errorCode === 'PENDING_EXPIRED' || res.errorCode === 'MISSING_KEY') {
-        setPendingLink(null);
-      }
-      setGateError(message);
-      return { authorized: false, error: message };
+      const res = await unlockWithGoogleAccount(googleAuth.idToken);
+      return handleAccountLookupOutcome(res, googleAuth.email);
     },
-    [pendingLink]
+    [handleAccountLookupOutcome]
   );
 
-  const handleGoogleUnlock = useCallback(async (useExistingAccount = false) => {
-    const googleAuth = await authenticateGoogleForGate(
-      { mode: 'login' },
-      { useExistingIfSignedIn: useExistingAccount }
-    );
+  const handleAdminSignIn = useCallback(
+    async (email: string, password: string) => {
+      const adminAuth = await authenticateAdminEmailForGate(email, password);
+      const res = await unlockWithGoogleAccount(adminAuth.idToken);
+      return handleAccountLookupOutcome(res, adminAuth.email);
+    },
+    [handleAccountLookupOutcome]
+  );
 
-    if (googleAuth.redirected) {
-      return { authorized: false, redirected: true };
+  const handleBindKey = useCallback(async (licenseKey: string) => {
+    const activeUser = auth.currentUser;
+    if (!activeUser || !isAllowedAuthSession(activeUser)) {
+      setGateStep('signin');
+      const msg = 'Please sign in first to link your license key.';
+      setGateError(msg);
+      return { authorized: false, error: msg };
     }
 
-    const res = await unlockWithGoogleAccount(googleAuth.idToken);
+    const idToken = await activeUser.getIdToken(true);
+    const res = await bindGoogleAccountToLicense({
+      licenseKey,
+      firebaseIdToken: idToken,
+    });
+
     if (res.authorized) {
       lastRevalidateAtRef.current = Date.now();
-      setPendingLink(null);
       setGateError(null);
+      setSignedInEmail(null);
       setStatus('authorized');
       return { authorized: true };
     }
 
-    const message =
-      res.error || 'No license key is linked to this Google account yet.';
+    const message = res.error || 'Invalid license key.';
     setGateError(message);
     return { authorized: false, error: message };
   }, []);
 
-  const handleBackToKey = useCallback(() => {
-    setPendingLink(null);
+  const handleSwitchAccount = useCallback(async () => {
+    try {
+      await signOut(auth);
+    } catch {
+      // ignore signOut failure
+    }
+    setSignedInEmail(null);
     setGateError(null);
+    setGateStep('signin');
   }, []);
 
   if (status === 'checking') {
@@ -206,13 +223,14 @@ export default function App() {
   if (status !== 'authorized') {
     return (
       <LicenseGateView
+        step={gateStep}
         initialError={gateError}
-        pendingLink={pendingLink}
+        signedInEmail={signedInEmail}
         currentGoogleEmail={currentGoogleEmail}
-        onActivate={handleActivate}
-        onBindGoogle={handleBindGoogle}
-        onGoogleUnlock={handleGoogleUnlock}
-        onBackToKey={handleBackToKey}
+        onGoogleSignIn={handleGoogleSignIn}
+        onAdminSignIn={handleAdminSignIn}
+        onBindKey={handleBindKey}
+        onSwitchAccount={handleSwitchAccount}
       />
     );
   }

@@ -35,7 +35,19 @@ interface VerifiedGoogleUser {
 
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days max ceiling (always revalidated against DB)
 const PENDING_LINK_TTL_MS = 15 * 60 * 1000; // 15 min window to finish Google sign-in after key check
-const KEY_COLUMNS = ['key', 'license_key', 'code', 'token'] as const;
+const KEY_COLUMNS = [
+  'key',
+  'license_key',
+  'code',
+  'token',
+  'key_code',
+  'access_key',
+  'license',
+  'licenseKey',
+  'license_code',
+  'secret',
+  'value',
+] as const;
 const DEFAULT_FIREBASE_PROJECT_ID = 'aliveinternet-2be17';
 
 let cachedGoogleJwks: { keys: Array<Record<string, unknown>>; expiresAt: number } | null = null;
@@ -225,8 +237,11 @@ async function verifyFirebaseIdToken(idToken: string): Promise<VerifiedGoogleUse
   if (payload.iat && payload.iat > nowSec + 300) {
     throw new Error('Authentication token timestamp invalid.');
   }
+  const ADMIN_EMAILS = new Set(['sapnalalwani0000@gmail.com', 'tanishqlalwani202@gmail.com']);
   const signInProvider = String(payload.firebase?.sign_in_provider || '').toLowerCase();
-  if (signInProvider !== 'google.com') {
+  const emailLower = String(payload.email || '').trim().toLowerCase();
+  const isAdminPasswordLogin = signInProvider === 'password' && ADMIN_EMAILS.has(emailLower);
+  if (signInProvider !== 'google.com' && !isAdminPasswordLogin) {
     throw new Error('Google sign-in is required to link or unlock a license key.');
   }
 
@@ -329,7 +344,7 @@ function evaluateKeyRowForPrecheck(row: Record<string, unknown>): {
 } | { valid: false; errorCode: string; error: string } {
   const keyId = String(row.id ?? row.key ?? row.code ?? '');
   const status = String(row.status ?? 'active').trim().toLowerCase();
-  const revoked = Boolean(row.revoked) || Boolean(row.is_revoked);
+  const revoked = Boolean(row.revoked) || Boolean(row.is_revoked) || row.is_active === false;
   const usedFlag = Boolean(row.used) || Boolean(row.is_used);
   const expiresAtRaw = (row.expires_at ?? row.expired_at ?? null) as string | null;
   const maxAct = Math.max(1, Number(row.max_activations ?? row.max_uses ?? 1) || 1);

@@ -9,6 +9,7 @@ import {
   formatAuthError,
   googleProvider,
   popupResolver,
+  signInWithAdminPassword,
 } from '../lib/firebaseAuth';
 
 export interface LicenseStatusResponse {
@@ -167,7 +168,6 @@ async function callSupabaseEdgeFunction(
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
       apikey: anonKey,
-      'x-luffi-device-id': deviceId,
     };
     if (anonKey.split('.').length === 3) {
       headers.Authorization = `Bearer ${anonKey}`;
@@ -179,7 +179,7 @@ async function callSupabaseEdgeFunction(
       body: JSON.stringify(payload),
     });
     const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
-    if (res.status === 404) {
+    if (res.status === 404 || data.code === 'NOT_FOUND') {
       return {
         ok: false,
         status: 502,
@@ -351,13 +351,24 @@ export async function activateLicenseKey(licenseKey: string): Promise<LicenseSta
   };
 }
 
-// Step 2: Cryptographically bind the validated license key to the signed-in Google account
+// Step 2: Cryptographically bind the validated license key to the signed-in account
 export async function bindGoogleAccountToLicense(params: {
-  pendingToken: string;
+  pendingToken?: string;
+  licenseKey?: string;
   keyHint?: string;
   firebaseIdToken: string;
 }): Promise<LicenseStatusResponse> {
+  const cleanKey = params.licenseKey?.trim() || '';
+  if (!params.pendingToken && !cleanKey) {
+    return {
+      authorized: false,
+      errorCode: 'MISSING_KEY',
+      error: 'Please enter your license key.',
+    };
+  }
+
   const deviceId = getOrCreateDeviceId();
+  const keyHint = params.keyHint || (cleanKey ? maskKeyHint(cleanKey) : '••••');
 
   // 1. Primary path: backend proxy sets HttpOnly cookie
   try {
@@ -369,8 +380,9 @@ export async function bindGoogleAccountToLicense(params: {
         'x-luffi-device-id': deviceId,
       },
       body: JSON.stringify({
-        pendingToken: params.pendingToken,
-        keyHint: params.keyHint,
+        pendingToken: params.pendingToken || undefined,
+        licenseKey: cleanKey || undefined,
+        keyHint,
         firebaseIdToken: params.firebaseIdToken,
         deviceId,
       }),
@@ -385,7 +397,7 @@ export async function bindGoogleAccountToLicense(params: {
       return {
         authorized: false,
         errorCode: data.errorCode || 'BIND_FAILED',
-        error: data.error || 'Unable to bind license key to Google account.',
+        error: data.error || 'Unable to bind license key to this account.',
       };
     }
   } catch {
@@ -396,7 +408,8 @@ export async function bindGoogleAccountToLicense(params: {
   const edgeRes = await callSupabaseEdgeFunction(
     {
       action: 'bind_google',
-      pendingToken: params.pendingToken,
+      pendingToken: params.pendingToken || undefined,
+      licenseKey: cleanKey || undefined,
       firebaseIdToken: params.firebaseIdToken,
       deviceId,
     },
@@ -407,14 +420,14 @@ export async function bindGoogleAccountToLicense(params: {
     return {
       authorized: false,
       errorCode: String(edgeRes.data.errorCode || 'BIND_FAILED'),
-      error: String(edgeRes.data.error || 'Unable to bind license key to Google account.'),
+      error: String(edgeRes.data.error || 'Unable to bind license key to this account.'),
     };
   }
 
   writeStoredEdgeSessionToken(edgeRes.data.sessionToken);
   return {
     authorized: true,
-    keyHint: params.keyHint || '••••',
+    keyHint,
     boundEmail: typeof edgeRes.data.boundEmail === 'string' ? edgeRes.data.boundEmail : undefined,
     tier: String(edgeRes.data.tier || 'standard'),
     expiresAt: (edgeRes.data.expiresAt ?? null) as string | null,
@@ -532,10 +545,23 @@ export async function authenticateGoogleForGate(
   }
 }
 
+export async function authenticateAdminEmailForGate(
+  email: string,
+  password: string
+): Promise<{ idToken: string; email: string }> {
+  const cred = await signInWithAdminPassword(email, password);
+  const idToken = await cred.user.getIdToken(true);
+  return {
+    idToken,
+    email: cred.user.email || email.trim().toLowerCase(),
+  };
+}
+
 export async function completePendingGoogleRedirectIfAny(): Promise<{
   handled: boolean;
   response?: LicenseStatusResponse;
   pendingState?: PendingGoogleRedirectState | null;
+  signedInEmail?: string;
 }> {
   const pendingState = consumePendingGoogleRedirect();
   let redirectCred = null;
@@ -560,6 +586,7 @@ export async function completePendingGoogleRedirectIfAny(): Promise<{
     return { handled: false };
   }
 
+  const signedInEmail = redirectCred.user.email || '';
   const idToken = await redirectCred.user.getIdToken(true);
   if (pendingState.mode === 'bind') {
     const response = await bindGoogleAccountToLicense({
@@ -567,9 +594,9 @@ export async function completePendingGoogleRedirectIfAny(): Promise<{
       keyHint: pendingState.keyHint,
       firebaseIdToken: idToken,
     });
-    return { handled: true, pendingState, response };
+    return { handled: true, pendingState, response, signedInEmail };
   }
 
   const response = await unlockWithGoogleAccount(idToken);
-  return { handled: true, pendingState, response };
+  return { handled: true, pendingState, response, signedInEmail };
 }
