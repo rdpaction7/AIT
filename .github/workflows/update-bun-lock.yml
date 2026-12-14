@@ -2,8 +2,6 @@ name: Update Bun Lockfile
 
 on:
   push:
-    paths:
-      - "package.json"
   workflow_dispatch:
 
 permissions:
