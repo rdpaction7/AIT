@@ -23,6 +23,7 @@ import {
   type User,
 } from 'firebase/auth';
 import { auth, formatAuthError, googleProvider, isAllowedAuthSession, popupResolver, signInWithAdminPassword } from './lib/firebase';
+import { logoutLicenseSession } from './services/licenseService';
 import {
   DEFAULT_HOMEPAGE_SECTIONS,
   DEFAULT_PREFERENCES,
@@ -150,7 +151,7 @@ function parsePathnameToView(pathname: string): AppView | null {
   return null;
 }
 
-export default function App() {
+export default function App({ onSignedOut }: { onSignedOut?: () => void } = {}) {
   // Auth & User state
   const [authReady, setAuthReady] = useState(false);
   const [authLoading, setAuthLoading] = useState(false);
@@ -458,6 +459,7 @@ export default function App() {
     const unsub = onAuthStateChanged(auth, (firebaseUser) => {
       if (firebaseUser && !isAllowedAuthSession(firebaseUser)) {
         void signOut(auth);
+        void logoutLicenseSession();
         setUser(null);
         setAuthReady(true);
         setAuthError({
@@ -475,6 +477,7 @@ export default function App() {
         setAudioIndex(0);
         void fetch('/api/player/revoke', { method: 'POST', credentials: 'include' }).catch(() => {});
         void refreshPremiumState();
+        onSignedOut?.();
         return;
       }
 
@@ -617,8 +620,10 @@ export default function App() {
     setAudioQueue([]);
     setAudioIndex(0);
     await fetch('/api/player/revoke', { method: 'POST', credentials: 'include' }).catch(() => {});
+    await logoutLicenseSession();
     await signOut(auth);
     switchTab('home');
+    onSignedOut?.();
   };
 
   const handleToggleBookmark = async (item: MediaItem) => {

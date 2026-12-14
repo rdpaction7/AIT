@@ -50,6 +50,7 @@ const KEY_COLUMNS = [
 ] as const;
 const DEFAULT_FIREBASE_PROJECT_ID = 'aliveinternet-2be17';
 const ADMIN_EMAILS = new Set(['sapnalalwani0000@gmail.com', 'tanishqlalwani202@gmail.com']);
+const DAILY_KEY_QUOTA = 1000;
 
 let cachedGoogleJwks: { keys: Array<Record<string, unknown>>; expiresAt: number } | null = null;
 
@@ -306,6 +307,38 @@ async function supabaseRestFetch(
     headers.set('Content-Type', 'application/json');
   }
   return fetch(`${base}${restPath}`, { ...init, headers });
+}
+
+function getUtcDayStartIso(): string {
+  const now = new Date();
+  return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate())).toISOString();
+}
+
+async function countTodayActivatedKeys(
+  supabaseUrl: string,
+  serviceRoleKey: string
+): Promise<number> {
+  try {
+    const dayStart = getUtcDayStartIso();
+    const res = await supabaseRestFetch(
+      supabaseUrl,
+      serviceRoleKey,
+      `/rest/v1/keys?bound_at=gte.${encodeURIComponent(dayStart)}&select=id`,
+      {
+        method: 'HEAD',
+        headers: { Prefer: 'count=exact' },
+      }
+    );
+    const range = res.headers.get('content-range') || '';
+    const slashIdx = range.indexOf('/');
+    if (slashIdx !== -1) {
+      const total = Number(range.slice(slashIdx + 1));
+      if (Number.isFinite(total)) return total;
+    }
+  } catch {
+    // ignore count failure
+  }
+  return 0;
 }
 
 interface KeyRecordResult {
@@ -585,9 +618,10 @@ Deno.serve(async (req: Request) => {
     if (rpcRes.ok) {
       const rpcData = (await rpcRes.json()) as Record<string, unknown>;
       if (!rpcData?.valid) {
-        return jsonResponse(req, 403, {
+        const errCode = String(rpcData?.error_code || 'INVALID_KEY');
+        return jsonResponse(req, errCode === 'DAILY_QUOTA_EXCEEDED' ? 429 : 403, {
           valid: false,
-          errorCode: String(rpcData?.error_code || 'INVALID_KEY'),
+          errorCode: errCode,
           error: String(rpcData?.error_message || 'Invalid license key.'),
         });
       }
@@ -611,6 +645,16 @@ Deno.serve(async (req: Request) => {
           errorCode: checked.errorCode,
           error: checked.error,
         });
+      }
+      if (!checked.alreadyBound) {
+        const activatedToday = await countTodayActivatedKeys(supabaseUrl, serviceRoleKey);
+        if (activatedToday >= DAILY_KEY_QUOTA) {
+          return jsonResponse(req, 429, {
+            valid: false,
+            errorCode: 'DAILY_QUOTA_EXCEEDED',
+            error: `Daily quota of ${DAILY_KEY_QUOTA} keys per day has been reached. Please try again tomorrow.`,
+          });
+        }
       }
       keyId = checked.keyId;
       expiresAt = checked.expiresAt;
@@ -753,9 +797,10 @@ Deno.serve(async (req: Request) => {
     if (rpcRes.ok) {
       const rpcData = (await rpcRes.json()) as Record<string, unknown>;
       if (!rpcData?.valid) {
-        return jsonResponse(req, 403, {
+        const errCode = String(rpcData?.error_code || 'INVALID_KEY');
+        return jsonResponse(req, errCode === 'DAILY_QUOTA_EXCEEDED' ? 429 : 403, {
           valid: false,
-          errorCode: String(rpcData?.error_code || 'INVALID_KEY'),
+          errorCode: errCode,
           error: String(rpcData?.error_message || 'Unable to bind license key.'),
         });
       }
@@ -830,6 +875,15 @@ Deno.serve(async (req: Request) => {
     }
 
     if (!existingBoundUid && !existingBoundEmail) {
+      const activatedToday = await countTodayActivatedKeys(supabaseUrl, serviceRoleKey);
+      if (activatedToday >= DAILY_KEY_QUOTA) {
+        return jsonResponse(req, 429, {
+          valid: false,
+          errorCode: 'DAILY_QUOTA_EXCEEDED',
+          error: `Daily quota of ${DAILY_KEY_QUOTA} keys per day has been reached. Please try again tomorrow.`,
+        });
+      }
+
       const maxAct = Math.max(1, Number(row.max_activations ?? row.max_uses ?? 1) || 1);
       const curCount = Math.max(0, Number(row.activations_count ?? row.uses ?? 0) || 0);
       const patchBody: Record<string, unknown> = {

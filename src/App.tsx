@@ -13,6 +13,7 @@ import {
   bindGoogleAccountToLicense,
   checkLicenseSession,
   completePendingGoogleRedirectIfAny,
+  logoutLicenseSession,
   unlockWithGoogleAccount,
 } from './services/licenseService';
 
@@ -43,23 +44,53 @@ export default function App() {
     return u && isAllowedAuthSession(u) ? u.email ?? null : null;
   });
   const lastRevalidateAtRef = useRef<number>(0);
+  const statusRef = useRef<GateStatus>('checking');
+  const wasSignedInRef = useRef<boolean>(Boolean(auth.currentUser));
+
+  useEffect(() => {
+    statusRef.current = status;
+  }, [status]);
+
+  const handleSignedOut = useCallback(() => {
+    setCurrentGoogleEmail(null);
+    setSignedInEmail(null);
+    setGateError(null);
+    setGateStep('signin');
+    setStatus('locked');
+  }, []);
 
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, (user) => {
       if (user && !isAllowedAuthSession(user)) {
+        wasSignedInRef.current = false;
         void signOut(auth);
+        void logoutLicenseSession();
         setCurrentGoogleEmail(null);
         setSignedInEmail(null);
         setGateStep('signin');
         setGateError(
           'Email sign-in is disabled for non-admin accounts. Please use Sign in with Google.'
         );
+        setStatus('locked');
         return;
       }
-      setCurrentGoogleEmail(user?.email ?? null);
+
+      if (user) {
+        wasSignedInRef.current = true;
+        setCurrentGoogleEmail(user.email ?? null);
+        return;
+      }
+
+      const previouslySignedIn = wasSignedInRef.current;
+      wasSignedInRef.current = false;
+      setCurrentGoogleEmail(null);
+      if (previouslySignedIn && statusRef.current === 'authorized') {
+        void logoutLicenseSession();
+        handleSignedOut();
+      }
     });
     return () => unsubscribe();
-  }, []);
+  }, [handleSignedOut]);
 
   const verifyAccess = useCallback(async (isInitialCheck = false) => {
     if (isInitialCheck) {
@@ -244,10 +275,12 @@ export default function App() {
 
   const handleSwitchAccount = useCallback(async () => {
     try {
+      await logoutLicenseSession();
       await signOut(auth);
     } catch {
       // ignore signOut failure
     }
+    setCurrentGoogleEmail(null);
     setSignedInEmail(null);
     setGateError(null);
     setGateStep('signin');
@@ -286,7 +319,7 @@ export default function App() {
 
   return (
     <Suspense fallback={<LicenseCheckingScreen />}>
-      <LuffiMainApp />
+      <LuffiMainApp onSignedOut={handleSignedOut} />
     </Suspense>
   );
 }

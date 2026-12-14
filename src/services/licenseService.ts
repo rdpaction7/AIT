@@ -214,6 +214,18 @@ async function callSupabaseEdgeFunction(
   }
 }
 
+export async function logoutLicenseSession(): Promise<void> {
+  writeStoredEdgeSessionToken('');
+  try {
+    await fetch('/api/license/logout', {
+      method: 'POST',
+      credentials: 'include',
+    });
+  } catch {
+    // Backend unavailable on static hosting; local token already cleared
+  }
+}
+
 export async function checkLicenseSession(): Promise<LicenseStatusResponse> {
   const deviceId = getOrCreateDeviceId();
 
