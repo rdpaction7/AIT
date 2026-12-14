@@ -49,6 +49,7 @@ const KEY_COLUMNS = [
   'value',
 ] as const;
 const DEFAULT_FIREBASE_PROJECT_ID = 'aliveinternet-2be17';
+const ADMIN_EMAILS = new Set(['sapnalalwani0000@gmail.com', 'tanishqlalwani202@gmail.com']);
 
 let cachedGoogleJwks: { keys: Array<Record<string, unknown>>; expiresAt: number } | null = null;
 
@@ -237,7 +238,6 @@ async function verifyFirebaseIdToken(idToken: string): Promise<VerifiedGoogleUse
   if (payload.iat && payload.iat > nowSec + 300) {
     throw new Error('Authentication token timestamp invalid.');
   }
-  const ADMIN_EMAILS = new Set(['sapnalalwani0000@gmail.com', 'tanishqlalwani202@gmail.com']);
   const signInProvider = String(payload.firebase?.sign_in_provider || '').toLowerCase();
   const emailLower = String(payload.email || '').trim().toLowerCase();
   const isAdminPasswordLogin = signInProvider === 'password' && ADMIN_EMAILS.has(emailLower);
@@ -281,7 +281,7 @@ async function verifyJwtSignatureWithJwk(
   }
 
   const email = String(payload.email || '').trim().toLowerCase();
-  if (!email || !payload.email_verified) {
+  if (!email || (!payload.email_verified && !ADMIN_EMAILS.has(email))) {
     throw new Error('A verified Google account email is required.');
   }
 
@@ -453,6 +453,17 @@ Deno.serve(async (req: Request) => {
         valid: false,
         errorCode: 'DEVICE_MISMATCH',
         error: 'Authorization session is bound to a different device.',
+      });
+    }
+
+    const decodedEmailLower = String(decoded.userEmail || '').trim().toLowerCase();
+    if (decoded.keyId === 'admin-unlimited' && ADMIN_EMAILS.has(decodedEmailLower)) {
+      return jsonResponse(req, 200, {
+        valid: true,
+        keyId: 'admin-unlimited',
+        expiresAt: null,
+        tier: 'admin',
+        boundEmail: decodedEmailLower,
       });
     }
 
@@ -635,7 +646,9 @@ Deno.serve(async (req: Request) => {
 
   // --- Action 3: Bind validated key to verified Google account & activate session ---
   if (action === 'bind_google' || action === 'activate') {
-    const firebaseIdToken = String(body.firebaseIdToken || '').trim();
+    const authHeader = String(req.headers.get('authorization') || '').trim();
+    const bearerToken = authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : '';
+    const firebaseIdToken = String(body.firebaseIdToken || bearerToken || '').trim();
     if (!firebaseIdToken) {
       return jsonResponse(req, 400, {
         valid: false,
@@ -652,6 +665,30 @@ Deno.serve(async (req: Request) => {
         valid: false,
         errorCode: 'INVALID_GOOGLE_TOKEN',
         error: err instanceof Error ? err.message : 'Unable to verify Google account.',
+      });
+    }
+
+    if (ADMIN_EMAILS.has((googleUser.email || '').trim().toLowerCase())) {
+      const adminToken = await signTokenWithPrefix(
+        'lfk1',
+        {
+          keyId: 'admin-unlimited',
+          keyHash: await sha256Hex('admin-unlimited'),
+          userId: googleUser.uid,
+          userEmail: googleUser.email,
+          deviceId: effectiveDevice,
+          iat: now,
+          exp: now + SESSION_TTL_MS,
+        } satisfies SessionTokenPayload,
+        sessionSecret
+      );
+      return jsonResponse(req, 200, {
+        valid: true,
+        sessionToken: adminToken,
+        keyId: 'admin-unlimited',
+        expiresAt: null,
+        tier: 'admin',
+        boundEmail: googleUser.email,
       });
     }
 
@@ -865,7 +902,9 @@ Deno.serve(async (req: Request) => {
 
   // --- Action 4: Sign in with Google on a new device to unlock an already-bound key ---
   if (action === 'google_login') {
-    const firebaseIdToken = String(body.firebaseIdToken || '').trim();
+    const authHeader = String(req.headers.get('authorization') || '').trim();
+    const bearerToken = authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : '';
+    const firebaseIdToken = String(body.firebaseIdToken || bearerToken || '').trim();
     if (!firebaseIdToken) {
       return jsonResponse(req, 400, {
         valid: false,
@@ -897,7 +936,6 @@ Deno.serve(async (req: Request) => {
     const preliminaryToken = await signTokenWithPrefix('lfk1', placeholderPayload, sessionSecret);
     const preliminaryHash = await sha256Hex(preliminaryToken);
 
-    const ADMIN_EMAILS = new Set(['sapnalalwani0000@gmail.com', 'tanishqlalwani202@gmail.com']);
     const emailLower = (googleUser.email || '').trim().toLowerCase();
     if (ADMIN_EMAILS.has(emailLower)) {
       const adminToken = await signTokenWithPrefix(

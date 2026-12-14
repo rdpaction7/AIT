@@ -11,6 +11,135 @@ const LIC_ROOT_DIR = path.resolve(__licDirname, '..');
 const LICENSE_COOKIE_NAME = 'luffi_lic';
 const LICENSE_SESSION_MAX_MS = 30 * 24 * 60 * 60 * 1000; // 30 days max ceiling
 const VALIDATED_CACHE_TTL_MS = 30 * 1000; // 30s micro-cache for rapid API bursts (bypassed on refresh check)
+const ADMIN_EMAILS = new Set(['sapnalalwani0000@gmail.com', 'tanishqlalwani202@gmail.com']);
+const DEFAULT_FIREBASE_PROJECT_ID = 'aliveinternet-2be17';
+
+let cachedServerGoogleJwks: { keys: Array<Record<string, unknown>>; expiresAt: number } | null = null;
+let cachedFirebaseProjectId: string | null = null;
+
+function isAdminEmailServer(email?: string | null): boolean {
+  const clean = String(email || '').trim().toLowerCase();
+  return Boolean(clean && ADMIN_EMAILS.has(clean));
+}
+
+function getFirebaseProjectId(): string {
+  if (cachedFirebaseProjectId) return cachedFirebaseProjectId;
+  const envProj = (process.env.FIREBASE_PROJECT_ID || process.env.VITE_FIREBASE_PROJECT_ID || '').trim();
+  if (envProj) {
+    cachedFirebaseProjectId = envProj;
+    return envProj;
+  }
+  const candidates = [
+    path.resolve(LIC_ROOT_DIR, 'firebase-applet-config.json'),
+    path.resolve(process.cwd(), 'firebase-applet-config.json'),
+  ];
+  for (const p of candidates) {
+    try {
+      if (fs.existsSync(p)) {
+        const parsed = JSON.parse(fs.readFileSync(p, 'utf8')) as { projectId?: string };
+        if (parsed.projectId?.trim()) {
+          cachedFirebaseProjectId = parsed.projectId.trim();
+          return cachedFirebaseProjectId;
+        }
+      }
+    } catch {
+      // ignore and try next path
+    }
+  }
+  cachedFirebaseProjectId = DEFAULT_FIREBASE_PROJECT_ID;
+  return cachedFirebaseProjectId;
+}
+
+async function fetchServerGoogleJwks(): Promise<Array<Record<string, unknown>>> {
+  if (cachedServerGoogleJwks && Date.now() < cachedServerGoogleJwks.expiresAt) {
+    return cachedServerGoogleJwks.keys;
+  }
+  const res = await fetch(
+    'https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com'
+  );
+  if (!res.ok) {
+    throw new Error('Failed to fetch Google signing certificates.');
+  }
+  const cacheControl = res.headers.get('cache-control') || '';
+  const maxAgeMatch = cacheControl.match(/max-age=(\d+)/i);
+  const ttlMs = maxAgeMatch ? Math.min(3600, Number(maxAgeMatch[1])) * 1000 : 300_000;
+  const json = (await res.json()) as { keys?: Array<Record<string, unknown>> };
+  const keys = Array.isArray(json.keys) ? json.keys : [];
+  cachedServerGoogleJwks = { keys, expiresAt: Date.now() + ttlMs };
+  return keys;
+}
+
+async function verifyFirebaseIdTokenServer(
+  idToken: string
+): Promise<{ uid: string; email: string; emailVerified: boolean; signInProvider: string } | null> {
+  try {
+    const parts = idToken.trim().split('.');
+    if (parts.length !== 3) return null;
+    const header = JSON.parse(Buffer.from(parts[0], 'base64url').toString('utf8')) as {
+      alg?: string;
+      kid?: string;
+    };
+    const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8')) as {
+      iss?: string;
+      aud?: string;
+      sub?: string;
+      email?: string;
+      email_verified?: boolean;
+      exp?: number;
+      iat?: number;
+      firebase?: { sign_in_provider?: string };
+    };
+
+    const projectId = getFirebaseProjectId();
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (header.alg !== 'RS256' || !header.kid) return null;
+    if (payload.aud !== projectId) return null;
+    if (payload.iss !== `https://securetoken.google.com/${projectId}`) return null;
+    if (!payload.sub || typeof payload.sub !== 'string') return null;
+    if (!payload.exp || payload.exp <= nowSec) return null;
+    if (payload.iat && payload.iat > nowSec + 300) return null;
+
+    let jwks = await fetchServerGoogleJwks();
+    let jwk = jwks.find((k) => k.kid === header.kid);
+    if (!jwk) {
+      cachedServerGoogleJwks = null;
+      jwks = await fetchServerGoogleJwks();
+      jwk = jwks.find((k) => k.kid === header.kid);
+      if (!jwk) return null;
+    }
+
+    const publicKey = crypto.createPublicKey({ key: jwk as crypto.JsonWebKey, format: 'jwk' });
+    const ok = crypto.verify(
+      'RSA-SHA256',
+      Buffer.from(`${parts[0]}.${parts[1]}`, 'utf8'),
+      publicKey,
+      Buffer.from(parts[2], 'base64url')
+    );
+    if (!ok) return null;
+
+    const email = String(payload.email || '').trim().toLowerCase();
+    const signInProvider = String(payload.firebase?.sign_in_provider || '').toLowerCase();
+    const emailVerified = Boolean(payload.email_verified);
+    if (!email) return null;
+    if (signInProvider !== 'google.com' && !(signInProvider === 'password' && isAdminEmailServer(email))) {
+      return null;
+    }
+    // For admin email/password accounts, allow even if Firebase user wasn't flagged email_verified,
+    // while Google OAuth accounts always have email_verified: true.
+    if (!emailVerified && !isAdminEmailServer(email)) {
+      return null;
+    }
+
+    return {
+      uid: payload.sub,
+      email,
+      emailVerified,
+      signInProvider,
+    };
+  } catch {
+    return null;
+  }
+}
 
 export interface LicenseCookiePayload {
   edgeToken: string;
@@ -267,7 +396,13 @@ async function invokeEdgeVerifyLicense(
       'x-forwarded-for': forwardedFor,
       'user-agent': userAgent,
     };
-    if (isJwtFormat(cfg.bearerKey)) {
+    const firebaseJwt =
+      typeof payload.firebaseIdToken === 'string' && isJwtFormat(payload.firebaseIdToken)
+        ? payload.firebaseIdToken.trim()
+        : '';
+    if (firebaseJwt) {
+      headers.Authorization = `Bearer ${firebaseJwt}`;
+    } else if (isJwtFormat(cfg.bearerKey)) {
       headers.Authorization = `Bearer ${cfg.bearerKey}`;
     }
 
@@ -326,6 +461,20 @@ async function verifyLicenseRequest(
       authorized: false,
       errorCode: 'EXPIRED_KEY',
       error: 'Your license key has expired.',
+    };
+  }
+
+  if (
+    (sealed.edgeToken === 'admin-bypass' || sealed.keyId === 'admin-unlimited') &&
+    isAdminEmailServer(sealed.boundEmail)
+  ) {
+    return {
+      authorized: true,
+      keyId: 'admin-unlimited',
+      keyHint: sealed.keyHint || 'Admin',
+      boundEmail: sealed.boundEmail,
+      tier: 'admin',
+      expiresAt: null,
     };
   }
 
@@ -572,6 +721,24 @@ export function registerLicenseGateRoutes(app: express.Application): void {
     }
 
     const deviceId = resolveDeviceId(req, body.deviceId);
+    const verifiedUser = await verifyFirebaseIdTokenServer(firebaseIdToken);
+    if (verifiedUser && isAdminEmailServer(verifiedUser.email)) {
+      issueAuthorizedCookieResponse(
+        req,
+        res,
+        {
+          sessionToken: 'admin-bypass',
+          keyId: 'admin-unlimited',
+          tier: 'admin',
+          expiresAt: null,
+          boundEmail: verifiedUser.email,
+        },
+        'Admin',
+        deviceId
+      );
+      return;
+    }
+
     const edgeRes = await invokeEdgeVerifyLicense(
       {
         action: 'bind_google',
@@ -626,6 +793,24 @@ export function registerLicenseGateRoutes(app: express.Application): void {
     }
 
     const deviceId = resolveDeviceId(req, body.deviceId);
+    const verifiedUser = await verifyFirebaseIdTokenServer(firebaseIdToken);
+    if (verifiedUser && isAdminEmailServer(verifiedUser.email)) {
+      issueAuthorizedCookieResponse(
+        req,
+        res,
+        {
+          sessionToken: 'admin-bypass',
+          keyId: 'admin-unlimited',
+          tier: 'admin',
+          expiresAt: null,
+          boundEmail: verifiedUser.email,
+        },
+        'Admin',
+        deviceId
+      );
+      return;
+    }
+
     const edgeRes = await invokeEdgeVerifyLicense(
       {
         action: 'google_login',
@@ -638,13 +823,19 @@ export function registerLicenseGateRoutes(app: express.Application): void {
     );
 
     if (!edgeRes.ok || typeof edgeRes.data.sessionToken !== 'string') {
+      const explicitCode = typeof edgeRes.data.errorCode === 'string' ? edgeRes.data.errorCode : '';
+      const resolvedCode =
+        explicitCode || (edgeRes.status === 404 ? 'NO_BOUND_KEY' : 'AUTH_ERROR');
       res.status(edgeRes.status >= 400 ? edgeRes.status : 404).json({
         authorized: false,
-        errorCode: String(edgeRes.data.errorCode || 'NO_BOUND_KEY'),
+        errorCode: resolvedCode,
         error: String(
-          edgeRes.data.error || 'No license key is linked to this Google account yet.'
+          edgeRes.data.error ||
+            (resolvedCode === 'NO_BOUND_KEY'
+              ? 'No license key is linked to this Google account yet.'
+              : 'Unable to verify license status.')
         ),
-        googleEmail: edgeRes.data.googleEmail,
+        googleEmail: edgeRes.data.googleEmail || verifiedUser?.email,
       });
       return;
     }

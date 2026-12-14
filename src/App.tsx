@@ -6,7 +6,7 @@ import {
   LicenseGateView,
   type GateStep,
 } from './components/LicenseGateView';
-import { auth, isAllowedAuthSession } from './lib/firebaseAuth';
+import { auth, isAdminEmail, isAllowedAuthSession } from './lib/firebaseAuth';
 import {
   authenticateAdminEmailForGate,
   authenticateGoogleForGate,
@@ -105,11 +105,35 @@ export default function App() {
     if (res.authorized) {
       setGateError(null);
       setStatus('authorized');
-    } else {
-      setGateStep('signin');
-      setGateError(res.error || null);
-      setStatus('locked');
+      return;
     }
+
+    // If user is already signed into Firebase as an exempted admin email,
+    // immediately mint their admin session without prompting for a license key.
+    try {
+      await auth.authStateReady();
+    } catch {
+      // ignore
+    }
+    if (auth.currentUser && isAdminEmail(auth.currentUser.email)) {
+      try {
+        const idToken = await auth.currentUser.getIdToken(true);
+        const adminRes = await unlockWithGoogleAccount(idToken);
+        if (adminRes.authorized) {
+          lastRevalidateAtRef.current = Date.now();
+          setGateError(null);
+          setSignedInEmail(null);
+          setStatus('authorized');
+          return;
+        }
+      } catch {
+        // fall through to sign-in screen
+      }
+    }
+
+    setGateStep('signin');
+    setGateError(res.error || null);
+    setStatus('locked');
   }, []);
 
   useEffect(() => {

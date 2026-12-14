@@ -8,6 +8,7 @@ import {
   auth,
   formatAuthError,
   googleProvider,
+  isAdminEmail,
   popupResolver,
   signInWithAdminPassword,
 } from '../lib/firebaseAuth';
@@ -169,7 +170,13 @@ async function callSupabaseEdgeFunction(
       'Content-Type': 'application/json',
       apikey: anonKey,
     };
-    if (anonKey.split('.').length === 3) {
+    const firebaseJwt =
+      typeof payload.firebaseIdToken === 'string' && payload.firebaseIdToken.split('.').length === 3
+        ? payload.firebaseIdToken.trim()
+        : '';
+    if (firebaseJwt) {
+      headers.Authorization = `Bearer ${firebaseJwt}`;
+    } else if (anonKey.split('.').length === 3) {
       headers.Authorization = `Bearer ${anonKey}`;
     }
 
@@ -235,9 +242,44 @@ export async function checkLicenseSession(): Promise<LicenseStatusResponse> {
   }
 
   // 2. Static host fallback (e.g., Cloudflare Pages without /api backend):
-  //    Always revalidate the opaque session token against the Supabase Edge Function.
+  //    Always revalidate the opaque session token against the Supabase Edge Function,
+  //    or confirm active Firebase admin session.
   const token = readStoredEdgeSessionToken();
   if (!token) {
+    try {
+      await auth.authStateReady();
+    } catch {
+      // ignore
+    }
+    if (auth.currentUser && isAdminEmail(auth.currentUser.email)) {
+      writeStoredEdgeSessionToken('admin-bypass');
+      return {
+        authorized: true,
+        keyHint: 'Admin',
+        boundEmail: auth.currentUser.email || undefined,
+        tier: 'admin',
+        expiresAt: null,
+      };
+    }
+    return { authorized: false };
+  }
+
+  if (token === 'admin-bypass') {
+    try {
+      await auth.authStateReady();
+    } catch {
+      // ignore
+    }
+    if (auth.currentUser && isAdminEmail(auth.currentUser.email)) {
+      return {
+        authorized: true,
+        keyHint: 'Admin',
+        boundEmail: auth.currentUser.email || undefined,
+        tier: 'admin',
+        expiresAt: null,
+      };
+    }
+    writeStoredEdgeSessionToken('');
     return { authorized: false };
   }
 
@@ -473,6 +515,17 @@ export async function unlockWithGoogleAccount(
   }
 
   // 2. Static host fallback
+  if (auth.currentUser && isAdminEmail(auth.currentUser.email)) {
+    writeStoredEdgeSessionToken('admin-bypass');
+    return {
+      authorized: true,
+      keyHint: 'Admin',
+      boundEmail: auth.currentUser.email || undefined,
+      tier: 'admin',
+      expiresAt: null,
+    };
+  }
+
   const edgeRes = await callSupabaseEdgeFunction(
     {
       action: 'google_login',
@@ -483,10 +536,18 @@ export async function unlockWithGoogleAccount(
   );
 
   if (!edgeRes.ok || typeof edgeRes.data.sessionToken !== 'string') {
+    const explicitCode = typeof edgeRes.data.errorCode === 'string' ? edgeRes.data.errorCode : '';
+    const resolvedCode =
+      explicitCode || (edgeRes.status === 404 ? 'NO_BOUND_KEY' : 'AUTH_ERROR');
     return {
       authorized: false,
-      errorCode: String(edgeRes.data.errorCode || 'NO_BOUND_KEY'),
-      error: String(edgeRes.data.error || 'No license key is linked to this Google account yet.'),
+      errorCode: resolvedCode,
+      error: String(
+        edgeRes.data.error ||
+          (resolvedCode === 'NO_BOUND_KEY'
+            ? 'No license key is linked to this Google account yet.'
+            : 'Unable to verify license status.')
+      ),
       googleEmail:
         typeof edgeRes.data.googleEmail === 'string' ? edgeRes.data.googleEmail : undefined,
     };
