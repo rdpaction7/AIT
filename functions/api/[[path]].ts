@@ -16,6 +16,7 @@ import {
   resolveConsumetBookOrPdf,
 } from '../../server/consumetEngine.ts';
 import { handleProxyM3u8Request } from '../proxy_m3u8.ts';
+import { callSupabaseLicenseRpc } from '../lib/licenseValidator.ts';
 
 export interface PagesEnv {
   ASSETS?: { fetch(input: Request | string | URL, init?: RequestInit): Promise<Response> };
@@ -51,12 +52,13 @@ const LICENSE_COOKIE_NAME = 'luffi_lic';
 const PAUSE_EXPIRY_MS = 30 * 60 * 1000;
 const HARD_SESSION_MAX_MS = 12 * 60 * 60 * 1000;
 const LICENSE_SESSION_MAX_MS = 30 * 24 * 60 * 60 * 1000;
-const VALIDATED_CACHE_TTL_MS = 30 * 1000;
+const VALIDATED_CACHE_TTL_MS = 15 * 60 * 1000;
+const SESSION_REVALIDATE_TTL_MS = 5 * 60 * 1000;
 
 const revokedSessionIds = new Set<string>();
 const verifiedSessionCache = new Map<
   string,
-  { valid: boolean; verifiedAt: number; expiresAt: string | null; tier: string; keyId: string }
+  { valid: boolean; verifiedAt: number; expiresAt: string | null; tier: string; keyId: string; boundEmail?: string }
 >();
 let cachedGoogleJwks: { keys: Array<Record<string, unknown>>; expiresAt: number } | null = null;
 const streamKeyCache = new Map<string, Promise<CryptoKey>>();
@@ -103,6 +105,7 @@ interface LicenseCookiePayload {
   tier: string;
   expiresAt: string | null;
   iat: number;
+  lastVerifiedAt?: number;
   exp: number;
 }
 
@@ -629,32 +632,10 @@ async function verifyFirebaseIdTokenEdge(
   }
 }
 
-function getLicenseSupabaseConfig(env: PagesEnv) {
-  const url = (envStr(env, 'LICENSE_SUPABASE_URL') || licenseConfig.supabaseUrl || '').replace(/\/+$/, '');
-  const anonKey = envStr(env, 'LICENSE_SUPABASE_ANON_KEY') || licenseConfig.publishableKey || '';
-  const serviceRoleKey = envStr(env, 'LICENSE_SUPABASE_SERVICE_ROLE_KEY');
-  const edgeFunctionName = (
-    envStr(env, 'LICENSE_EDGE_FUNCTION_NAME') ||
-    licenseConfig.edgeFunctionName ||
-    'rapid-endpoint'
-  ).replace(/[^a-zA-Z0-9_-]/g, '');
-  return {
-    url,
-    anonKey,
-    serviceRoleKey,
-    edgeFunctionName: edgeFunctionName || 'rapid-endpoint',
-    bearerKey: serviceRoleKey || anonKey,
-  };
-}
-
 function maskLicenseKey(rawKey: string): string {
   const clean = rawKey.trim();
   if (clean.length <= 6) return '••••';
   return `${clean.slice(0, 4)}••••${clean.slice(-4)}`;
-}
-
-function isJwtFormat(token: string): boolean {
-  return token.split('.').length === 3;
 }
 
 async function invokeEdgeVerifyLicense(
@@ -664,74 +645,96 @@ async function invokeEdgeVerifyLicense(
   userAgent: string,
   forwardedFor: string
 ): Promise<{ ok: boolean; status: number; data: Record<string, unknown> }> {
-  const cfg = getLicenseSupabaseConfig(env);
-  if (!cfg.url || !cfg.bearerKey) {
-    return {
-      ok: false,
-      status: 503,
-      data: {
-        valid: false,
-        errorCode: 'LICENSE_NOT_CONFIGURED',
-        error: 'License verification is not configured on this server.',
-      },
-    };
-  }
+  return callSupabaseLicenseRpc(env, payload, {
+    deviceId,
+    userAgent,
+    forwardedFor,
+  });
+}
 
-  const endpoint = `${cfg.url}/functions/v1/${cfg.edgeFunctionName}`;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 12000);
+function getDefaultEdgeCache(): Cache | null {
   try {
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
-      apikey: cfg.bearerKey,
-      'x-luffi-device-id': deviceId,
-      'x-forwarded-for': forwardedFor,
-      'user-agent': userAgent,
-    };
-    const firebaseJwt =
-      typeof payload.firebaseIdToken === 'string' && isJwtFormat(payload.firebaseIdToken)
-        ? payload.firebaseIdToken.trim()
-        : '';
-    if (firebaseJwt) {
-      headers.Authorization = `Bearer ${firebaseJwt}`;
-    } else if (isJwtFormat(cfg.bearerKey)) {
-      headers.Authorization = `Bearer ${cfg.bearerKey}`;
-    }
-
-    const res = await fetch(endpoint, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(payload),
-      signal: controller.signal,
-    });
-    clearTimeout(timer);
-    const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
-    const isMissingFunction404 =
-      data.code === 'NOT_FOUND' ||
-      (res.status === 404 && !data.errorCode && typeof data.valid !== 'boolean');
-    if (isMissingFunction404) {
-      return {
-        ok: false,
-        status: 502,
-        data: {
-          valid: false,
-          errorCode: 'EDGE_FUNCTION_NOT_DEPLOYED',
-          error: `License Edge Function "${cfg.edgeFunctionName}" is not deployed yet on Supabase.`,
-        },
-      };
-    }
-    return { ok: res.ok && Boolean(data.valid), status: res.status, data };
+    const g = globalThis as unknown as { caches?: { default?: Cache } };
+    return g.caches?.default || null;
   } catch {
-    clearTimeout(timer);
-    return {
-      ok: false,
-      status: 502,
-      data: {
-        valid: false,
-        errorCode: 'EDGE_FUNCTION_UNREACHABLE',
-        error: 'Unable to reach license verification service. Please try again.',
-      },
+    return null;
+  }
+}
+
+async function readEdgeLicenseCache(cacheKey: string): Promise<{
+  valid: boolean;
+  verifiedAt: number;
+  expiresAt: string | null;
+  tier: string;
+  keyId: string;
+  boundEmail?: string;
+} | null> {
+  const mem = verifiedSessionCache.get(cacheKey);
+  if (mem) return mem;
+  const cfCache = getDefaultEdgeCache();
+  if (!cfCache) return null;
+  try {
+    const hit = await cfCache.match(`https://luffi-cache.internal/lic/${cacheKey}`);
+    if (!hit) return null;
+    const parsed = (await hit.json()) as {
+      valid: boolean;
+      verifiedAt: number;
+      expiresAt: string | null;
+      tier: string;
+      keyId: string;
+      boundEmail?: string;
     };
+    if (parsed && typeof parsed.verifiedAt === 'number') {
+      verifiedSessionCache.set(cacheKey, parsed);
+      return parsed;
+    }
+  } catch {
+    // ignore edge cache read failure
+  }
+  return null;
+}
+
+async function writeEdgeLicenseCache(
+  cacheKey: string,
+  entry: {
+    valid: boolean;
+    verifiedAt: number;
+    expiresAt: string | null;
+    tier: string;
+    keyId: string;
+    boundEmail?: string;
+  }
+): Promise<void> {
+  verifiedSessionCache.set(cacheKey, entry);
+  if (verifiedSessionCache.size > 2000) {
+    const oldest = verifiedSessionCache.keys().next().value;
+    if (oldest) verifiedSessionCache.delete(oldest);
+  }
+  const cfCache = getDefaultEdgeCache();
+  if (!cfCache) return;
+  try {
+    await cfCache.put(
+      `https://luffi-cache.internal/lic/${cacheKey}`,
+      new Response(JSON.stringify(entry), {
+        headers: {
+          'Content-Type': 'application/json',
+          'Cache-Control': `public, max-age=${Math.floor(VALIDATED_CACHE_TTL_MS / 1000)}`,
+        },
+      })
+    );
+  } catch {
+    // ignore edge cache write failure
+  }
+}
+
+async function deleteEdgeLicenseCache(cacheKey: string): Promise<void> {
+  verifiedSessionCache.delete(cacheKey);
+  const cfCache = getDefaultEdgeCache();
+  if (!cfCache) return;
+  try {
+    await cfCache.delete(`https://luffi-cache.internal/lic/${cacheKey}`);
+  } catch {
+    // ignore
   }
 }
 
@@ -749,7 +752,7 @@ async function resolveDeviceId(request: Request, bodyDeviceId?: string): Promise
 async function verifyLicenseRequest(
   request: Request,
   env: PagesEnv,
-  forceLiveCheck: boolean
+  forceLiveCheck: boolean | 'strict'
 ): Promise<LicenseVerifyResult & { upgradeCookie?: string }> {
   const cookies = parseCookies(request);
   const rawCookie = cookies[LICENSE_COOKIE_NAME] || '';
@@ -757,7 +760,8 @@ async function verifyLicenseRequest(
   const sealed = await unsealAesToken<LicenseCookiePayload>(licKey, 'lc1', rawCookie);
 
   if (sealed && sealed.exp && Date.now() <= sealed.exp) {
-    if (sealed.expiresAt && Date.parse(sealed.expiresAt) <= Date.now()) {
+    const now = Date.now();
+    if (sealed.expiresAt && Date.parse(sealed.expiresAt) <= now) {
       return {
         authorized: false,
         errorCode: 'EXPIRED_KEY',
@@ -779,9 +783,22 @@ async function verifyLicenseRequest(
       };
     }
 
+    const freshWindowMs = forceLiveCheck ? SESSION_REVALIDATE_TTL_MS : VALIDATED_CACHE_TTL_MS;
+    const cookieVerifiedAt = sealed.lastVerifiedAt ?? sealed.iat ?? 0;
+    if (forceLiveCheck !== 'strict' && cookieVerifiedAt && now - cookieVerifiedAt < freshWindowMs) {
+      return {
+        authorized: true,
+        keyId: sealed.keyId,
+        keyHint: sealed.keyHint,
+        boundEmail: sealed.boundEmail,
+        tier: sealed.tier,
+        expiresAt: sealed.expiresAt,
+      };
+    }
+
     const cacheKey = await sha256Hex(sealed.edgeToken);
-    const cached = verifiedSessionCache.get(cacheKey);
-    if (!forceLiveCheck && cached && Date.now() - cached.verifiedAt < VALIDATED_CACHE_TTL_MS) {
+    const cached = forceLiveCheck === 'strict' ? null : await readEdgeLicenseCache(cacheKey);
+    if (cached && now - cached.verifiedAt < freshWindowMs) {
       if (!cached.valid) {
         return {
           authorized: false,
@@ -789,13 +806,27 @@ async function verifyLicenseRequest(
           error: 'This license key is no longer active.',
         };
       }
+      let upgradeCookie: string | undefined;
+      if (now - cookieVerifiedAt >= 60_000) {
+        const refreshedMaxAge = Math.max(60, Math.floor((sealed.exp - now) / 1000));
+        const refreshedCookie = await sealAesToken(licKey, 'lc1', {
+          ...sealed,
+          expiresAt: cached.expiresAt,
+          tier: cached.tier,
+          keyId: cached.keyId,
+          boundEmail: cached.boundEmail || sealed.boundEmail,
+          lastVerifiedAt: cached.verifiedAt,
+        } satisfies LicenseCookiePayload);
+        upgradeCookie = formatCookie(request, LICENSE_COOKIE_NAME, '/', refreshedCookie, refreshedMaxAge);
+      }
       return {
         authorized: true,
         keyId: cached.keyId,
         keyHint: sealed.keyHint,
-        boundEmail: sealed.boundEmail,
+        boundEmail: cached.boundEmail || sealed.boundEmail,
         tier: cached.tier,
         expiresAt: cached.expiresAt,
+        upgradeCookie,
       };
     }
 
@@ -812,7 +843,7 @@ async function verifyLicenseRequest(
     );
 
     if (!edgeRes.ok) {
-      verifiedSessionCache.delete(cacheKey);
+      await deleteEdgeLicenseCache(cacheKey);
       return {
         authorized: false,
         errorCode: String(edgeRes.data.errorCode || 'INVALID_SESSION'),
@@ -820,22 +851,30 @@ async function verifyLicenseRequest(
       };
     }
 
+    const verifiedNow = Date.now();
     const expiresAt = (edgeRes.data.expiresAt ?? sealed.expiresAt ?? null) as string | null;
     const tier = String(edgeRes.data.tier || sealed.tier || 'standard');
     const keyId = String(edgeRes.data.keyId || sealed.keyId);
     const boundEmail = String(edgeRes.data.boundEmail || sealed.boundEmail || '');
 
-    verifiedSessionCache.set(cacheKey, {
+    await writeEdgeLicenseCache(cacheKey, {
       valid: true,
-      verifiedAt: Date.now(),
+      verifiedAt: verifiedNow,
       expiresAt,
       tier,
       keyId,
+      boundEmail,
     });
-    if (verifiedSessionCache.size > 2000) {
-      const oldest = verifiedSessionCache.keys().next().value;
-      if (oldest) verifiedSessionCache.delete(oldest);
-    }
+
+    const refreshedMaxAge = Math.max(60, Math.floor((sealed.exp - verifiedNow) / 1000));
+    const refreshedCookie = await sealAesToken(licKey, 'lc1', {
+      ...sealed,
+      keyId,
+      boundEmail,
+      tier,
+      expiresAt,
+      lastVerifiedAt: verifiedNow,
+    } satisfies LicenseCookiePayload);
 
     return {
       authorized: true,
@@ -844,6 +883,7 @@ async function verifyLicenseRequest(
       boundEmail,
       tier,
       expiresAt,
+      upgradeCookie: formatCookie(request, LICENSE_COOKIE_NAME, '/', refreshedCookie, refreshedMaxAge),
     };
   }
 
@@ -883,8 +923,18 @@ async function verifyLicenseRequest(
         tier,
         expiresAt,
         iat: now,
+        lastVerifiedAt: now,
         exp: cookieExpMs,
       };
+      const cacheKey = await sha256Hex(headerEdgeToken);
+      await writeEdgeLicenseCache(cacheKey, {
+        valid: true,
+        verifiedAt: now,
+        expiresAt,
+        tier,
+        keyId,
+        boundEmail,
+      });
       const sealedCookie = await sealAesToken(licKey, 'lc1', payload);
       return {
         authorized: true,
@@ -931,17 +981,19 @@ async function issueAuthorizedCookieResponse(
     tier: String(edgeData.tier || 'standard'),
     expiresAt,
     iat: now,
+    lastVerifiedAt: now,
     exp: cookieExpMs,
   };
 
   const sealedCookie = await sealAesToken(getLicenseAesKey(env), 'lc1', payload);
   const cacheKey = await sha256Hex(payload.edgeToken);
-  verifiedSessionCache.set(cacheKey, {
+  await writeEdgeLicenseCache(cacheKey, {
     valid: true,
     verifiedAt: now,
     expiresAt,
     tier: payload.tier,
     keyId: payload.keyId,
+    boundEmail,
   });
 
   return jsonResponse(
@@ -1719,7 +1771,10 @@ function applyCors(request: Request, response: Response): Response {
   });
 }
 
-async function handleApiRequestInner(context: PagesContext): Promise<Response> {
+async function handleApiRequestInner(
+  context: PagesContext,
+  extraCookies: string[]
+): Promise<Response> {
   const { request, env } = context;
   const reqUrl = new URL(request.url);
   const path = reqUrl.pathname;
@@ -1768,7 +1823,8 @@ async function handleApiRequestInner(context: PagesContext): Promise<Response> {
 
   // 2. License Gate Routes (/api/license/*)
   if (path === '/api/license/session' && method === 'GET') {
-    const result = await verifyLicenseRequest(request, env, true);
+    const strictForce = reqUrl.searchParams.get('force') === '1';
+    const result = await verifyLicenseRequest(request, env, strictForce ? 'strict' : true);
     if (!result.authorized) {
       return jsonResponse(
         {
@@ -2015,7 +2071,7 @@ async function handleApiRequestInner(context: PagesContext): Promise<Response> {
       rawCookie
     );
     if (sealed?.edgeToken) {
-      verifiedSessionCache.delete(await sha256Hex(sealed.edgeToken));
+      await deleteEdgeLicenseCache(await sha256Hex(sealed.edgeToken));
     }
     return jsonResponse(
       { authorized: false },
@@ -2028,6 +2084,9 @@ async function handleApiRequestInner(context: PagesContext): Promise<Response> {
   // Enforce license authorization for all remaining /api/* endpoints
   // (admin Firebase JWT Bearer token also grants access if cookie wasn't set yet)
   const licCheck = await verifyLicenseRequest(request, env, false);
+  if (licCheck.authorized && licCheck.upgradeCookie) {
+    extraCookies.push(licCheck.upgradeCookie);
+  }
   if (!licCheck.authorized) {
     const bearer = extractBearerToken(request, reqUrl);
     const bearerUser = bearer ? await verifyFirebaseIdTokenEdge(env, bearer) : null;
@@ -3318,6 +3377,18 @@ async function handleApiRequestInner(context: PagesContext): Promise<Response> {
 }
 
 export async function onRequest(context: PagesContext): Promise<Response> {
-  const res = await handleApiRequestInner(context);
+  const extraCookies: string[] = [];
+  let res = await handleApiRequestInner(context, extraCookies);
+  if (extraCookies.length > 0) {
+    const headers = new Headers(res.headers);
+    for (const c of extraCookies) {
+      if (c) headers.append('Set-Cookie', c);
+    }
+    res = new Response(res.body, {
+      status: res.status,
+      statusText: res.statusText,
+      headers,
+    });
+  }
   return applyCors(context.request, res);
 }

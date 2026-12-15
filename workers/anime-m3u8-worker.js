@@ -2644,29 +2644,1051 @@ async function handleProxyM3u8Request(request, proxyPath) {
   }
 }
 
+// functions/lib/licenseValidator.ts
+var SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1e3;
+var PENDING_LINK_TTL_MS = 15 * 60 * 1e3;
+var DAILY_KEY_QUOTA = 1e3;
+var ADMIN_EMAILS = /* @__PURE__ */ new Set(["sapnalalwani0000@gmail.com", "tanishqlalwani202@gmail.com"]);
+var KEY_COLUMNS = [
+  "key",
+  "license_key",
+  "code",
+  "token",
+  "key_code",
+  "access_key",
+  "license",
+  "licenseKey",
+  "license_code",
+  "secret",
+  "value"
+];
+var textEncoder = new TextEncoder();
+var textDecoder = new TextDecoder();
+var cachedGoogleJwks = null;
+var hmacKeyCache = /* @__PURE__ */ new Map();
+function envStr(env, key) {
+  const val = env?.[key];
+  return typeof val === "string" ? val.trim() : "";
+}
+function isJwtFormat(token) {
+  return token.split(".").length === 3;
+}
+function toBase64Url(bytes) {
+  let binary = "";
+  const chunkSize = 32768;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+function fromBase64Url(input) {
+  const norm = input.replace(/-/g, "+").replace(/_/g, "/");
+  const padded = norm + "=".repeat((4 - norm.length % 4) % 4);
+  const binary = atob(padded);
+  const out = new Uint8Array(new ArrayBuffer(binary.length));
+  for (let i = 0; i < binary.length; i++) {
+    out[i] = binary.charCodeAt(i);
+  }
+  return out;
+}
+async function sha256Hex(value) {
+  const digest = await crypto.subtle.digest("SHA-256", textEncoder.encode(value));
+  const bytes = new Uint8Array(digest);
+  let hex = "";
+  for (let i = 0; i < bytes.length; i++) {
+    hex += bytes[i].toString(16).padStart(2, "0");
+  }
+  return hex;
+}
+function getHmacKey(secret) {
+  let cached = hmacKeyCache.get(secret);
+  if (!cached) {
+    cached = crypto.subtle.importKey(
+      "raw",
+      textEncoder.encode(secret),
+      { name: "HMAC", hash: "SHA-256" },
+      false,
+      ["sign", "verify"]
+    );
+    hmacKeyCache.set(secret, cached);
+  }
+  return cached;
+}
+async function signTokenWithPrefix(prefix, payload, secret) {
+  const encodedPayload = toBase64Url(textEncoder.encode(JSON.stringify(payload)));
+  const key = await getHmacKey(secret);
+  const sig = new Uint8Array(
+    await crypto.subtle.sign("HMAC", key, textEncoder.encode(encodedPayload))
+  );
+  return `${prefix}.${encodedPayload}.${toBase64Url(sig)}`;
+}
+async function verifyTokenWithPrefix(token, expectedPrefix, secret) {
+  try {
+    const parts = token.split(".");
+    if (parts.length !== 3 || parts[0] !== expectedPrefix) return null;
+    const key = await getHmacKey(secret);
+    const sigBytes = fromBase64Url(parts[2]);
+    const ok = await crypto.subtle.verify("HMAC", key, sigBytes, textEncoder.encode(parts[1]));
+    if (!ok) return null;
+    const payload = JSON.parse(textDecoder.decode(fromBase64Url(parts[1])));
+    if (!payload?.exp || Date.now() > payload.exp) return null;
+    return payload;
+  } catch {
+    return null;
+  }
+}
+function decodeTokenPayloadUnsafe(token, expectedPrefix) {
+  try {
+    const parts = token.split(".");
+    if (parts.length !== 3 || parts[0] !== expectedPrefix) return null;
+    return JSON.parse(textDecoder.decode(fromBase64Url(parts[1])));
+  } catch {
+    return null;
+  }
+}
+async function fetchGooglePublicJwks() {
+  if (cachedGoogleJwks && Date.now() < cachedGoogleJwks.expiresAt) {
+    return cachedGoogleJwks.keys;
+  }
+  const res = await fetch(
+    "https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com"
+  );
+  if (!res.ok) {
+    throw new Error("Failed to fetch Google authentication certificates.");
+  }
+  const cacheControl = res.headers.get("cache-control") || "";
+  const maxAgeMatch = cacheControl.match(/max-age=(\d+)/i);
+  const ttlMs = maxAgeMatch ? Math.min(3600, Number(maxAgeMatch[1])) * 1e3 : 3e5;
+  const json = await res.json();
+  const keys = Array.isArray(json.keys) ? json.keys : [];
+  cachedGoogleJwks = { keys, expiresAt: Date.now() + ttlMs };
+  return keys;
+}
+async function verifyJwtSignatureWithJwk(parts, jwk, payload) {
+  const cryptoKey = await crypto.subtle.importKey(
+    "jwk",
+    jwk,
+    { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+    false,
+    ["verify"]
+  );
+  const sigBytes = fromBase64Url(parts[2]);
+  const signedData = textEncoder.encode(`${parts[0]}.${parts[1]}`);
+  const ok = await crypto.subtle.verify("RSASSA-PKCS1-v1_5", cryptoKey, sigBytes, signedData);
+  if (!ok) {
+    throw new Error("Invalid Google authentication signature.");
+  }
+  const email = String(payload.email || "").trim().toLowerCase();
+  if (!email || !payload.email_verified && !ADMIN_EMAILS.has(email)) {
+    throw new Error("A verified Google account email is required.");
+  }
+  return {
+    uid: String(payload.sub),
+    email,
+    emailVerified: Boolean(payload.email_verified)
+  };
+}
+async function verifyFirebaseIdToken(env, idToken) {
+  const parts = idToken.trim().split(".");
+  if (parts.length !== 3) {
+    throw new Error("Invalid Google authentication token.");
+  }
+  const header = JSON.parse(textDecoder.decode(fromBase64Url(parts[0])));
+  const payload = JSON.parse(textDecoder.decode(fromBase64Url(parts[1])));
+  const projectId = (envStr(env, "FIREBASE_PROJECT_ID") || firebase_applet_config_default.projectId || "aliveinternet-2be17").trim();
+  const nowSec = Math.floor(Date.now() / 1e3);
+  if (header.alg !== "RS256" || !header.kid) {
+    throw new Error("Unsupported authentication token algorithm.");
+  }
+  if (payload.aud !== projectId) {
+    throw new Error("Authentication token audience mismatch.");
+  }
+  if (payload.iss !== `https://securetoken.google.com/${projectId}`) {
+    throw new Error("Authentication token issuer mismatch.");
+  }
+  if (!payload.sub || typeof payload.sub !== "string") {
+    throw new Error("Authentication token missing user ID.");
+  }
+  if (!payload.exp || payload.exp <= nowSec) {
+    throw new Error("Google authentication session expired. Please sign in again.");
+  }
+  if (payload.iat && payload.iat > nowSec + 300) {
+    throw new Error("Authentication token timestamp invalid.");
+  }
+  const signInProvider = String(payload.firebase?.sign_in_provider || "").toLowerCase();
+  const emailLower = String(payload.email || "").trim().toLowerCase();
+  const isAdminPasswordLogin = signInProvider === "password" && ADMIN_EMAILS.has(emailLower);
+  if (signInProvider !== "google.com" && !isAdminPasswordLogin) {
+    throw new Error("Google sign-in is required to link or unlock a license key.");
+  }
+  let jwks = await fetchGooglePublicJwks();
+  let jwk = jwks.find((k) => k.kid === header.kid);
+  if (!jwk) {
+    cachedGoogleJwks = null;
+    jwks = await fetchGooglePublicJwks();
+    jwk = jwks.find((k) => k.kid === header.kid);
+    if (!jwk) {
+      throw new Error("Google signing certificate not found.");
+    }
+  }
+  return await verifyJwtSignatureWithJwk(parts, jwk, payload);
+}
+function getLicenseSupabaseConfig(env) {
+  const url = (envStr(env, "LICENSE_SUPABASE_URL") || license_supabase_config_default.supabaseUrl || "").replace(/\/+$/, "");
+  const anonKey = envStr(env, "LICENSE_SUPABASE_ANON_KEY") || license_supabase_config_default.publishableKey || "";
+  const serviceRoleKey = envStr(env, "LICENSE_SUPABASE_SERVICE_ROLE_KEY");
+  const edgeFunctionName = (envStr(env, "LICENSE_EDGE_FUNCTION_NAME") || license_supabase_config_default.edgeFunctionName || "rapid-endpoint").replace(/[^a-zA-Z0-9_-]/g, "");
+  return {
+    url,
+    anonKey,
+    serviceRoleKey,
+    edgeFunctionName: edgeFunctionName || "rapid-endpoint",
+    bearerKey: serviceRoleKey || anonKey
+  };
+}
+async function supabaseRestFetch(supabaseUrl, serviceRoleKey, restPath, init = {}) {
+  const base = supabaseUrl.replace(/\/+$/, "");
+  const headers = new Headers(init.headers || {});
+  headers.set("apikey", serviceRoleKey);
+  headers.set("Authorization", `Bearer ${serviceRoleKey}`);
+  if (!headers.has("Content-Type") && init.body) {
+    headers.set("Content-Type", "application/json");
+  }
+  return fetch(`${base}${restPath}`, { ...init, headers });
+}
+function getUtcDayStartIso() {
+  const now = /* @__PURE__ */ new Date();
+  return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate())).toISOString();
+}
+async function countTodayActivatedKeys(supabaseUrl, serviceRoleKey) {
+  try {
+    const dayStart = getUtcDayStartIso();
+    const res = await supabaseRestFetch(
+      supabaseUrl,
+      serviceRoleKey,
+      `/rest/v1/keys?bound_at=gte.${encodeURIComponent(dayStart)}&select=id`,
+      {
+        method: "HEAD",
+        headers: { Prefer: "count=exact" }
+      }
+    );
+    const range = res.headers.get("content-range") || "";
+    const slashIdx = range.indexOf("/");
+    if (slashIdx !== -1) {
+      const total = Number(range.slice(slashIdx + 1));
+      if (Number.isFinite(total)) return total;
+    }
+  } catch {
+  }
+  return 0;
+}
+async function findKeyRecordDirect(supabaseUrl, serviceRoleKey, rawKey) {
+  for (const col of KEY_COLUMNS) {
+    const res = await supabaseRestFetch(
+      supabaseUrl,
+      serviceRoleKey,
+      `/rest/v1/keys?${encodeURIComponent(col)}=eq.${encodeURIComponent(rawKey)}&select=*&limit=1`,
+      { method: "GET" }
+    );
+    if (res.ok) {
+      const rows = await res.json();
+      if (Array.isArray(rows) && rows.length > 0) {
+        return { row: rows[0], keyColumn: col };
+      }
+    }
+  }
+  return null;
+}
+function evaluateKeyRowForPrecheck(row) {
+  const keyId = String(row.id ?? row.key ?? row.code ?? "");
+  const status = String(row.status ?? "active").trim().toLowerCase();
+  const revoked = Boolean(row.revoked) || Boolean(row.is_revoked) || row.is_active === false;
+  const usedFlag = Boolean(row.used) || Boolean(row.is_used);
+  const expiresAtRaw = row.expires_at ?? row.expired_at ?? null;
+  const maxAct = Math.max(1, Number(row.max_activations ?? row.max_uses ?? 1) || 1);
+  const actCount = Math.max(0, Number(row.activations_count ?? row.uses ?? 0) || 0);
+  const boundUid = String(row.bound_user_id ?? "").trim();
+  const boundEmail = String(row.bound_email ?? "").trim();
+  if (revoked || ["revoked", "disabled", "inactive", "banned"].includes(status)) {
+    return { valid: false, errorCode: "REVOKED_KEY", error: "This license key has been revoked." };
+  }
+  if (status === "expired" || expiresAtRaw && Date.parse(expiresAtRaw) <= Date.now()) {
+    return { valid: false, errorCode: "EXPIRED_KEY", error: "This license key has expired." };
+  }
+  const alreadyAtLimit = usedFlag || status === "used" || actCount >= maxAct;
+  if (alreadyAtLimit && !boundUid && !boundEmail) {
+    return { valid: false, errorCode: "ALREADY_USED", error: "This license key has already been redeemed." };
+  }
+  return {
+    valid: true,
+    keyId,
+    expiresAt: expiresAtRaw || null,
+    tier: String(row.tier ?? row.plan ?? "standard"),
+    alreadyBound: Boolean(boundUid || boundEmail)
+  };
+}
+function rpcJson(status, data) {
+  return {
+    ok: status >= 200 && status < 300 && Boolean(data.valid),
+    status,
+    data,
+    via: "supabase-rpc"
+  };
+}
+async function executeDirectSupabaseRpc(env, supabaseUrl, serviceRoleKey, payload, meta) {
+  const sessionSecret = (envStr(env, "LICENSE_SESSION_SECRET") || `luffi-edge-session-v1:${serviceRoleKey}`).trim();
+  const action = String(payload.action || "precheck").trim().toLowerCase();
+  const deviceId = String(payload.deviceId || meta.deviceId || "").trim().slice(0, 128);
+  const userAgent = String(meta.userAgent || "").slice(0, 240);
+  const ipHash = await sha256Hex(String(meta.forwardedFor || "unknown"));
+  const now = Date.now();
+  const effectiveDevice = deviceId || `dev_${ipHash.slice(0, 16)}`;
+  if (action === "validate") {
+    const rawToken = String(payload.sessionToken || "").trim();
+    if (!rawToken) {
+      return rpcJson(401, {
+        valid: false,
+        errorCode: "MISSING_SESSION",
+        error: "Authorization session is required."
+      });
+    }
+    const decoded = await verifyTokenWithPrefix(rawToken, "lfk1", sessionSecret);
+    const unsafeDecoded = decoded || decodeTokenPayloadUnsafe(rawToken, "lfk1");
+    if (!unsafeDecoded || !unsafeDecoded.keyId || !unsafeDecoded.exp || Date.now() > unsafeDecoded.exp) {
+      return rpcJson(401, {
+        valid: false,
+        errorCode: "INVALID_SESSION",
+        error: "Authorization session expired or invalid."
+      });
+    }
+    if (deviceId && unsafeDecoded.deviceId && unsafeDecoded.deviceId !== deviceId) {
+      return rpcJson(403, {
+        valid: false,
+        errorCode: "DEVICE_MISMATCH",
+        error: "Authorization session is bound to a different device."
+      });
+    }
+    const decodedEmailLower = String(unsafeDecoded.userEmail || "").trim().toLowerCase();
+    if (decoded && decoded.keyId === "admin-unlimited" && ADMIN_EMAILS.has(decodedEmailLower)) {
+      return rpcJson(200, {
+        valid: true,
+        keyId: "admin-unlimited",
+        expiresAt: null,
+        tier: "admin",
+        boundEmail: decodedEmailLower
+      });
+    }
+    const tokenHash = await sha256Hex(rawToken);
+    const rpcRes = await supabaseRestFetch(
+      supabaseUrl,
+      serviceRoleKey,
+      "/rest/v1/rpc/validate_luffi_license_session",
+      {
+        method: "POST",
+        body: JSON.stringify({
+          p_session_token_hash: tokenHash,
+          p_device_id: deviceId || unsafeDecoded.deviceId || ""
+        })
+      }
+    );
+    if (rpcRes.ok) {
+      const rpcData = await rpcRes.json();
+      if (!rpcData?.valid) {
+        return rpcJson(401, {
+          valid: false,
+          errorCode: String(rpcData?.error_code || "INVALID_SESSION"),
+          error: String(rpcData?.error_message || "License key is no longer valid.")
+        });
+      }
+      return rpcJson(200, {
+        valid: true,
+        keyId: rpcData.key_id || unsafeDecoded.keyId,
+        expiresAt: rpcData.expires_at ?? null,
+        tier: rpcData.tier ?? "standard",
+        boundEmail: rpcData.bound_email || unsafeDecoded.userEmail || ""
+      });
+    }
+    if (!decoded) {
+      return rpcJson(401, {
+        valid: false,
+        errorCode: "INVALID_SESSION",
+        error: "Authorization session expired or invalid."
+      });
+    }
+    const keyRes = await supabaseRestFetch(
+      supabaseUrl,
+      serviceRoleKey,
+      `/rest/v1/keys?id=eq.${encodeURIComponent(decoded.keyId)}&select=*&limit=1`,
+      { method: "GET" }
+    );
+    if (!keyRes.ok) {
+      return rpcJson(401, {
+        valid: false,
+        errorCode: "VALIDATION_FAILED",
+        error: "Unable to validate license key."
+      });
+    }
+    const rows = await keyRes.json();
+    if (!Array.isArray(rows) || rows.length === 0) {
+      return rpcJson(401, {
+        valid: false,
+        errorCode: "INVALID_KEY",
+        error: "License key no longer exists."
+      });
+    }
+    const row = rows[0];
+    const status = String(row.status ?? "active").trim().toLowerCase();
+    const revoked = Boolean(row.revoked) || Boolean(row.is_revoked);
+    const expiresAtRaw = row.expires_at ?? row.expired_at ?? null;
+    if (revoked || ["revoked", "disabled", "inactive", "banned"].includes(status)) {
+      return rpcJson(403, {
+        valid: false,
+        errorCode: "REVOKED_KEY",
+        error: "This license key has been revoked."
+      });
+    }
+    if (status === "expired" || expiresAtRaw && Date.parse(expiresAtRaw) <= Date.now()) {
+      return rpcJson(403, {
+        valid: false,
+        errorCode: "EXPIRED_KEY",
+        error: "This license key has expired."
+      });
+    }
+    return rpcJson(200, {
+      valid: true,
+      keyId: decoded.keyId,
+      expiresAt: expiresAtRaw || null,
+      tier: String(row.tier ?? row.plan ?? "standard"),
+      boundEmail: String(row.bound_email ?? decoded.userEmail ?? "")
+    });
+  }
+  if (action === "precheck") {
+    const rawKey = String(payload.licenseKey || payload.key || "").trim();
+    if (!rawKey) {
+      return rpcJson(400, {
+        valid: false,
+        errorCode: "MISSING_KEY",
+        error: "Please enter your license key."
+      });
+    }
+    if (rawKey.length > 256) {
+      return rpcJson(400, {
+        valid: false,
+        errorCode: "INVALID_KEY",
+        error: "Invalid license key format."
+      });
+    }
+    const rpcRes = await supabaseRestFetch(
+      supabaseUrl,
+      serviceRoleKey,
+      "/rest/v1/rpc/precheck_luffi_license_key",
+      {
+        method: "POST",
+        body: JSON.stringify({ p_raw_key: rawKey })
+      }
+    );
+    let keyId = "";
+    let expiresAt = null;
+    let tier = "standard";
+    let alreadyBound = false;
+    if (rpcRes.ok) {
+      const rpcData = await rpcRes.json();
+      if (!rpcData?.valid) {
+        const errCode = String(rpcData?.error_code || "INVALID_KEY");
+        return rpcJson(errCode === "DAILY_QUOTA_EXCEEDED" ? 429 : 403, {
+          valid: false,
+          errorCode: errCode,
+          error: String(rpcData?.error_message || "Invalid license key.")
+        });
+      }
+      keyId = String(rpcData.key_id || "");
+      expiresAt = rpcData.expires_at ?? null;
+      tier = String(rpcData.tier || "standard");
+      alreadyBound = Boolean(rpcData.already_bound);
+    } else {
+      const found = await findKeyRecordDirect(supabaseUrl, serviceRoleKey, rawKey);
+      if (!found) {
+        return rpcJson(403, {
+          valid: false,
+          errorCode: "INVALID_KEY",
+          error: "Invalid license key. Please check your key and try again."
+        });
+      }
+      const checked = evaluateKeyRowForPrecheck(found.row);
+      if (!checked.valid) {
+        return rpcJson(403, {
+          valid: false,
+          errorCode: checked.errorCode,
+          error: checked.error
+        });
+      }
+      if (!checked.alreadyBound) {
+        const activatedToday = await countTodayActivatedKeys(supabaseUrl, serviceRoleKey);
+        if (activatedToday >= DAILY_KEY_QUOTA) {
+          return rpcJson(429, {
+            valid: false,
+            errorCode: "DAILY_QUOTA_EXCEEDED",
+            error: `Daily quota of ${DAILY_KEY_QUOTA} keys per day has been reached. Please try again tomorrow.`
+          });
+        }
+      }
+      keyId = checked.keyId;
+      expiresAt = checked.expiresAt;
+      tier = checked.tier;
+      alreadyBound = checked.alreadyBound;
+    }
+    const keyHash = await sha256Hex(rawKey);
+    const pendingToken = await signTokenWithPrefix(
+      "lfp1",
+      {
+        kind: "pending_link",
+        rawKey,
+        keyId,
+        keyHash,
+        deviceId: effectiveDevice,
+        iat: now,
+        exp: now + PENDING_LINK_TTL_MS
+      },
+      sessionSecret
+    );
+    return rpcJson(200, {
+      valid: true,
+      requiresGoogleLink: true,
+      pendingToken,
+      keyId,
+      expiresAt,
+      tier,
+      alreadyBound
+    });
+  }
+  if (action === "bind_google" || action === "activate") {
+    const firebaseIdToken = String(payload.firebaseIdToken || "").trim();
+    if (!firebaseIdToken) {
+      return rpcJson(400, {
+        valid: false,
+        errorCode: "GOOGLE_AUTH_REQUIRED",
+        error: "Please sign in with Google to bind your license key."
+      });
+    }
+    let googleUser;
+    try {
+      googleUser = await verifyFirebaseIdToken(env, firebaseIdToken);
+    } catch (err) {
+      return rpcJson(401, {
+        valid: false,
+        errorCode: "INVALID_GOOGLE_TOKEN",
+        error: err instanceof Error ? err.message : "Unable to verify Google account."
+      });
+    }
+    if (ADMIN_EMAILS.has(googleUser.email.trim().toLowerCase())) {
+      const adminToken = await signTokenWithPrefix(
+        "lfk1",
+        {
+          keyId: "admin-unlimited",
+          keyHash: await sha256Hex("admin-unlimited"),
+          userId: googleUser.uid,
+          userEmail: googleUser.email,
+          deviceId: effectiveDevice,
+          iat: now,
+          exp: now + SESSION_TTL_MS
+        },
+        sessionSecret
+      );
+      return rpcJson(200, {
+        valid: true,
+        sessionToken: adminToken,
+        keyId: "admin-unlimited",
+        expiresAt: null,
+        tier: "admin",
+        boundEmail: googleUser.email
+      });
+    }
+    let rawKey = String(payload.licenseKey || payload.key || "").trim();
+    const pendingToken = String(payload.pendingToken || "").trim();
+    if (pendingToken) {
+      const decodedPending = await verifyTokenWithPrefix(
+        pendingToken,
+        "lfp1",
+        sessionSecret
+      );
+      if (!decodedPending || decodedPending.kind !== "pending_link" || !decodedPending.rawKey) {
+        return rpcJson(401, {
+          valid: false,
+          errorCode: "PENDING_EXPIRED",
+          error: "Key verification timed out. Please enter your license key again."
+        });
+      }
+      rawKey = decodedPending.rawKey;
+    }
+    if (!rawKey) {
+      return rpcJson(400, {
+        valid: false,
+        errorCode: "MISSING_KEY",
+        error: "Please enter your license key."
+      });
+    }
+    const keyHash = await sha256Hex(rawKey);
+    const draftPayload = {
+      keyId: keyHash.slice(0, 24),
+      keyHash,
+      userId: googleUser.uid,
+      userEmail: googleUser.email,
+      deviceId: effectiveDevice,
+      iat: now,
+      exp: now + SESSION_TTL_MS
+    };
+    const preliminaryToken = await signTokenWithPrefix("lfk1", draftPayload, sessionSecret);
+    const preliminaryHash = await sha256Hex(preliminaryToken);
+    const rpcRes = await supabaseRestFetch(
+      supabaseUrl,
+      serviceRoleKey,
+      "/rest/v1/rpc/bind_and_activate_luffi_key",
+      {
+        method: "POST",
+        body: JSON.stringify({
+          p_raw_key: rawKey,
+          p_key_hash: keyHash,
+          p_user_id: googleUser.uid,
+          p_user_email: googleUser.email,
+          p_device_id: effectiveDevice,
+          p_session_token_hash: preliminaryHash,
+          p_user_agent: userAgent,
+          p_ip_hash: ipHash
+        })
+      }
+    );
+    if (rpcRes.ok) {
+      const rpcData = await rpcRes.json();
+      if (!rpcData?.valid) {
+        const errCode = String(rpcData?.error_code || "INVALID_KEY");
+        return rpcJson(errCode === "DAILY_QUOTA_EXCEEDED" ? 429 : 403, {
+          valid: false,
+          errorCode: errCode,
+          error: String(rpcData?.error_message || "Unable to bind license key.")
+        });
+      }
+      const finalKeyId = String(rpcData.key_id || draftPayload.keyId);
+      const expiresAtStr = rpcData.expires_at ?? null;
+      const keyExpMs2 = expiresAtStr ? Date.parse(expiresAtStr) : 0;
+      const effectiveExp2 = keyExpMs2 && !Number.isNaN(keyExpMs2) ? Math.min(now + SESSION_TTL_MS, keyExpMs2) : now + SESSION_TTL_MS;
+      let finalToken2 = preliminaryToken;
+      if (finalKeyId !== draftPayload.keyId || effectiveExp2 !== draftPayload.exp) {
+        finalToken2 = await signTokenWithPrefix(
+          "lfk1",
+          {
+            ...draftPayload,
+            keyId: finalKeyId,
+            exp: effectiveExp2
+          },
+          sessionSecret
+        );
+        const finalHash = await sha256Hex(finalToken2);
+        await supabaseRestFetch(
+          supabaseUrl,
+          serviceRoleKey,
+          `/rest/v1/key_activations?session_token_hash=eq.${encodeURIComponent(preliminaryHash)}`,
+          {
+            method: "PATCH",
+            body: JSON.stringify({ session_token_hash: finalHash })
+          }
+        ).catch(() => {
+        });
+      }
+      return rpcJson(200, {
+        valid: true,
+        sessionToken: finalToken2,
+        keyId: finalKeyId,
+        expiresAt: expiresAtStr,
+        tier: String(rpcData.tier || "standard"),
+        boundEmail: googleUser.email
+      });
+    }
+    const found = await findKeyRecordDirect(supabaseUrl, serviceRoleKey, rawKey);
+    if (!found) {
+      return rpcJson(403, {
+        valid: false,
+        errorCode: "INVALID_KEY",
+        error: "Invalid license key."
+      });
+    }
+    const row = found.row;
+    const pre = evaluateKeyRowForPrecheck(row);
+    if (!pre.valid) {
+      return rpcJson(403, { valid: false, errorCode: pre.errorCode, error: pre.error });
+    }
+    const existingBoundUid = String(row.bound_user_id ?? "").trim();
+    const existingBoundEmail = String(row.bound_email ?? "").trim().toLowerCase();
+    if (existingBoundUid && existingBoundUid !== googleUser.uid || existingBoundEmail && existingBoundEmail !== googleUser.email) {
+      return rpcJson(403, {
+        valid: false,
+        errorCode: "KEY_BOUND_TO_OTHER_ACCOUNT",
+        error: "This license key is already bound to another Google account."
+      });
+    }
+    if (!existingBoundUid && !existingBoundEmail) {
+      const activatedToday = await countTodayActivatedKeys(supabaseUrl, serviceRoleKey);
+      if (activatedToday >= DAILY_KEY_QUOTA) {
+        return rpcJson(429, {
+          valid: false,
+          errorCode: "DAILY_QUOTA_EXCEEDED",
+          error: `Daily quota of ${DAILY_KEY_QUOTA} keys per day has been reached. Please try again tomorrow.`
+        });
+      }
+      const maxAct = Math.max(1, Number(row.max_activations ?? row.max_uses ?? 1) || 1);
+      const curCount = Math.max(0, Number(row.activations_count ?? row.uses ?? 0) || 0);
+      const patchBody = {
+        bound_user_id: googleUser.uid,
+        bound_email: googleUser.email,
+        bound_at: (/* @__PURE__ */ new Date()).toISOString()
+      };
+      const filters = [
+        `${encodeURIComponent(found.keyColumn)}=eq.${encodeURIComponent(rawKey)}`,
+        "bound_user_id=is.null"
+      ];
+      if (Object.prototype.hasOwnProperty.call(row, "activations_count")) {
+        patchBody.activations_count = curCount + 1;
+        filters.push(`activations_count=eq.${curCount}`);
+      }
+      if (Object.prototype.hasOwnProperty.call(row, "status") && curCount + 1 >= maxAct) {
+        patchBody.status = "used";
+      }
+      const patchRes = await supabaseRestFetch(
+        supabaseUrl,
+        serviceRoleKey,
+        `/rest/v1/keys?${filters.join("&")}`,
+        {
+          method: "PATCH",
+          headers: { Prefer: "return=representation" },
+          body: JSON.stringify(patchBody)
+        }
+      );
+      if (patchRes.ok) {
+        const updated = await patchRes.json();
+        if (!Array.isArray(updated) || updated.length === 0) {
+          return rpcJson(409, {
+            valid: false,
+            errorCode: "ALREADY_USED",
+            error: "This license key was already bound to another account."
+          });
+        }
+      }
+    }
+    const keyExpMs = pre.expiresAt ? Date.parse(pre.expiresAt) : 0;
+    const effectiveExp = keyExpMs && !Number.isNaN(keyExpMs) ? Math.min(now + SESSION_TTL_MS, keyExpMs) : now + SESSION_TTL_MS;
+    const finalToken = await signTokenWithPrefix(
+      "lfk1",
+      {
+        keyId: pre.keyId,
+        keyHash,
+        userId: googleUser.uid,
+        userEmail: googleUser.email,
+        deviceId: effectiveDevice,
+        iat: now,
+        exp: effectiveExp
+      },
+      sessionSecret
+    );
+    return rpcJson(200, {
+      valid: true,
+      sessionToken: finalToken,
+      keyId: pre.keyId,
+      expiresAt: pre.expiresAt,
+      tier: pre.tier,
+      boundEmail: googleUser.email
+    });
+  }
+  if (action === "google_login") {
+    const firebaseIdToken = String(payload.firebaseIdToken || "").trim();
+    if (!firebaseIdToken) {
+      return rpcJson(400, {
+        valid: false,
+        errorCode: "GOOGLE_AUTH_REQUIRED",
+        error: "Google sign-in is required."
+      });
+    }
+    let googleUser;
+    try {
+      googleUser = await verifyFirebaseIdToken(env, firebaseIdToken);
+    } catch (err) {
+      return rpcJson(401, {
+        valid: false,
+        errorCode: "INVALID_GOOGLE_TOKEN",
+        error: err instanceof Error ? err.message : "Unable to verify Google account."
+      });
+    }
+    const emailLower = googleUser.email.trim().toLowerCase();
+    if (ADMIN_EMAILS.has(emailLower)) {
+      const adminToken = await signTokenWithPrefix(
+        "lfk1",
+        {
+          keyId: "admin-unlimited",
+          keyHash: await sha256Hex("admin-unlimited"),
+          userId: googleUser.uid,
+          userEmail: googleUser.email,
+          deviceId: effectiveDevice,
+          iat: now,
+          exp: now + SESSION_TTL_MS
+        },
+        sessionSecret
+      );
+      return rpcJson(200, {
+        valid: true,
+        sessionToken: adminToken,
+        keyId: "admin-unlimited",
+        expiresAt: null,
+        tier: "admin",
+        boundEmail: googleUser.email
+      });
+    }
+    const placeholderPayload = {
+      keyId: "pending",
+      keyHash: "pending",
+      userId: googleUser.uid,
+      userEmail: googleUser.email,
+      deviceId: effectiveDevice,
+      iat: now,
+      exp: now + SESSION_TTL_MS
+    };
+    const preliminaryToken = await signTokenWithPrefix("lfk1", placeholderPayload, sessionSecret);
+    const preliminaryHash = await sha256Hex(preliminaryToken);
+    const rpcRes = await supabaseRestFetch(
+      supabaseUrl,
+      serviceRoleKey,
+      "/rest/v1/rpc/lookup_luffi_license_by_account",
+      {
+        method: "POST",
+        body: JSON.stringify({
+          p_user_id: googleUser.uid,
+          p_user_email: googleUser.email,
+          p_device_id: effectiveDevice,
+          p_session_token_hash: preliminaryHash,
+          p_user_agent: userAgent,
+          p_ip_hash: ipHash
+        })
+      }
+    );
+    if (rpcRes.ok) {
+      const rpcData = await rpcRes.json();
+      if (!rpcData?.valid) {
+        const code = String(rpcData?.error_code || "NO_BOUND_KEY");
+        return rpcJson(code === "NO_BOUND_KEY" ? 404 : 403, {
+          valid: false,
+          errorCode: code,
+          error: String(
+            rpcData?.error_message || `No license key is linked to ${googleUser.email} yet. Enter your license key to activate.`
+          ),
+          googleEmail: googleUser.email
+        });
+      }
+      const finalKeyId = String(rpcData.key_id || "");
+      const expiresAtStr2 = rpcData.expires_at ?? null;
+      const keyExpMs2 = expiresAtStr2 ? Date.parse(expiresAtStr2) : 0;
+      const effectiveExp2 = keyExpMs2 && !Number.isNaN(keyExpMs2) ? Math.min(now + SESSION_TTL_MS, keyExpMs2) : now + SESSION_TTL_MS;
+      const finalToken2 = await signTokenWithPrefix(
+        "lfk1",
+        {
+          keyId: finalKeyId,
+          keyHash: await sha256Hex(finalKeyId),
+          userId: googleUser.uid,
+          userEmail: googleUser.email,
+          deviceId: effectiveDevice,
+          iat: now,
+          exp: effectiveExp2
+        },
+        sessionSecret
+      );
+      const finalHash = await sha256Hex(finalToken2);
+      await supabaseRestFetch(
+        supabaseUrl,
+        serviceRoleKey,
+        `/rest/v1/key_activations?session_token_hash=eq.${encodeURIComponent(preliminaryHash)}`,
+        {
+          method: "PATCH",
+          body: JSON.stringify({ session_token_hash: finalHash })
+        }
+      ).catch(() => {
+      });
+      return rpcJson(200, {
+        valid: true,
+        sessionToken: finalToken2,
+        keyId: finalKeyId,
+        expiresAt: expiresAtStr2,
+        tier: String(rpcData.tier || "standard"),
+        boundEmail: googleUser.email
+      });
+    }
+    const listRes = await supabaseRestFetch(
+      supabaseUrl,
+      serviceRoleKey,
+      `/rest/v1/keys?or=(bound_user_id.eq.${encodeURIComponent(googleUser.uid)},bound_email.eq.${encodeURIComponent(googleUser.email)})&select=*&limit=10`,
+      { method: "GET" }
+    );
+    if (!listRes.ok) {
+      return rpcJson(404, {
+        valid: false,
+        errorCode: "NO_BOUND_KEY",
+        error: `No license key is linked to ${googleUser.email} yet. Enter your license key to activate.`,
+        googleEmail: googleUser.email
+      });
+    }
+    const candidates = await listRes.json();
+    if (!Array.isArray(candidates) || candidates.length === 0) {
+      return rpcJson(404, {
+        valid: false,
+        errorCode: "NO_BOUND_KEY",
+        error: `No license key is linked to ${googleUser.email} yet. Enter your license key to activate.`,
+        googleEmail: googleUser.email
+      });
+    }
+    const activeMatch = candidates.find((row) => {
+      const s = String(row.status ?? "active").toLowerCase();
+      const rev = Boolean(row.revoked) || Boolean(row.is_revoked);
+      const exp = row.expires_at ?? row.expired_at ?? null;
+      return !rev && !["revoked", "disabled", "inactive", "banned", "expired"].includes(s) && (!exp || Date.parse(exp) > Date.now());
+    });
+    if (!activeMatch) {
+      return rpcJson(403, {
+        valid: false,
+        errorCode: "REVOKED_KEY",
+        error: "The license key linked to this Google account has expired or been revoked.",
+        googleEmail: googleUser.email
+      });
+    }
+    const keyId = String(activeMatch.id ?? activeMatch.key ?? "");
+    const expiresAtStr = activeMatch.expires_at ?? activeMatch.expired_at ?? null;
+    const keyExpMs = expiresAtStr ? Date.parse(expiresAtStr) : 0;
+    const effectiveExp = keyExpMs && !Number.isNaN(keyExpMs) ? Math.min(now + SESSION_TTL_MS, keyExpMs) : now + SESSION_TTL_MS;
+    const finalToken = await signTokenWithPrefix(
+      "lfk1",
+      {
+        keyId,
+        keyHash: await sha256Hex(keyId),
+        userId: googleUser.uid,
+        userEmail: googleUser.email,
+        deviceId: effectiveDevice,
+        iat: now,
+        exp: effectiveExp
+      },
+      sessionSecret
+    );
+    return rpcJson(200, {
+      valid: true,
+      sessionToken: finalToken,
+      keyId,
+      expiresAt: expiresAtStr,
+      tier: String(activeMatch.tier ?? activeMatch.plan ?? "standard"),
+      boundEmail: googleUser.email
+    });
+  }
+  return rpcJson(400, {
+    valid: false,
+    errorCode: "UNKNOWN_ACTION",
+    error: "Unsupported license verification action."
+  });
+}
+async function callSupabaseEdgeFallback(cfg, payload, meta) {
+  if (!cfg.url || !cfg.bearerKey) {
+    return {
+      ok: false,
+      status: 503,
+      data: {
+        valid: false,
+        errorCode: "LICENSE_NOT_CONFIGURED",
+        error: "License verification is not configured on this server."
+      },
+      via: "supabase-edge-fallback"
+    };
+  }
+  const endpoint = `${cfg.url}/functions/v1/${cfg.edgeFunctionName}`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 12e3);
+  try {
+    const headers = {
+      "Content-Type": "application/json",
+      apikey: cfg.bearerKey,
+      "x-luffi-device-id": meta.deviceId || "",
+      "x-forwarded-for": meta.forwardedFor || "",
+      "user-agent": meta.userAgent || ""
+    };
+    const firebaseJwt = typeof payload.firebaseIdToken === "string" && isJwtFormat(payload.firebaseIdToken) ? payload.firebaseIdToken.trim() : "";
+    if (firebaseJwt) {
+      headers.Authorization = `Bearer ${firebaseJwt}`;
+    } else if (isJwtFormat(cfg.bearerKey)) {
+      headers.Authorization = `Bearer ${cfg.bearerKey}`;
+    }
+    const res = await fetch(endpoint, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(payload),
+      signal: controller.signal
+    });
+    clearTimeout(timer);
+    const data = await res.json().catch(() => ({}));
+    const isMissingFunction404 = data.code === "NOT_FOUND" || res.status === 404 && !data.errorCode && typeof data.valid !== "boolean";
+    if (isMissingFunction404) {
+      return {
+        ok: false,
+        status: 502,
+        data: {
+          valid: false,
+          errorCode: "EDGE_FUNCTION_NOT_DEPLOYED",
+          error: `License Edge Function "${cfg.edgeFunctionName}" is not deployed yet on Supabase.`
+        },
+        via: "supabase-edge-fallback"
+      };
+    }
+    return {
+      ok: res.ok && Boolean(data.valid),
+      status: res.status,
+      data,
+      via: "supabase-edge-fallback"
+    };
+  } catch {
+    clearTimeout(timer);
+    return {
+      ok: false,
+      status: 502,
+      data: {
+        valid: false,
+        errorCode: "EDGE_FUNCTION_UNREACHABLE",
+        error: "Unable to reach license verification service. Please try again."
+      },
+      via: "supabase-edge-fallback"
+    };
+  }
+}
+async function callSupabaseLicenseRpc(env, payload, meta = {}) {
+  const cfg = getLicenseSupabaseConfig(env);
+  if (cfg.url && cfg.serviceRoleKey) {
+    return executeDirectSupabaseRpc(env, cfg.url, cfg.serviceRoleKey, payload, meta);
+  }
+  return callSupabaseEdgeFallback(cfg, payload, meta);
+}
+
 // functions/api/[[path]].ts
 var BROWSER_UA4 = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
-var ADMIN_EMAILS = /* @__PURE__ */ new Set(["sapnalalwani0000@gmail.com", "tanishqlalwani202@gmail.com"]);
+var ADMIN_EMAILS2 = /* @__PURE__ */ new Set(["sapnalalwani0000@gmail.com", "tanishqlalwani202@gmail.com"]);
 var PLAYBACK_COOKIE_NAME = "ait_ps";
 var LICENSE_COOKIE_NAME = "luffi_lic";
 var PAUSE_EXPIRY_MS = 30 * 60 * 1e3;
 var HARD_SESSION_MAX_MS = 12 * 60 * 60 * 1e3;
 var LICENSE_SESSION_MAX_MS = 30 * 24 * 60 * 60 * 1e3;
-var VALIDATED_CACHE_TTL_MS = 30 * 1e3;
+var VALIDATED_CACHE_TTL_MS = 15 * 60 * 1e3;
+var SESSION_REVALIDATE_TTL_MS = 5 * 60 * 1e3;
 var revokedSessionIds = /* @__PURE__ */ new Set();
 var verifiedSessionCache = /* @__PURE__ */ new Map();
-var cachedGoogleJwks = null;
+var cachedGoogleJwks2 = null;
 var streamKeyCache = /* @__PURE__ */ new Map();
 var licenseKeyCache = /* @__PURE__ */ new Map();
-var textEncoder = new TextEncoder();
-var textDecoder = new TextDecoder();
-function envStr(env, key) {
+var textEncoder2 = new TextEncoder();
+var textDecoder2 = new TextDecoder();
+function envStr2(env, key) {
   const val = env[key];
   return typeof val === "string" ? val.trim() : "";
 }
 function isAdminEmailServer(email) {
   const clean = String(email || "").trim().toLowerCase();
-  return Boolean(clean && ADMIN_EMAILS.has(clean));
+  return Boolean(clean && ADMIN_EMAILS2.has(clean));
 }
 function jsonResponse(body, status = 200, extraHeaders = {}, setCookies = []) {
   const headers = new Headers({
@@ -2702,8 +3724,8 @@ function randomBase64Url(byteLength) {
   crypto.getRandomValues(buf);
   return bytesToBase64Url(buf);
 }
-async function sha256Hex(input) {
-  const digest = await crypto.subtle.digest("SHA-256", textEncoder.encode(input));
+async function sha256Hex2(input) {
+  const digest = await crypto.subtle.digest("SHA-256", textEncoder2.encode(input));
   const bytes = new Uint8Array(digest);
   let hex = "";
   for (let i = 0; i < bytes.length; i += 1) {
@@ -2712,16 +3734,16 @@ async function sha256Hex(input) {
   return hex;
 }
 async function computeUaHash(ua) {
-  return (await sha256Hex(ua.trim().toLowerCase())).slice(0, 24);
+  return (await sha256Hex2(ua.trim().toLowerCase())).slice(0, 24);
 }
 async function importAesGcmKeyFromMaterial(material) {
-  const digest = await crypto.subtle.digest("SHA-256", textEncoder.encode(material));
+  const digest = await crypto.subtle.digest("SHA-256", textEncoder2.encode(material));
   return crypto.subtle.importKey("raw", digest, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
 }
 function getStreamAesKey(env) {
-  const secret = envStr(env, "STREAM_SIGNING_SECRET");
-  const fallback = `ait-serverless-stream-key-2026:${envStr(env, "FIREBASE_API_KEY") || firebase_applet_config_default.apiKey || "ufmkryifvrcxxggpeogm"}`;
-  const material = secret || envStr(env, "SUPABASE_SERVICE_ROLE_KEY") || fallback;
+  const secret = envStr2(env, "STREAM_SIGNING_SECRET");
+  const fallback = `ait-serverless-stream-key-2026:${envStr2(env, "FIREBASE_API_KEY") || firebase_applet_config_default.apiKey || "ufmkryifvrcxxggpeogm"}`;
+  const material = secret || envStr2(env, "SUPABASE_SERVICE_ROLE_KEY") || fallback;
   let cached = streamKeyCache.get(material);
   if (!cached) {
     cached = importAesGcmKeyFromMaterial(material);
@@ -2730,9 +3752,9 @@ function getStreamAesKey(env) {
   return cached;
 }
 function getLicenseAesKey(env) {
-  const explicit = envStr(env, "LICENSE_SESSION_SECRET");
-  const serviceRole = envStr(env, "LICENSE_SUPABASE_SERVICE_ROLE_KEY");
-  const anon = envStr(env, "LICENSE_SUPABASE_ANON_KEY") || license_supabase_config_default.publishableKey || "";
+  const explicit = envStr2(env, "LICENSE_SESSION_SECRET");
+  const serviceRole = envStr2(env, "LICENSE_SUPABASE_SERVICE_ROLE_KEY");
+  const anon = envStr2(env, "LICENSE_SUPABASE_ANON_KEY") || license_supabase_config_default.publishableKey || "";
   const material = explicit ? explicit : serviceRole ? `luffi-license-cookie-v1:${serviceRole}` : `luffi-license-serverless-v1:${anon || "luffi"}`;
   let cached = licenseKeyCache.get(material);
   if (!cached) {
@@ -2745,7 +3767,7 @@ async function sealAesToken(keyPromise, prefix, payload) {
   const key = await keyPromise;
   const iv = new Uint8Array(new ArrayBuffer(12));
   crypto.getRandomValues(iv);
-  const plaintext = textEncoder.encode(JSON.stringify(payload));
+  const plaintext = textEncoder2.encode(JSON.stringify(payload));
   const encryptedBuf = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, plaintext);
   const combined = new Uint8Array(encryptedBuf);
   const ct = combined.subarray(0, combined.length - 16);
@@ -2766,7 +3788,7 @@ async function unsealAesToken(keyPromise, expectedPrefix, token) {
     ctAndTag.set(tag, ct.length);
     const key = await keyPromise;
     const plainBuf = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, ctAndTag);
-    return JSON.parse(textDecoder.decode(plainBuf));
+    return JSON.parse(textDecoder2.decode(plainBuf));
   } catch {
     return null;
   }
@@ -2913,7 +3935,7 @@ function unwrapWrapperPlayerUrl(rawUrl, depth = 0) {
         }
       } else if (/^[A-Za-z0-9+/_-]{16,}={0,2}$/.test(val)) {
         try {
-          const decoded = textDecoder.decode(base64UrlToBytes2(val)).trim();
+          const decoded = textDecoder2.decode(base64UrlToBytes2(val)).trim();
           if (/^https?:\/\//i.test(decoded)) {
             candidate = decoded;
           } else if (/^https?%3A%2F%2F/i.test(decoded)) {
@@ -2996,8 +4018,8 @@ async function safeFetchWithRedirects2(initialUrl, options, maxRedirects = 5) {
   throw new Error("Too many redirects from external media source.");
 }
 async function fetchGoogleJwks() {
-  if (cachedGoogleJwks && Date.now() < cachedGoogleJwks.expiresAt) {
-    return cachedGoogleJwks.keys;
+  if (cachedGoogleJwks2 && Date.now() < cachedGoogleJwks2.expiresAt) {
+    return cachedGoogleJwks2.keys;
   }
   const res = await fetch(
     "https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com"
@@ -3008,16 +4030,16 @@ async function fetchGoogleJwks() {
   const ttlMs = maxAgeMatch ? Math.min(3600, Number(maxAgeMatch[1])) * 1e3 : 3e5;
   const json = await res.json();
   const keys = Array.isArray(json.keys) ? json.keys : [];
-  cachedGoogleJwks = { keys, expiresAt: Date.now() + ttlMs };
+  cachedGoogleJwks2 = { keys, expiresAt: Date.now() + ttlMs };
   return keys;
 }
 async function verifyFirebaseIdTokenEdge(env, idToken) {
   try {
     const parts = idToken.trim().split(".");
     if (parts.length !== 3) return null;
-    const header = JSON.parse(textDecoder.decode(base64UrlToBytes2(parts[0])));
-    const payload = JSON.parse(textDecoder.decode(base64UrlToBytes2(parts[1])));
-    const projectId = envStr(env, "FIREBASE_PROJECT_ID") || firebase_applet_config_default.projectId || "aliveinternet-2be17";
+    const header = JSON.parse(textDecoder2.decode(base64UrlToBytes2(parts[0])));
+    const payload = JSON.parse(textDecoder2.decode(base64UrlToBytes2(parts[1])));
+    const projectId = envStr2(env, "FIREBASE_PROJECT_ID") || firebase_applet_config_default.projectId || "aliveinternet-2be17";
     const nowSec = Math.floor(Date.now() / 1e3);
     if (header.alg !== "RS256" || !header.kid) return null;
     if (payload.aud !== projectId) return null;
@@ -3028,7 +4050,7 @@ async function verifyFirebaseIdTokenEdge(env, idToken) {
     let jwks = await fetchGoogleJwks();
     let jwk = jwks.find((k) => k.kid === header.kid);
     if (!jwk) {
-      cachedGoogleJwks = null;
+      cachedGoogleJwks2 = null;
       jwks = await fetchGoogleJwks();
       jwk = jwks.find((k) => k.kid === header.kid);
       if (!jwk) return null;
@@ -3041,7 +4063,7 @@ async function verifyFirebaseIdTokenEdge(env, idToken) {
       ["verify"]
     );
     const sigBytes = base64UrlToBytes2(parts[2]);
-    const dataBytes = textEncoder.encode(`${parts[0]}.${parts[1]}`);
+    const dataBytes = textEncoder2.encode(`${parts[0]}.${parts[1]}`);
     const ok = await crypto.subtle.verify("RSASSA-PKCS1-v1_5", cryptoKey, sigBytes, dataBytes);
     if (!ok) return null;
     const email = String(payload.email || "").trim().toLowerCase();
@@ -3066,89 +4088,71 @@ async function verifyFirebaseIdTokenEdge(env, idToken) {
     return null;
   }
 }
-function getLicenseSupabaseConfig(env) {
-  const url = (envStr(env, "LICENSE_SUPABASE_URL") || license_supabase_config_default.supabaseUrl || "").replace(/\/+$/, "");
-  const anonKey = envStr(env, "LICENSE_SUPABASE_ANON_KEY") || license_supabase_config_default.publishableKey || "";
-  const serviceRoleKey = envStr(env, "LICENSE_SUPABASE_SERVICE_ROLE_KEY");
-  const edgeFunctionName = (envStr(env, "LICENSE_EDGE_FUNCTION_NAME") || license_supabase_config_default.edgeFunctionName || "rapid-endpoint").replace(/[^a-zA-Z0-9_-]/g, "");
-  return {
-    url,
-    anonKey,
-    serviceRoleKey,
-    edgeFunctionName: edgeFunctionName || "rapid-endpoint",
-    bearerKey: serviceRoleKey || anonKey
-  };
-}
 function maskLicenseKey(rawKey) {
   const clean = rawKey.trim();
   if (clean.length <= 6) return "\u2022\u2022\u2022\u2022";
   return `${clean.slice(0, 4)}\u2022\u2022\u2022\u2022${clean.slice(-4)}`;
 }
-function isJwtFormat(token) {
-  return token.split(".").length === 3;
-}
 async function invokeEdgeVerifyLicense(env, payload, deviceId, userAgent, forwardedFor) {
-  const cfg = getLicenseSupabaseConfig(env);
-  if (!cfg.url || !cfg.bearerKey) {
-    return {
-      ok: false,
-      status: 503,
-      data: {
-        valid: false,
-        errorCode: "LICENSE_NOT_CONFIGURED",
-        error: "License verification is not configured on this server."
-      }
-    };
-  }
-  const endpoint = `${cfg.url}/functions/v1/${cfg.edgeFunctionName}`;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 12e3);
+  return callSupabaseLicenseRpc(env, payload, {
+    deviceId,
+    userAgent,
+    forwardedFor
+  });
+}
+function getDefaultEdgeCache() {
   try {
-    const headers = {
-      "Content-Type": "application/json",
-      apikey: cfg.bearerKey,
-      "x-luffi-device-id": deviceId,
-      "x-forwarded-for": forwardedFor,
-      "user-agent": userAgent
-    };
-    const firebaseJwt = typeof payload.firebaseIdToken === "string" && isJwtFormat(payload.firebaseIdToken) ? payload.firebaseIdToken.trim() : "";
-    if (firebaseJwt) {
-      headers.Authorization = `Bearer ${firebaseJwt}`;
-    } else if (isJwtFormat(cfg.bearerKey)) {
-      headers.Authorization = `Bearer ${cfg.bearerKey}`;
-    }
-    const res = await fetch(endpoint, {
-      method: "POST",
-      headers,
-      body: JSON.stringify(payload),
-      signal: controller.signal
-    });
-    clearTimeout(timer);
-    const data = await res.json().catch(() => ({}));
-    const isMissingFunction404 = data.code === "NOT_FOUND" || res.status === 404 && !data.errorCode && typeof data.valid !== "boolean";
-    if (isMissingFunction404) {
-      return {
-        ok: false,
-        status: 502,
-        data: {
-          valid: false,
-          errorCode: "EDGE_FUNCTION_NOT_DEPLOYED",
-          error: `License Edge Function "${cfg.edgeFunctionName}" is not deployed yet on Supabase.`
-        }
-      };
-    }
-    return { ok: res.ok && Boolean(data.valid), status: res.status, data };
+    const g = globalThis;
+    return g.caches?.default || null;
   } catch {
-    clearTimeout(timer);
-    return {
-      ok: false,
-      status: 502,
-      data: {
-        valid: false,
-        errorCode: "EDGE_FUNCTION_UNREACHABLE",
-        error: "Unable to reach license verification service. Please try again."
-      }
-    };
+    return null;
+  }
+}
+async function readEdgeLicenseCache(cacheKey) {
+  const mem = verifiedSessionCache.get(cacheKey);
+  if (mem) return mem;
+  const cfCache = getDefaultEdgeCache();
+  if (!cfCache) return null;
+  try {
+    const hit = await cfCache.match(`https://luffi-cache.internal/lic/${cacheKey}`);
+    if (!hit) return null;
+    const parsed = await hit.json();
+    if (parsed && typeof parsed.verifiedAt === "number") {
+      verifiedSessionCache.set(cacheKey, parsed);
+      return parsed;
+    }
+  } catch {
+  }
+  return null;
+}
+async function writeEdgeLicenseCache(cacheKey, entry) {
+  verifiedSessionCache.set(cacheKey, entry);
+  if (verifiedSessionCache.size > 2e3) {
+    const oldest = verifiedSessionCache.keys().next().value;
+    if (oldest) verifiedSessionCache.delete(oldest);
+  }
+  const cfCache = getDefaultEdgeCache();
+  if (!cfCache) return;
+  try {
+    await cfCache.put(
+      `https://luffi-cache.internal/lic/${cacheKey}`,
+      new Response(JSON.stringify(entry), {
+        headers: {
+          "Content-Type": "application/json",
+          "Cache-Control": `public, max-age=${Math.floor(VALIDATED_CACHE_TTL_MS / 1e3)}`
+        }
+      })
+    );
+  } catch {
+  }
+}
+async function deleteEdgeLicenseCache(cacheKey) {
+  verifiedSessionCache.delete(cacheKey);
+  const cfCache = getDefaultEdgeCache();
+  if (!cfCache) return;
+  try {
+    await cfCache.delete(`https://luffi-cache.internal/lic/${cacheKey}`);
+  } catch {
   }
 }
 async function resolveDeviceId(request, bodyDeviceId) {
@@ -3156,7 +4160,7 @@ async function resolveDeviceId(request, bodyDeviceId) {
   if (raw) return raw;
   const ua = request.headers.get("user-agent") || "";
   const ip = request.headers.get("cf-connecting-ip") || request.headers.get("x-forwarded-for") || "";
-  return (await sha256Hex(`${ua}:${ip}`)).slice(0, 24);
+  return (await sha256Hex2(`${ua}:${ip}`)).slice(0, 24);
 }
 async function verifyLicenseRequest(request, env, forceLiveCheck) {
   const cookies = parseCookies(request);
@@ -3164,7 +4168,8 @@ async function verifyLicenseRequest(request, env, forceLiveCheck) {
   const licKey = getLicenseAesKey(env);
   const sealed = await unsealAesToken(licKey, "lc1", rawCookie);
   if (sealed && sealed.exp && Date.now() <= sealed.exp) {
-    if (sealed.expiresAt && Date.parse(sealed.expiresAt) <= Date.now()) {
+    const now = Date.now();
+    if (sealed.expiresAt && Date.parse(sealed.expiresAt) <= now) {
       return {
         authorized: false,
         errorCode: "EXPIRED_KEY",
@@ -3181,9 +4186,21 @@ async function verifyLicenseRequest(request, env, forceLiveCheck) {
         expiresAt: null
       };
     }
-    const cacheKey = await sha256Hex(sealed.edgeToken);
-    const cached = verifiedSessionCache.get(cacheKey);
-    if (!forceLiveCheck && cached && Date.now() - cached.verifiedAt < VALIDATED_CACHE_TTL_MS) {
+    const freshWindowMs = forceLiveCheck ? SESSION_REVALIDATE_TTL_MS : VALIDATED_CACHE_TTL_MS;
+    const cookieVerifiedAt = sealed.lastVerifiedAt ?? sealed.iat ?? 0;
+    if (forceLiveCheck !== "strict" && cookieVerifiedAt && now - cookieVerifiedAt < freshWindowMs) {
+      return {
+        authorized: true,
+        keyId: sealed.keyId,
+        keyHint: sealed.keyHint,
+        boundEmail: sealed.boundEmail,
+        tier: sealed.tier,
+        expiresAt: sealed.expiresAt
+      };
+    }
+    const cacheKey = await sha256Hex2(sealed.edgeToken);
+    const cached = forceLiveCheck === "strict" ? null : await readEdgeLicenseCache(cacheKey);
+    if (cached && now - cached.verifiedAt < freshWindowMs) {
       if (!cached.valid) {
         return {
           authorized: false,
@@ -3191,13 +4208,27 @@ async function verifyLicenseRequest(request, env, forceLiveCheck) {
           error: "This license key is no longer active."
         };
       }
+      let upgradeCookie;
+      if (now - cookieVerifiedAt >= 6e4) {
+        const refreshedMaxAge2 = Math.max(60, Math.floor((sealed.exp - now) / 1e3));
+        const refreshedCookie2 = await sealAesToken(licKey, "lc1", {
+          ...sealed,
+          expiresAt: cached.expiresAt,
+          tier: cached.tier,
+          keyId: cached.keyId,
+          boundEmail: cached.boundEmail || sealed.boundEmail,
+          lastVerifiedAt: cached.verifiedAt
+        });
+        upgradeCookie = formatCookie(request, LICENSE_COOKIE_NAME, "/", refreshedCookie2, refreshedMaxAge2);
+      }
       return {
         authorized: true,
         keyId: cached.keyId,
         keyHint: sealed.keyHint,
-        boundEmail: sealed.boundEmail,
+        boundEmail: cached.boundEmail || sealed.boundEmail,
         tier: cached.tier,
-        expiresAt: cached.expiresAt
+        expiresAt: cached.expiresAt,
+        upgradeCookie
       };
     }
     const edgeRes = await invokeEdgeVerifyLicense(
@@ -3212,35 +4243,43 @@ async function verifyLicenseRequest(request, env, forceLiveCheck) {
       request.headers.get("cf-connecting-ip") || request.headers.get("x-forwarded-for") || ""
     );
     if (!edgeRes.ok) {
-      verifiedSessionCache.delete(cacheKey);
+      await deleteEdgeLicenseCache(cacheKey);
       return {
         authorized: false,
         errorCode: String(edgeRes.data.errorCode || "INVALID_SESSION"),
         error: String(edgeRes.data.error || "License authorization is invalid or revoked.")
       };
     }
+    const verifiedNow = Date.now();
     const expiresAt = edgeRes.data.expiresAt ?? sealed.expiresAt ?? null;
     const tier = String(edgeRes.data.tier || sealed.tier || "standard");
     const keyId = String(edgeRes.data.keyId || sealed.keyId);
     const boundEmail = String(edgeRes.data.boundEmail || sealed.boundEmail || "");
-    verifiedSessionCache.set(cacheKey, {
+    await writeEdgeLicenseCache(cacheKey, {
       valid: true,
-      verifiedAt: Date.now(),
+      verifiedAt: verifiedNow,
       expiresAt,
       tier,
-      keyId
+      keyId,
+      boundEmail
     });
-    if (verifiedSessionCache.size > 2e3) {
-      const oldest = verifiedSessionCache.keys().next().value;
-      if (oldest) verifiedSessionCache.delete(oldest);
-    }
+    const refreshedMaxAge = Math.max(60, Math.floor((sealed.exp - verifiedNow) / 1e3));
+    const refreshedCookie = await sealAesToken(licKey, "lc1", {
+      ...sealed,
+      keyId,
+      boundEmail,
+      tier,
+      expiresAt,
+      lastVerifiedAt: verifiedNow
+    });
     return {
       authorized: true,
       keyId,
       keyHint: sealed.keyHint,
       boundEmail,
       tier,
-      expiresAt
+      expiresAt,
+      upgradeCookie: formatCookie(request, LICENSE_COOKIE_NAME, "/", refreshedCookie, refreshedMaxAge)
     };
   }
   const headerEdgeToken = (request.headers.get("x-luffi-edge-token") || "").trim();
@@ -3275,8 +4314,18 @@ async function verifyLicenseRequest(request, env, forceLiveCheck) {
         tier,
         expiresAt,
         iat: now,
+        lastVerifiedAt: now,
         exp: cookieExpMs
       };
+      const cacheKey = await sha256Hex2(headerEdgeToken);
+      await writeEdgeLicenseCache(cacheKey, {
+        valid: true,
+        verifiedAt: now,
+        expiresAt,
+        tier,
+        keyId,
+        boundEmail
+      });
       const sealedCookie = await sealAesToken(licKey, "lc1", payload);
       return {
         authorized: true,
@@ -3311,16 +4360,18 @@ async function issueAuthorizedCookieResponse(request, env, edgeData, keyHint, de
     tier: String(edgeData.tier || "standard"),
     expiresAt,
     iat: now,
+    lastVerifiedAt: now,
     exp: cookieExpMs
   };
   const sealedCookie = await sealAesToken(getLicenseAesKey(env), "lc1", payload);
-  const cacheKey = await sha256Hex(payload.edgeToken);
-  verifiedSessionCache.set(cacheKey, {
+  const cacheKey = await sha256Hex2(payload.edgeToken);
+  await writeEdgeLicenseCache(cacheKey, {
     valid: true,
     verifiedAt: now,
     expiresAt,
     tier: payload.tier,
-    keyId: payload.keyId
+    keyId: payload.keyId,
+    boundEmail
   });
   return jsonResponse(
     {
@@ -3792,7 +4843,7 @@ function isOmdbQuotaOrAuthError(status, data) {
   return errText.includes("limit") || errText.includes("quota") || errText.includes("invalid api key") || errText.includes("unauthorized");
 }
 async function omdbFetchJson(env, params) {
-  const envKeys = (envStr(env, "OMDB_API_KEYS") || envStr(env, "OMDB_API_KEY")).split(",").map((k) => k.trim()).filter(Boolean);
+  const envKeys = (envStr2(env, "OMDB_API_KEYS") || envStr2(env, "OMDB_API_KEY")).split(",").map((k) => k.trim()).filter(Boolean);
   const keys = Array.from(/* @__PURE__ */ new Set([...envKeys, "493ad2ce", "74ec3cf3", "e6de6623"]));
   const now = Date.now();
   const total = keys.length;
@@ -3938,12 +4989,12 @@ function applyCors(request, response) {
     headers
   });
 }
-async function handleApiRequestInner(context) {
+async function handleApiRequestInner(context, extraCookies) {
   const { request, env } = context;
   const reqUrl = new URL(request.url);
   const path = reqUrl.pathname;
   const method = request.method.toUpperCase();
-  const apiOrigin = envStr(env, "API_ORIGIN").replace(/\/+$/, "");
+  const apiOrigin = envStr2(env, "API_ORIGIN").replace(/\/+$/, "");
   if (apiOrigin) {
     try {
       const targetUrl = `${apiOrigin}${reqUrl.pathname}${reqUrl.search}`;
@@ -3978,7 +5029,8 @@ async function handleApiRequestInner(context) {
     });
   }
   if (path === "/api/license/session" && method === "GET") {
-    const result = await verifyLicenseRequest(request, env, true);
+    const strictForce = reqUrl.searchParams.get("force") === "1";
+    const result = await verifyLicenseRequest(request, env, strictForce ? "strict" : true);
     if (!result.authorized) {
       return jsonResponse(
         {
@@ -4206,7 +5258,7 @@ async function handleApiRequestInner(context) {
       rawCookie
     );
     if (sealed?.edgeToken) {
-      verifiedSessionCache.delete(await sha256Hex(sealed.edgeToken));
+      await deleteEdgeLicenseCache(await sha256Hex2(sealed.edgeToken));
     }
     return jsonResponse(
       { authorized: false },
@@ -4216,6 +5268,9 @@ async function handleApiRequestInner(context) {
     );
   }
   const licCheck = await verifyLicenseRequest(request, env, false);
+  if (licCheck.authorized && licCheck.upgradeCookie) {
+    extraCookies.push(licCheck.upgradeCookie);
+  }
   if (!licCheck.authorized) {
     const bearer = extractBearerToken(request, reqUrl);
     const bearerUser = bearer ? await verifyFirebaseIdTokenEdge(env, bearer) : null;
@@ -4295,7 +5350,7 @@ async function handleApiRequestInner(context) {
       sealed?.mediaUrl && !/sleepy\.lat/i.test(sealed.mediaUrl) ? sealed.mediaUrl : "",
       sealed?.universalUrl && !/sleepy\.lat/i.test(sealed.universalUrl) ? sealed.universalUrl : ""
     ].filter(Boolean);
-    const rawCfWorker = envStr(env, "CF_M3U8_WORKER_URL").replace(/\/+$/, "");
+    const rawCfWorker = envStr2(env, "CF_M3U8_WORKER_URL").replace(/\/+$/, "");
     const cfWorkerBase = rawCfWorker && rawCfWorker !== "https://orange-pond-d48f.tanishqlalwani202.workers.dev" ? rawCfWorker : "";
     for (const rawDirectUrl of directCandidates) {
       try {
@@ -5115,7 +6170,7 @@ async function handleApiRequestInner(context) {
       }
       const parsedEndpoint = validatePublicUrl2(body.endpoint, true);
       const clientKey = typeof body.apiKey === "string" && body.apiKey !== "YOUR_NVIDIA_API_KEY_HERE" ? body.apiKey.trim() : "";
-      const serverKey = envStr(env, "NVIDIA_API_KEY");
+      const serverKey = envStr2(env, "NVIDIA_API_KEY");
       const effectiveKey = clientKey || serverKey;
       if (!effectiveKey) {
         return jsonResponse({ error: "NVIDIA API key is not configured." }, 400);
@@ -5243,7 +6298,19 @@ async function handleApiRequestInner(context) {
   return jsonResponse({ error: "Not found." }, 404);
 }
 async function onRequest(context) {
-  const res = await handleApiRequestInner(context);
+  const extraCookies = [];
+  let res = await handleApiRequestInner(context, extraCookies);
+  if (extraCookies.length > 0) {
+    const headers = new Headers(res.headers);
+    for (const c of extraCookies) {
+      if (c) headers.append("Set-Cookie", c);
+    }
+    res = new Response(res.body, {
+      status: res.status,
+      statusText: res.statusText,
+      headers
+    });
+  }
   return applyCors(context.request, res);
 }
 
