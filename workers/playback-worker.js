@@ -69,15 +69,80 @@ function parseVumetoBootJson(html) {
     return null;
   }
 }
-function normalizeVumetoUrl(rawUrl) {
-  const s = (rawUrl || "").trim();
-  if (!s) return "";
-  if (s.startsWith("http://") || s.startsWith("https://")) return s;
-  if (s.startsWith("//")) return `https:${s}`;
-  if (s.startsWith("/")) return `${VUMETO_BASE}${s}`;
-  return `${VUMETO_BASE}/${s}`;
+async function verifyHlsFirstSegment(playlistUrl, playlistText, probeHdrs, validateUrl, timeoutMs) {
+  try {
+    let targetPlaylistUrl = playlistUrl;
+    let lines = playlistText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    if (lines.some((l) => l.startsWith("#EXT-X-STREAM-INF"))) {
+      const variantRef = lines.find((l) => !l.startsWith("#"));
+      if (!variantRef) return false;
+      const variantUrl = validateUrl(new URL(variantRef, targetPlaylistUrl).toString(), false).toString();
+      const varRes = await fetch(variantUrl, {
+        method: "GET",
+        headers: probeHdrs,
+        signal: AbortSignal.timeout(timeoutMs)
+      });
+      if (!varRes.ok) {
+        await varRes.body?.cancel().catch(() => {
+        });
+        return false;
+      }
+      const varTxt = await varRes.text().catch(() => "");
+      if (!varTxt.replace(/^\uFEFF/, "").trimStart().startsWith("#EXTM3U")) {
+        return false;
+      }
+      targetPlaylistUrl = variantUrl;
+      lines = varTxt.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    }
+    const firstSegRef = lines.find((l) => !l.startsWith("#"));
+    if (!firstSegRef) return false;
+    const firstSegUrl = validateUrl(new URL(firstSegRef, targetPlaylistUrl).toString(), false).toString();
+    const segHdrs = { ...probeHdrs, Range: "bytes=0-2047" };
+    let segRes = await fetch(firstSegUrl, {
+      method: "GET",
+      headers: segHdrs,
+      signal: AbortSignal.timeout(timeoutMs)
+    });
+    if ((segRes.status === 403 || segRes.status === 416) && segHdrs.Range) {
+      await segRes.body?.cancel().catch(() => {
+      });
+      const noRangeHdrs = { ...probeHdrs };
+      segRes = await fetch(firstSegUrl, {
+        method: "GET",
+        headers: noRangeHdrs,
+        signal: AbortSignal.timeout(timeoutMs)
+      });
+    }
+    if (!segRes.ok && segRes.status !== 206) {
+      await segRes.body?.cancel().catch(() => {
+      });
+      return false;
+    }
+    const segCt = (segRes.headers.get("content-type") || "").toLowerCase();
+    if (segCt.includes("text/html") || segCt.includes("application/json")) {
+      await segRes.body?.cancel().catch(() => {
+      });
+      return false;
+    }
+    const reader = segRes.body?.getReader();
+    if (!reader) return true;
+    let totalBytes = 0;
+    try {
+      while (totalBytes < 512) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) totalBytes += value.byteLength;
+      }
+    } finally {
+      await reader.cancel().catch(() => {
+      });
+    }
+    return totalBytes >= 512;
+  } catch {
+    return false;
+  }
 }
-async function quickProbeStreamUrl(url, headers, formatHint, validateUrl, timeoutMs = 3200) {
+async function quickProbeStreamUrl(url, headers, formatHint, validateUrl, timeoutMs = 3500, verifyFirstSegment = false) {
   try {
     const safeUrl = validateUrl(url, false).toString();
     const isHls = formatHint === "hls" || /\.m3u8(\?|$)/i.test(safeUrl);
@@ -122,7 +187,12 @@ async function quickProbeStreamUrl(url, headers, formatHint, validateUrl, timeou
     if (isHls) {
       const txt = await res.text().catch(() => "");
       const valid = txt.replace(/^\uFEFF/, "").trimStart().startsWith("#EXTM3U");
-      return { ok: valid };
+      if (!valid) return { ok: false };
+      if (verifyFirstSegment) {
+        const segOk = await verifyHlsFirstSegment(safeUrl, txt, probeHdrs, validateUrl, timeoutMs);
+        return { ok: segOk };
+      }
+      return { ok: true };
     }
     await res.body?.cancel().catch(() => {
     });
@@ -223,18 +293,6 @@ function buildVumetoApiHeaders(embedUrl, sessionToken) {
   return {
     "User-Agent": BROWSER_UA,
     Accept: "application/json, */*",
-    Origin: VUMETO_BASE,
-    Referer: embedUrl,
-    "X-Vumeto-Session": sessionToken,
-    "Sec-Fetch-Dest": "empty",
-    "Sec-Fetch-Mode": "cors",
-    "Sec-Fetch-Site": "same-origin"
-  };
-}
-function buildVumetoMediaHeaders(embedUrl, sessionToken) {
-  return {
-    "User-Agent": BROWSER_UA,
-    Accept: "*/*",
     Origin: VUMETO_BASE,
     Referer: embedUrl,
     "X-Vumeto-Session": sessionToken,
@@ -386,16 +444,12 @@ async function resolveFromAniembed(aniembedUrl, episode, dub, validateUrl, anime
     return null;
   }
 }
-var vidrockCryptoKeyPromise = null;
-function getVidrockCryptoKey() {
-  if (!vidrockCryptoKeyPromise) {
-    const keyBytes = new Uint8Array(VIDROCK_KEY_HEX.length / 2);
-    for (let i = 0; i < keyBytes.length; i += 1) {
-      keyBytes[i] = parseInt(VIDROCK_KEY_HEX.slice(i * 2, i * 2 + 2), 16);
-    }
-    vidrockCryptoKeyPromise = crypto.subtle.importKey("raw", keyBytes, { name: "AES-GCM" }, false, ["decrypt"]);
+async function getVidrockCryptoKey() {
+  const keyBytes = new Uint8Array(VIDROCK_KEY_HEX.length / 2);
+  for (let i = 0; i < keyBytes.length; i += 1) {
+    keyBytes[i] = parseInt(VIDROCK_KEY_HEX.slice(i * 2, i * 2 + 2), 16);
   }
-  return vidrockCryptoKeyPromise;
+  return crypto.subtle.importKey("raw", keyBytes, { name: "AES-GCM" }, false, ["decrypt"]);
 }
 function base64UrlToBytes(b64u) {
   const norm = b64u.replace(/-/g, "+").replace(/_/g, "/");
@@ -407,12 +461,12 @@ function base64UrlToBytes(b64u) {
   }
   return out;
 }
-async function decryptVidrockToken(b64u) {
+async function decryptVidrockToken(b64u, keyOverride) {
   const raw = base64UrlToBytes(b64u);
   if (raw.length < 28) throw new Error("Invalid ciphertext");
   const iv = new Uint8Array(raw.buffer.slice(0, 12));
   const ctAndTag = new Uint8Array(raw.buffer.slice(12));
-  const key = await getVidrockCryptoKey();
+  const key = keyOverride || await getVidrockCryptoKey();
   const plainBuf = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, ctAndTag);
   return new TextDecoder().decode(plainBuf);
 }
@@ -517,19 +571,27 @@ async function resolveVidrockStream(params) {
     Referer: `${VIDROCK_BASE}/`
   };
   try {
-    const subPromise = fetchOpenSubtitleUrl({
-      tmdbId,
-      mediaType,
-      season,
-      episode,
-      imdbId,
-      validateUrl
-    });
-    const apiRes = await fetch(apiUrl, {
-      headers: { ...vidrockHeaders, Accept: "application/json" },
-      signal: AbortSignal.timeout(4500)
-    });
-    if (!apiRes.ok) return null;
+    let apiRes = null;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        const res = await fetch(apiUrl, {
+          headers: { ...vidrockHeaders, Accept: "application/json" },
+          signal: AbortSignal.timeout(6e3)
+        });
+        if (res.ok) {
+          apiRes = res;
+          break;
+        }
+        await res.body?.cancel().catch(() => {
+        });
+        if (res.status === 404) return null;
+      } catch {
+      }
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 250));
+      }
+    }
+    if (!apiRes) return null;
     const json = await apiRes.json().catch(() => null);
     if (!json || typeof json !== "object") return null;
     const discoveredLangs = /* @__PURE__ */ new Set();
@@ -545,10 +607,10 @@ async function resolveVidrockStream(params) {
     }
     const reqLang = String(language || "").toLowerCase().trim();
     const serverOrder = [
+      "Atlas",
       "Lyra",
-      "Astra",
-      "Nova",
       "Elara",
+      "Nova",
       "Solara",
       "Vega",
       "Aether",
@@ -557,18 +619,21 @@ async function resolveVidrockStream(params) {
       "Seren",
       "Aeris",
       "Vela",
-      "Atlas",
       "Orion",
-      "Luna"
+      "Luna",
+      "Astra"
     ];
     const candidates = [];
+    const vidrockKey = await getVidrockCryptoKey();
     for (const [srv, entry] of Object.entries(json)) {
       if (!entry || typeof entry !== "object" || !entry.url) continue;
       try {
         const rawEntryUrl = String(entry.url).trim();
-        const decrypted = /^https?:\/\//i.test(rawEntryUrl) ? rawEntryUrl : await decryptVidrockToken(rawEntryUrl);
+        if (!rawEntryUrl) continue;
+        const decrypted = /^https?:\/\//i.test(rawEntryUrl) ? rawEntryUrl : await decryptVidrockToken(rawEntryUrl, vidrockKey);
         const safeUrl = validateUrl(decrypted, false).toString();
         const isHls = String(entry.type || "").toLowerCase() === "hls" || /\.m3u8(\?|$)/i.test(safeUrl);
+        const isPreview = /_preview_/i.test(safeUrl);
         const lang = String(entry.language || "").trim();
         const langLower = lang.toLowerCase();
         const flag = String(entry.flag || "").toLowerCase();
@@ -592,17 +657,28 @@ async function resolveVidrockStream(params) {
         }
         const srvIdx = serverOrder.indexOf(srv);
         const srvScore = srvIdx >= 0 ? srvIdx : 50;
+        const previewPenalty = isPreview ? 1e3 : 0;
         candidates.push({
           srv,
           url: safeUrl,
           format: isHls ? "hls" : "mp4",
-          score: langScore + srvScore,
+          score: previewPenalty + langScore + srvScore,
+          isPreview,
           language: lang || (flag === "ind" ? "Hindi" : "English")
         });
       } catch {
         continue;
       }
     }
+    if (candidates.length === 0) return null;
+    const subPromise = fetchOpenSubtitleUrl({
+      tmdbId,
+      mediaType,
+      season,
+      episode,
+      imdbId,
+      validateUrl
+    });
     candidates.sort((a, b) => a.score - b.score);
     const probeCandidate = async (c) => {
       const unwrapped = await unwrapVidrockCdnUrl(c.url, vidrockHeaders, validateUrl);
@@ -612,7 +688,8 @@ async function resolveVidrockStream(params) {
         vidrockHeaders,
         unwrapped.format,
         validateUrl,
-        2800
+        4e3,
+        true
       );
       if (!check.ok || check.isHevc) throw new Error("probe_failed");
       return {
@@ -621,25 +698,30 @@ async function resolveVidrockStream(params) {
         format: unwrapped.format
       };
     };
-    const matchingLangCandidates = reqLang && reqLang !== "default" && reqLang !== "auto" ? candidates.filter((c) => c.score < 100) : [];
-    const fallbackCandidates = candidates.filter((c) => !matchingLangCandidates.includes(c));
+    const fullCandidates = candidates.filter((c) => !c.isPreview);
+    const previewCandidates = candidates.filter((c) => c.isPreview);
+    const matchingFull = reqLang && reqLang !== "default" && reqLang !== "auto" ? fullCandidates.filter((c) => c.score < 100) : [];
+    const remainingFull = fullCandidates.filter((c) => !matchingFull.includes(c));
     let winner = null;
-    if (matchingLangCandidates.length > 0) {
-      winner = await Promise.any(matchingLangCandidates.map(probeCandidate)).catch(() => null);
-    }
-    if (!winner) {
-      winner = await Promise.any(fallbackCandidates.slice(0, 5).map(probeCandidate)).catch(() => null);
-      if (!winner && fallbackCandidates.length > 5) {
-        for (let i = 5; i < fallbackCandidates.length; i += 4) {
-          winner = await Promise.any(fallbackCandidates.slice(i, i + 4).map(probeCandidate)).catch(() => null);
-          if (winner) break;
-        }
+    if (matchingFull.length > 0) {
+      for (let i = 0; i < matchingFull.length; i += 4) {
+        winner = await Promise.any(matchingFull.slice(i, i + 4).map(probeCandidate)).catch(() => null);
+        if (winner) break;
       }
+    }
+    if (!winner && remainingFull.length > 0) {
+      for (let i = 0; i < remainingFull.length; i += 4) {
+        winner = await Promise.any(remainingFull.slice(i, i + 4).map(probeCandidate)).catch(() => null);
+        if (winner) break;
+      }
+    }
+    if (!winner && previewCandidates.length > 0) {
+      winner = await Promise.any(previewCandidates.slice(0, 3).map(probeCandidate)).catch(() => null);
     }
     if (winner) {
       const subUrl = await Promise.race([
         subPromise,
-        new Promise((r) => setTimeout(() => r(void 0), 350))
+        new Promise((r) => setTimeout(() => r(void 0), 450))
       ]);
       const resolvedLang = winner.language || (reqLang && reqLang !== "auto" ? params.language : "English") || "English";
       return {
@@ -653,156 +735,11 @@ async function resolveVidrockStream(params) {
         availableLanguages
       };
     }
+    await Promise.race([
+      subPromise,
+      new Promise((r) => setTimeout(() => r(void 0), 50))
+    ]);
     return null;
-  } catch {
-    return null;
-  }
-}
-async function resolveStandardVumeto(params) {
-  const { tmdbId, mediaType, season, episode, validateUrl } = params;
-  const embedPath = mediaType === "movie" ? `/embed/movie/${tmdbId}` : `/embed/tv/${tmdbId}/${season}/${episode}`;
-  const embedUrl = `${VUMETO_BASE}${embedPath}`;
-  try {
-    const htmlRes = await fetch(embedUrl, {
-      headers: {
-        "User-Agent": BROWSER_UA,
-        Accept: "text/html,application/xhtml+xml,*/*"
-      },
-      signal: AbortSignal.timeout(7e3)
-    });
-    if (!htmlRes.ok) return null;
-    const html = await htmlRes.text();
-    const meta = parseMetaAttr(html, "vumeto-session");
-    if (!meta.content) return null;
-    const apiHdrs = buildVumetoApiHeaders(embedUrl, meta.content);
-    const mediaHdrs = buildVumetoMediaHeaders(embedUrl, meta.content);
-    let hevcFallback = null;
-    const tryResolveJson = async (json, providerLabel) => {
-      const sources = Array.isArray(json?.sources) ? json.sources : [];
-      if (sources.length === 0) return null;
-      const subList = [...json?.subtitles || [], ...json?.tracks || []].filter((s) => s?.url);
-      const bestSub = subList.find((s) => /en/i.test(String(s.lang || "")) || /english/i.test(String(s.label || ""))) || subList[0];
-      let subtitleUrl;
-      if (bestSub?.url) {
-        try {
-          subtitleUrl = validateUrl(normalizeVumetoUrl(bestSub.url), false).toString();
-        } catch {
-          subtitleUrl = void 0;
-        }
-      }
-      const candidates = [];
-      for (const s of sources) {
-        const proxyUrl = s.url ? normalizeVumetoUrl(s.url) : "";
-        const directUrl = s.directUrl ? normalizeVumetoUrl(s.directUrl) : "";
-        const typeLower = String(s.type || "").toLowerCase();
-        const prov = String(s.provider || providerLabel || "vumeto");
-        if (proxyUrl) {
-          const isHls = typeLower.includes("hls") || typeLower.includes("mpegurl") || /\.m3u8(\?|$)/i.test(proxyUrl);
-          candidates.push({
-            url: proxyUrl,
-            hdrs: proxyUrl.startsWith(VUMETO_BASE) ? mediaHdrs : { "User-Agent": BROWSER_UA, Referer: `${VUMETO_BASE}/` },
-            format: isHls ? "hls" : "mp4",
-            provider: prov
-          });
-        }
-        if (directUrl && directUrl !== proxyUrl) {
-          const isHls = typeLower.includes("hls") || typeLower.includes("mpegurl") || /\.m3u8(\?|$)/i.test(directUrl);
-          const isVumetoHost = directUrl.startsWith(VUMETO_BASE);
-          candidates.push({
-            url: directUrl,
-            hdrs: isVumetoHost ? mediaHdrs : { "User-Agent": BROWSER_UA, Origin: VUMETO_BASE, Referer: `${VUMETO_BASE}/` },
-            format: isHls ? "hls" : "mp4",
-            provider: prov
-          });
-        }
-      }
-      for (const cand of candidates) {
-        try {
-          const safeUrl = validateUrl(cand.url, false).toString();
-          const probe = await quickProbeStreamUrl(safeUrl, cand.hdrs, cand.format, validateUrl);
-          if (!probe.ok) continue;
-          const resolved = {
-            url: safeUrl,
-            format: cand.format,
-            headers: cand.hdrs,
-            subtitleUrl,
-            durationSeconds: typeof json?.duration === "number" && json.duration > 0 ? json.duration : null,
-            provider: cand.provider
-          };
-          if (probe.isHevc) {
-            if (!hevcFallback) hevcFallback = resolved;
-            continue;
-          }
-          return resolved;
-        } catch {
-          continue;
-        }
-      }
-      return null;
-    };
-    for (let poll = 0; poll < 2; poll += 1) {
-      try {
-        const autoUrl = new URL(`${VUMETO_BASE}/_player/resolve`);
-        autoUrl.searchParams.set("type", mediaType);
-        autoUrl.searchParams.set("id", String(tmdbId));
-        if (mediaType === "tv") {
-          autoUrl.searchParams.set("season", String(season));
-          autoUrl.searchParams.set("episode", String(episode));
-        }
-        const autoRes = await fetch(autoUrl.toString(), {
-          headers: apiHdrs,
-          signal: AbortSignal.timeout(5500)
-        });
-        const autoJson = await autoRes.json().catch(() => null);
-        if (autoRes.ok && Array.isArray(autoJson?.sources) && autoJson.sources.length > 0) {
-          const ok = await tryResolveJson(autoJson, "vumeto");
-          if (ok) return ok;
-        }
-        if (autoRes.status === 503 && poll === 0) {
-          await new Promise((r) => setTimeout(r, 900));
-          continue;
-        }
-        break;
-      } catch {
-        break;
-      }
-    }
-    const priorityOrder = ["uwu", "moviebox-0930", "stream-library", "streamm4u", "vidy-miami"];
-    const orderedProviders = Array.from(
-      /* @__PURE__ */ new Set([...meta.primary ? [meta.primary] : [], ...priorityOrder, ...meta.providers])
-    );
-    for (const provider of orderedProviders) {
-      try {
-        const resolveUrl = new URL(`${VUMETO_BASE}/_player/resolve`);
-        resolveUrl.searchParams.set("type", mediaType);
-        resolveUrl.searchParams.set("id", String(tmdbId));
-        if (mediaType === "tv") {
-          resolveUrl.searchParams.set("season", String(season));
-          resolveUrl.searchParams.set("episode", String(episode));
-        }
-        resolveUrl.searchParams.set("provider", provider);
-        let rRes = await fetch(resolveUrl.toString(), {
-          headers: apiHdrs,
-          signal: AbortSignal.timeout(5500)
-        });
-        if (rRes.status === 503) {
-          await rRes.body?.cancel().catch(() => {
-          });
-          await new Promise((r) => setTimeout(r, 800));
-          rRes = await fetch(resolveUrl.toString(), {
-            headers: apiHdrs,
-            signal: AbortSignal.timeout(5500)
-          });
-        }
-        if (!rRes.ok) continue;
-        const json = await rRes.json().catch(() => null);
-        const ok = await tryResolveJson(json, provider);
-        if (ok) return ok;
-      } catch {
-        continue;
-      }
-    }
-    return hevcFallback;
   } catch {
     return null;
   }
@@ -955,7 +892,7 @@ async function resolveServer1Cinepro(params) {
     });
     if (ext) return ext;
   }
-  const vidrock = await resolveVidrockStream({
+  return resolveVidrockStream({
     tmdbId,
     mediaType,
     season,
@@ -964,217 +901,40 @@ async function resolveServer1Cinepro(params) {
     language,
     validateUrl
   });
-  if (vidrock) return vidrock;
-  const icefyAttempt = async () => {
-    const url = mediaType === "tv" ? `https://streams.icefy.top/tv/${tmdbId}/${season}/${episode}` : `https://streams.icefy.top/movie/${tmdbId}`;
-    const hdrs = { "User-Agent": BROWSER_UA, Referer: "https://icefy.top/", Origin: "https://icefy.top" };
-    const r = await fetch(url, { headers: { ...hdrs, Accept: "application/json" }, signal: AbortSignal.timeout(2500) });
-    if (!r.ok) throw new Error("icefy_fail");
-    const json = await r.json().catch(() => null);
-    const sources = Array.isArray(json?.sources) ? json.sources : json?.url ? [{ url: json.url }] : [];
-    for (const src of sources) {
-      const u = String(src?.url || src?.file || "").trim();
-      if (!u) continue;
-      const safe = validateUrl(u, false).toString();
-      const fmt = /\.m3u8(\?|$)/i.test(safe) ? "hls" : "mp4";
-      const check = await quickProbeStreamUrl(safe, hdrs, fmt, validateUrl, 2400);
-      if (check.ok) {
-        return { url: safe, format: fmt, headers: hdrs, provider: "cinepro-icefy", directSegmentProxy: false };
-      }
-    }
-    throw new Error("icefy_empty");
-  };
-  const videasyAttempt = async () => {
-    const qs = new URLSearchParams({
-      tmdbId: String(tmdbId),
-      mediaType,
-      ...title ? { title } : {},
-      ...releaseYear ? { year: String(releaseYear) } : {},
-      ...mediaType === "tv" ? { seasonId: String(season), episodeId: String(episode) } : {}
-    });
-    const r = await fetch(`https://api.videasy.net/cdn/sources-with-title?${qs.toString()}`, {
-      headers: { "User-Agent": BROWSER_UA, Origin: "https://player.videasy.net", Referer: "https://player.videasy.net/" },
-      signal: AbortSignal.timeout(2600)
-    });
-    if (!r.ok) throw new Error("videasy_fail");
-    const encText = await r.text();
-    if (!encText) throw new Error("videasy_empty");
-    const decRes = await fetch("https://enc-dec.app/api/dec-videasy", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "User-Agent": BROWSER_UA },
-      body: JSON.stringify({ text: encText, id: String(tmdbId) }),
-      signal: AbortSignal.timeout(2200)
-    });
-    if (!decRes.ok) throw new Error("videasy_dec_fail");
-    const decJson = await decRes.json().catch(() => null);
-    const sources = Array.isArray(decJson?.result?.sources) ? decJson.result.sources : [];
-    const hdrs = { "User-Agent": BROWSER_UA, Referer: "https://player.videasy.net/" };
-    for (const s of sources) {
-      if (!s?.url) continue;
-      const safe = validateUrl(s.url, false).toString();
-      const fmt = /\.m3u8(\?|$)/i.test(safe) ? "hls" : "mp4";
-      const check = await quickProbeStreamUrl(safe, hdrs, fmt, validateUrl, 2400);
-      if (check.ok) {
-        return { url: safe, format: fmt, headers: hdrs, provider: "cinepro-videasy", directSegmentProxy: false };
-      }
-    }
-    throw new Error("videasy_no_live");
-  };
-  const vidzeeAttempt = async () => {
-    const keyRes = await fetch("https://core.vidzee.wtf/api-key", {
-      headers: { "User-Agent": BROWSER_UA, Referer: "https://player.vidzee.wtf/" },
-      signal: AbortSignal.timeout(2200)
-    });
-    if (!keyRes.ok) throw new Error("vidzee_key_fail");
-    const apiKey = (await keyRes.text()).trim();
-    if (!apiKey) throw new Error("vidzee_no_key");
-    const srvUrl = mediaType === "tv" ? `https://player.vidzee.wtf/api/server?id=${tmdbId}&sr=0&ss=${season}&ep=${episode}` : `https://player.vidzee.wtf/api/server?id=${tmdbId}&sr=0`;
-    const r = await fetch(srvUrl, {
-      headers: { "User-Agent": BROWSER_UA, "x-api-key": apiKey, Referer: "https://player.vidzee.wtf/" },
-      signal: AbortSignal.timeout(2400)
-    });
-    if (!r.ok) throw new Error("vidzee_fail");
-    const json = await r.json().catch(() => null);
-    const link = json?.url?.[0]?.link;
-    if (!link) throw new Error("vidzee_empty");
-    const safe = validateUrl(link, false).toString();
-    const fmt = /\.m3u8(\?|$)/i.test(safe) ? "hls" : "mp4";
-    const hdrs = { "User-Agent": BROWSER_UA, Referer: "https://player.vidzee.wtf/" };
-    const check = await quickProbeStreamUrl(safe, hdrs, fmt, validateUrl, 2400);
-    if (check.ok) {
-      return { url: safe, format: fmt, headers: hdrs, provider: "cinepro-vidzee", directSegmentProxy: false };
-    }
-    throw new Error("vidzee_dead");
-  };
-  return await Promise.any([icefyAttempt(), videasyAttempt(), vidzeeAttempt()]).catch(() => null);
 }
 async function resolveServer2StreamProvider(params) {
   const { tmdbId, mediaType, season, episode, validateUrl } = params;
   const base = getEnv("STREAM_PROVIDER_BASE_URL").replace(/\/+$/, "");
-  if (base) {
-    const ext = await resolveFromExternalServiceJson({
-      urls: mediaType === "tv" ? [
-        `${base}/tv/${tmdbId}/${season}/${episode}`,
-        `${base}/api/streams?type=tv&tmdbId=${tmdbId}&season=${season}&episode=${episode}`
-      ] : [
-        `${base}/movie/${tmdbId}`,
-        `${base}/api/streams?type=movie&tmdbId=${tmdbId}`
-      ],
-      providerName: "stream-provider",
-      validateUrl
-    });
-    if (ext) return ext;
-  }
-  const cinezoProbe = async () => {
-    const apiUrl = mediaType === "tv" ? `https://api.cinezo.net/tv/${tmdbId}/${season}/${episode}` : `https://api.cinezo.net/movie/${tmdbId}`;
-    const hdrs = { "User-Agent": BROWSER_UA, Origin: "https://cinezo.net", Referer: "https://cinezo.net/" };
-    const r = await fetch(apiUrl, { headers: hdrs, signal: AbortSignal.timeout(2200) });
-    if (!r.ok) throw new Error("cinezo_fail");
-    const json = await r.json().catch(() => null);
-    const raw = json?.url || json?.stream || json?.sources?.[0]?.url;
-    if (!raw) throw new Error("cinezo_empty");
-    const safe = validateUrl(String(raw), false).toString();
-    const fmt = /\.m3u8(\?|$)/i.test(safe) ? "hls" : "mp4";
-    const check = await quickProbeStreamUrl(safe, hdrs, fmt, validateUrl, 2200);
-    if (!check.ok) throw new Error("cinezo_dead");
-    return { url: safe, format: fmt, headers: hdrs, provider: "streamprovider-cinezo", directSegmentProxy: false };
-  };
-  return await cinezoProbe().catch(() => null);
+  if (!base) return null;
+  return resolveFromExternalServiceJson({
+    urls: mediaType === "tv" ? [
+      `${base}/tv/${tmdbId}/${season}/${episode}`,
+      `${base}/api/streams?type=tv&tmdbId=${tmdbId}&season=${season}&episode=${episode}`
+    ] : [
+      `${base}/movie/${tmdbId}`,
+      `${base}/api/streams?type=movie&tmdbId=${tmdbId}`
+    ],
+    providerName: "stream-provider",
+    validateUrl
+  });
 }
 async function resolveServer3VidsrcScraper(params) {
   const { tmdbId, mediaType, season, episode, validateUrl } = params;
   const base = getEnv("VIDSRC_SCRAPER_BASE_URL").replace(/\/+$/, "");
-  if (base) {
-    const ext = await resolveFromExternalServiceJson({
-      urls: mediaType === "tv" ? [
-        `${base}/tv/${tmdbId}?s=${season}&e=${episode}`,
-        `${base}/vidsrc/${tmdbId}?s=${season}&e=${episode}`,
-        `${base}/api/scrape?tmdb=${tmdbId}&season=${season}&episode=${episode}`
-      ] : [
-        `${base}/movie/${tmdbId}`,
-        `${base}/vidsrc/${tmdbId}`,
-        `${base}/api/scrape?tmdb=${tmdbId}`
-      ],
-      providerName: "vidsrc-scraper",
-      validateUrl
-    });
-    if (ext) return ext;
-  }
-  const domains = ["https://vsembed.ru", "https://vidsrc2.ru", "https://vidsrc.ir", "https://vidsrc.tw"];
-  const scrapeDomain = async (domain) => {
-    const embedUrl = mediaType === "tv" ? `${domain}/embed/tv?tmdb=${tmdbId}&season=${season}&episode=${episode}` : `${domain}/embed/movie/${tmdbId}`;
-    const res = await fetch(embedUrl, {
-      headers: { "User-Agent": BROWSER_UA, Accept: "text/html,*/*", Referer: `${domain}/` },
-      signal: AbortSignal.timeout(2600)
-    });
-    if (!res.ok) throw new Error("vidsrc_http_fail");
-    const html = await res.text();
-    if (!html || /domain is for sale|sedo|hugedomains/i.test(html)) {
-      throw new Error("vidsrc_parked");
-    }
-    const rcpMatch = html.match(/<iframe[^>]+src=["']([^"']*?(?:rcp|cloudnestra|player)[^"']*)["']/i) || html.match(/data-api=["']([^"']+)["']/i);
-    if (!rcpMatch?.[1]) throw new Error("vidsrc_no_rcp");
-    const nextUrl = new URL(rcpMatch[1], domain).toString();
-    validateUrl(nextUrl, false);
-    const stepRes = await fetch(nextUrl, {
-      headers: { "User-Agent": BROWSER_UA, Referer: embedUrl },
-      signal: AbortSignal.timeout(2600)
-    });
-    if (!stepRes.ok) throw new Error("vidsrc_rcp_fail");
-    const stepBody = await stepRes.text();
-    const m3u8Match = stepBody.match(/https?:\/\/[^\s"'<>\\]+?\.m3u8(?:\?[^\s"'<>\\]+)?/i);
-    if (m3u8Match?.[0]) {
-      const candidate = m3u8Match[0].replace(/\{v\d+\}/g, "cloudnestra.com");
-      const safe = validateUrl(candidate, false).toString();
-      const hdrs = { "User-Agent": BROWSER_UA, Referer: nextUrl, Origin: new URL(nextUrl).origin };
-      const check = await quickProbeStreamUrl(safe, hdrs, "hls", validateUrl, 2400);
-      if (check.ok) {
-        return { url: safe, format: "hls", headers: hdrs, provider: "vidsrc-scraper", directSegmentProxy: false };
-      }
-    }
-    throw new Error("vidsrc_turnstile_or_no_m3u8");
-  };
-  return await Promise.any(domains.map(scrapeDomain)).catch(() => null);
-}
-async function resolveLastResortEmbedFallback(params) {
-  const { tmdbId, mediaType = "movie", season = 1, episode = 1, anilistId, category, validateUrl } = params;
-  const candidates = [];
-  if (tmdbId && tmdbId > 0) {
-    const isTv = mediaType === "tv" || category === "tv_show";
-    if (isTv) {
-      candidates.push(
-        { url: `https://vidsrc.su/embed/tv/${tmdbId}/${season}/${episode}`, provider: "embed-vidsrc-su" },
-        { url: `https://vidfast.pro/tv/${tmdbId}/${season}/${episode}`, provider: "embed-vidfast" },
-        { url: `https://www.2embed.cc/embedtv/${tmdbId}&s=${season}&e=${episode}`, provider: "embed-2embed" }
-      );
-    } else {
-      candidates.push(
-        { url: `https://vidsrc.su/embed/movie/${tmdbId}`, provider: "embed-vidsrc-su" },
-        { url: `https://vidfast.pro/movie/${tmdbId}`, provider: "embed-vidfast" },
-        { url: `https://www.2embed.cc/embed/${tmdbId}`, provider: "embed-2embed" }
-      );
-    }
-  } else if (category === "anime" && anilistId) {
-    candidates.push({
-      url: `https://vumeto.xyz/embed/anime/anilist/${anilistId}/${episode}`,
-      provider: "embed-vumeto-anime"
-    });
-  }
-  if (candidates.length === 0) return null;
-  const checkEmbed = async (cand) => {
-    const safeUrl = validateUrl(cand.url, true).toString();
-    const res = await fetch(safeUrl, {
-      headers: { "User-Agent": BROWSER_UA, Accept: "text/html,*/*" },
-      signal: AbortSignal.timeout(2800)
-    });
-    if (!res.ok) throw new Error("embed_http_fail");
-    const html = await res.text();
-    if (!html || /domain is for sale|not found/i.test(html.slice(0, 1200))) {
-      throw new Error("embed_invalid");
-    }
-    return { embedUrl: safeUrl, provider: cand.provider };
-  };
-  return await Promise.any(candidates.map(checkEmbed)).catch(() => null);
+  if (!base) return null;
+  return resolveFromExternalServiceJson({
+    urls: mediaType === "tv" ? [
+      `${base}/tv/${tmdbId}?s=${season}&e=${episode}`,
+      `${base}/vidsrc/${tmdbId}?s=${season}&e=${episode}`,
+      `${base}/api/scrape?tmdb=${tmdbId}&season=${season}&episode=${episode}`
+    ] : [
+      `${base}/movie/${tmdbId}`,
+      `${base}/vidsrc/${tmdbId}`,
+      `${base}/api/scrape?tmdb=${tmdbId}`
+    ],
+    providerName: "vidsrc-scraper",
+    validateUrl
+  });
 }
 async function resolveVumetoStream(params) {
   const {
@@ -1212,56 +972,13 @@ async function resolveVumetoStream(params) {
     }
   }
   let resolved = null;
-  if (category === "anime") {
-    const attempts = [];
-    if (tmdbId) attempts.push({ idType: "tmdb", idVal: tmdbId });
-    if (anilistId) attempts.push({ idType: "anilist", idVal: anilistId });
-    for (const attempt of attempts) {
-      const formatStr = tmdbMediaType === "movie" ? "movie" : "tv";
-      const embedPath = `/embed/anime/${attempt.idType}/${attempt.idVal}/${normEp}?season=${normSeason}&format=${formatStr}&dub=${normDub}`;
-      const embedUrl = `${VUMETO_BASE}${embedPath}`;
-      try {
-        const htmlRes = await fetch(embedUrl, {
-          headers: { "User-Agent": BROWSER_UA, Accept: "text/html,*/*" },
-          signal: AbortSignal.timeout(5500)
-        });
-        if (!htmlRes.ok) continue;
-        const html = await htmlRes.text();
-        const meta = parseMetaAttr(html, "vumeto-session");
-        if (!meta.content) continue;
-        const resolveUrl = `${VUMETO_BASE}/_player/anime/resolve?idType=${attempt.idType}&id=${attempt.idVal}&episode=${normEp}&season=${normSeason}&format=${formatStr}&dub=${normDub}`;
-        let rRes = await fetch(resolveUrl, {
-          headers: buildVumetoApiHeaders(embedUrl, meta.content),
-          signal: AbortSignal.timeout(5500)
-        });
-        if (rRes.status === 503) {
-          await rRes.body?.cancel().catch(() => {
-          });
-          await new Promise((r) => setTimeout(r, 850));
-          rRes = await fetch(resolveUrl, {
-            headers: buildVumetoApiHeaders(embedUrl, meta.content),
-            signal: AbortSignal.timeout(5500)
-          });
-        }
-        if (!rRes.ok) continue;
-        const json = await rRes.json().catch(() => null);
-        const sources = Array.isArray(json?.sources) ? json.sources : [];
-        const animeSlugHint = String(json?.target?.animeId || "").trim();
-        const matchingSource = sources.find((s) => String(s.url || "").includes(`lang=${normDub}`)) || sources[0];
-        if (matchingSource?.url && matchingSource.url.includes("aniembed.se") || animeSlugHint) {
-          resolved = await resolveFromAniembed(
-            matchingSource?.url || `${ANIEMBED_BASE}/e/${attempt.idVal}/${normEp}?lang=${normDub}`,
-            normEp,
-            normDub,
-            validateUrl,
-            animeSlugHint
-          );
-          if (resolved) break;
-        }
-      } catch {
-        continue;
-      }
-    }
+  if (category === "anime" && anilistId) {
+    resolved = await resolveFromAniembed(
+      `${ANIEMBED_BASE}/e/${anilistId}/${normEp}?lang=${normDub}`,
+      normEp,
+      normDub,
+      validateUrl
+    );
   }
   if (!resolved && tmdbId) {
     const mediaType = isMovie ? "movie" : "tv";
@@ -1286,15 +1003,6 @@ async function resolveVumetoStream(params) {
     }
     if (!resolved) {
       resolved = await resolveServer3VidsrcScraper({
-        tmdbId,
-        mediaType,
-        season: normSeason,
-        episode: normEp,
-        validateUrl
-      });
-    }
-    if (!resolved) {
-      resolved = await resolveStandardVumeto({
         tmdbId,
         mediaType,
         season: normSeason,
@@ -1802,6 +1510,572 @@ async function fetchSeasonEpisodesMetadata(params) {
   return payload;
 }
 
+// server/hianimeEngine.ts
+var _env = typeof process !== "undefined" && process.env ? process.env : void 0;
+var JIKAN_BASE = (_env?.JIKAN_API_BASE || "https://api.jikan.moe/v4").replace(/\/+$/, "");
+var HIANIME_BASE = (_env?.HIANIME_BASE_URL || "https://zanix.tr").replace(/\/+$/, "");
+var HIANIME_API_URL = (_env?.HIANIME_API_URL || "").replace(/\/+$/, "");
+var ANIZIP_BASE = "https://api.ani.zip";
+var ANILIST_GRAPHQL = "https://graphql.anilist.co";
+var ANIEMBED_BASE2 = "https://aniembed.se";
+var ANIMEX_API_BASE2 = "https://pp.animex.one";
+var FIREFOX_UA = "Mozilla/5.0 (X11; Linux x86_64; rv:122.0) Gecko/20100101 Firefox/122.0";
+var CHROME_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+var crossIdCache = /* @__PURE__ */ new Map();
+var hianimeStreamCache = /* @__PURE__ */ new Map();
+var META_TTL_MS = 30 * 60 * 1e3;
+var STREAM_TTL_MS = 4 * 60 * 1e3;
+function trimCache(map, max = 400) {
+  if (map.size <= max) return;
+  const excess = map.size - max;
+  let removed = 0;
+  for (const k of map.keys()) {
+    map.delete(k);
+    removed += 1;
+    if (removed >= excess) break;
+  }
+}
+async function fetchJikanJson(endpointPath, timeoutMs = 3500) {
+  try {
+    const url = `${JIKAN_BASE}${endpointPath.startsWith("/") ? endpointPath : `/${endpointPath}`}`;
+    const res = await fetch(url, {
+      headers: {
+        "User-Agent": CHROME_UA,
+        Accept: "application/json"
+      },
+      signal: AbortSignal.timeout(timeoutMs)
+    });
+    if (!res.ok) return null;
+    return await res.json().catch(() => null);
+  } catch {
+    return null;
+  }
+}
+async function fetchAniZipMappings(params) {
+  const qs = new URLSearchParams();
+  if (params.anilistId) qs.set("anilist_id", String(params.anilistId));
+  else if (params.malId) qs.set("mal_id", String(params.malId));
+  else if (params.tmdbId) qs.set("tmdb_id", String(params.tmdbId));
+  else return null;
+  try {
+    const res = await fetch(`${ANIZIP_BASE}/mappings?${qs.toString()}`, {
+      headers: { "User-Agent": CHROME_UA, Accept: "application/json" },
+      signal: AbortSignal.timeout(4500)
+    });
+    if (!res.ok) return null;
+    const json = await res.json().catch(() => null);
+    const m = json?.mappings;
+    if (!m) return null;
+    return {
+      anilistId: Number(m.anilist_id) || params.anilistId || null,
+      malId: Number(m.mal_id) || params.malId || null,
+      tmdbId: Number(m.themoviedb_id) || params.tmdbId || null,
+      imdbId: typeof m.imdb_id === "string" ? m.imdb_id : "",
+      kitsuId: Number(m.kitsu_id) || null,
+      episodeCount: Number(json?.episodeCount) || null,
+      episodesMap: json?.episodes
+    };
+  } catch {
+    return null;
+  }
+}
+async function resolveAnimeCrossIds(params) {
+  const cacheKey = `${params.anilistId || 0}:${params.malId || 0}:${params.tmdbId || 0}:${(params.title || "").toLowerCase().trim()}`;
+  const cached = crossIdCache.get(cacheKey);
+  if (cached && Date.now() - cached.cachedAt < META_TTL_MS) {
+    return cached.value;
+  }
+  let out = {
+    anilistId: params.anilistId || null,
+    malId: params.malId || null,
+    tmdbId: params.tmdbId || null,
+    imdbId: "",
+    kitsuId: null,
+    episodeCount: null
+  };
+  if (params.anilistId || params.malId || params.tmdbId) {
+    const az = await fetchAniZipMappings(params);
+    if (az) {
+      out = {
+        ...az,
+        anilistId: az.anilistId || out.anilistId,
+        malId: az.malId || out.malId,
+        tmdbId: az.tmdbId || out.tmdbId
+      };
+    }
+  }
+  if ((!out.anilistId || !out.malId) && params.title) {
+    const jSearch = await fetchJikanJson(`/anime?q=${encodeURIComponent(params.title)}&limit=1`);
+    const jHit = jSearch?.data?.[0];
+    if (jHit?.mal_id && !out.malId) {
+      out.malId = Number(jHit.mal_id);
+      if (!out.episodeCount && jHit.episodes) out.episodeCount = Number(jHit.episodes);
+    }
+    if (!out.anilistId || !out.malId) {
+      try {
+        const gRes = await fetch(ANILIST_GRAPHQL, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Accept: "application/json" },
+          body: JSON.stringify({
+            query: `query ($search: String, $id: Int, $idMal: Int) {
+              Media(search: $search, id: $id, idMal: $idMal, type: ANIME) {
+                id idMal episodes format
+              }
+            }`,
+            variables: {
+              ...out.anilistId ? { id: out.anilistId } : {},
+              ...out.malId && !out.anilistId ? { idMal: out.malId } : {},
+              ...!out.anilistId && !out.malId && params.title ? { search: params.title } : {}
+            }
+          }),
+          signal: AbortSignal.timeout(4500)
+        });
+        if (gRes.ok) {
+          const gJson = await gRes.json().catch(() => null);
+          const m = gJson?.data?.Media;
+          if (m?.id && !out.anilistId) out.anilistId = Number(m.id);
+          if (m?.idMal && !out.malId) out.malId = Number(m.idMal);
+          if (m?.episodes && !out.episodeCount) out.episodeCount = Number(m.episodes);
+        }
+      } catch {
+      }
+    }
+    if (!out.episodesMap && (out.anilistId || out.malId)) {
+      const az2 = await fetchAniZipMappings({
+        anilistId: out.anilistId,
+        malId: out.malId
+      });
+      if (az2) {
+        out.tmdbId = out.tmdbId || az2.tmdbId;
+        out.imdbId = out.imdbId || az2.imdbId;
+        out.kitsuId = out.kitsuId || az2.kitsuId;
+        out.episodeCount = out.episodeCount || az2.episodeCount;
+        out.episodesMap = az2.episodesMap;
+      }
+    }
+  }
+  crossIdCache.set(cacheKey, { value: out, cachedAt: Date.now() });
+  trimCache(crossIdCache, 400);
+  return out;
+}
+async function verifyHiAnimeHlsSegment(playlistUrl, playlistText, hdrs, validateUrl) {
+  try {
+    let targetPlaylistUrl = playlistUrl;
+    let lines = playlistText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    if (lines.some((l) => l.startsWith("#EXT-X-STREAM-INF"))) {
+      const variantRef = lines.find((l) => !l.startsWith("#"));
+      if (!variantRef) return false;
+      const variantUrl = validateUrl(new URL(variantRef, targetPlaylistUrl).toString(), false).toString();
+      const varRes = await fetch(variantUrl, {
+        method: "GET",
+        headers: hdrs,
+        signal: AbortSignal.timeout(4500)
+      });
+      if (!varRes.ok) {
+        await varRes.body?.cancel().catch(() => {
+        });
+        return false;
+      }
+      const varTxt = await varRes.text().catch(() => "");
+      if (!varTxt.replace(/^\uFEFF/, "").trimStart().startsWith("#EXTM3U")) {
+        return false;
+      }
+      targetPlaylistUrl = variantUrl;
+      lines = varTxt.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    }
+    const firstSegRef = lines.find((l) => !l.startsWith("#"));
+    if (!firstSegRef) return false;
+    const firstSegUrl = validateUrl(new URL(firstSegRef, targetPlaylistUrl).toString(), false).toString();
+    let segRes = await fetch(firstSegUrl, {
+      method: "GET",
+      headers: { ...hdrs, Range: "bytes=0-2047" },
+      signal: AbortSignal.timeout(4500)
+    });
+    if (segRes.status === 403 || segRes.status === 416) {
+      await segRes.body?.cancel().catch(() => {
+      });
+      segRes = await fetch(firstSegUrl, {
+        method: "GET",
+        headers: hdrs,
+        signal: AbortSignal.timeout(4500)
+      });
+    }
+    if (!segRes.ok && segRes.status !== 206) {
+      await segRes.body?.cancel().catch(() => {
+      });
+      return false;
+    }
+    const segCt = (segRes.headers.get("content-type") || "").toLowerCase();
+    if (segCt.includes("text/html") || segCt.includes("application/json")) {
+      await segRes.body?.cancel().catch(() => {
+      });
+      return false;
+    }
+    const reader = segRes.body?.getReader();
+    if (!reader) return true;
+    let totalBytes = 0;
+    try {
+      while (totalBytes < 512) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) totalBytes += value.byteLength;
+      }
+    } finally {
+      await reader.cancel().catch(() => {
+      });
+    }
+    return totalBytes >= 512;
+  } catch {
+    return false;
+  }
+}
+async function quickVerifyPlayableUrl(url, headers, formatHint, validateUrl) {
+  try {
+    const safeUrl = validateUrl(url, false).toString();
+    const isHls = formatHint === "hls" || /\.m3u8(\?|$)/i.test(safeUrl);
+    const hdrs = {
+      "User-Agent": CHROME_UA,
+      Accept: "*/*",
+      ...headers
+    };
+    if (!isHls) hdrs.Range = "bytes=0-1";
+    let res = await fetch(safeUrl, {
+      method: "GET",
+      headers: hdrs,
+      signal: AbortSignal.timeout(4500)
+    });
+    if (!isHls && (res.status === 403 || res.status === 416) && hdrs.Range) {
+      await res.body?.cancel().catch(() => {
+      });
+      const noRangeHdrs = { ...hdrs };
+      delete noRangeHdrs.Range;
+      res = await fetch(safeUrl, {
+        method: "GET",
+        headers: noRangeHdrs,
+        signal: AbortSignal.timeout(4500)
+      });
+    }
+    if (!res.ok && res.status !== 206) {
+      await res.body?.cancel().catch(() => {
+      });
+      return false;
+    }
+    if (isHls) {
+      const txt = await res.text().catch(() => "");
+      if (!txt.replace(/^\uFEFF/, "").trimStart().startsWith("#EXTM3U")) {
+        return false;
+      }
+      return await verifyHiAnimeHlsSegment(safeUrl, txt, hdrs, validateUrl);
+    }
+    await res.body?.cancel().catch(() => {
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+async function extractMediaFromEmbedUrl(embedUrl, refererOrigin, validateUrl) {
+  try {
+    const safeEmbed = validateUrl(embedUrl, false).toString();
+    const res = await fetch(safeEmbed, {
+      headers: {
+        "User-Agent": CHROME_UA,
+        Referer: `${refererOrigin}/`,
+        Origin: refererOrigin,
+        Accept: "text/html,application/xhtml+xml,*/*"
+      },
+      signal: AbortSignal.timeout(5500)
+    });
+    if (!res.ok) return null;
+    const html = await res.text();
+    const directMatch = html.match(/https?:\/\/[^\s"'<>\\]+?\.(?:m3u8|mp4)(?:\?[^\s"'<>\\]+)?/i);
+    if (directMatch?.[0]) {
+      const safeMedia = validateUrl(directMatch[0], false).toString();
+      const isHls = /\.m3u8(\?|$)/i.test(safeMedia);
+      const embedOrigin = new URL(safeEmbed).origin;
+      const hdrs = {
+        "User-Agent": CHROME_UA,
+        Referer: `${embedOrigin}/`,
+        Origin: embedOrigin
+      };
+      if (await quickVerifyPlayableUrl(safeMedia, hdrs, isHls ? "hls" : "mp4", validateUrl)) {
+        return {
+          url: safeMedia,
+          format: isHls ? "hls" : "mp4",
+          headers: hdrs,
+          provider: "hianime-embed"
+        };
+      }
+    }
+  } catch {
+  }
+  return null;
+}
+async function resolveFromHiAnimeApiOrZanix(params) {
+  const { title, episode, dub, aniId, malId, validateUrl } = params;
+  if (HIANIME_API_URL && title) {
+    try {
+      const searchRes = await fetch(
+        `${HIANIME_API_URL}/api/v2/search?keyword=${encodeURIComponent(title)}`,
+        { headers: { Accept: "application/json" }, signal: AbortSignal.timeout(5e3) }
+      );
+      if (searchRes.ok) {
+        const sJson = await searchRes.json().catch(() => null);
+        const hits = sJson?.animes || sJson?.data?.animes || [];
+        const animeId = hits[0]?.id;
+        if (animeId) {
+          const epsRes = await fetch(
+            `${HIANIME_API_URL}/api/v2/episodes/${encodeURIComponent(animeId)}`,
+            { headers: { Accept: "application/json" }, signal: AbortSignal.timeout(5e3) }
+          );
+          if (epsRes.ok) {
+            const eJson = await epsRes.json().catch(() => null);
+            const epList = eJson?.episodes || eJson?.data?.episodes || [];
+            const epObj = epList.find((e) => (e.episodeNumber || e.number) === episode) || epList[episode - 1] || epList[0];
+            if (epObj?.id) {
+              const epNumericId = epObj.id.split("?ep=").pop() || epObj.id;
+              const srvQs = new URLSearchParams({ type: dub });
+              if (aniId) srvQs.set("ani", String(aniId));
+              if (malId) srvQs.set("mal", String(malId));
+              const srvRes = await fetch(
+                `${HIANIME_API_URL}/api/v2/servers/${encodeURIComponent(epNumericId)}?${srvQs.toString()}`,
+                { headers: { Accept: "application/json" }, signal: AbortSignal.timeout(5e3) }
+              );
+              if (srvRes.ok) {
+                const srvJson = await srvRes.json().catch(() => null);
+                const servers = srvJson?.servers || srvJson?.data?.servers || [];
+                for (const srv of servers) {
+                  if (!srv?.iframe) continue;
+                  const extracted = await extractMediaFromEmbedUrl(
+                    srv.iframe,
+                    HIANIME_BASE,
+                    validateUrl
+                  );
+                  if (extracted) {
+                    return {
+                      ...extracted,
+                      provider: `hianime-${srv.serverName || "s1"}`
+                    };
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    } catch {
+    }
+  }
+  if (!title) return null;
+  try {
+    const homeRes = await fetch(`${HIANIME_BASE}/watch/12?ep=1`, {
+      headers: {
+        "User-Agent": FIREFOX_UA,
+        Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        Referer: `${HIANIME_BASE}/home`
+      },
+      signal: AbortSignal.timeout(5e3)
+    });
+    if (!homeRes.ok) return null;
+    const html = await homeRes.text();
+    const ajaxToken = html.match(/window\.AJAX_TOKEN\s*=\s*"([^"]+)"/)?.[1];
+    if (!ajaxToken) return null;
+    const cdn = html.match(/const\s+CDN\s*=\s*"([^"]+)"/)?.[1] || "";
+    const zcdn = html.match(/const\s+ZCDN\s*=\s*"([^"]+)"/)?.[1] || "";
+    const flixera = html.match(/https:\/\/flixera\.[a-z]+/)?.[0] || "";
+    const rawCookies = typeof homeRes.headers.getSetCookie === "function" ? homeRes.headers.getSetCookie() : [];
+    const cookie = rawCookies.map((c) => c.split(";")[0].trim()).join("; ");
+    const ajaxHeaders = {
+      "User-Agent": FIREFOX_UA,
+      Accept: "application/json",
+      Referer: `${HIANIME_BASE}/watch/12?ep=1`,
+      "X-Requested-With": "XMLHttpRequest",
+      "X-Page-Token": ajaxToken,
+      ...cookie ? { Cookie: cookie } : {}
+    };
+    const searchAjax = await fetch(
+      `${HIANIME_BASE}/ajax/search?keyword=${encodeURIComponent(title.trim().replace(/\s+/g, "+"))}`,
+      { headers: ajaxHeaders, signal: AbortSignal.timeout(4500) }
+    );
+    if (!searchAjax.ok) return null;
+    const searchJson = await searchAjax.json().catch(() => null);
+    const slugMatch = searchJson?.html?.match(/href="\/(?:watch\/)?([^"?#]+)"/i);
+    if (!slugMatch?.[1]) return null;
+    const numericId = slugMatch[1].split("-").pop() || slugMatch[1];
+    const epsAjax = await fetch(
+      `${HIANIME_BASE}/ajax/episodes?animeId=${encodeURIComponent(numericId)}`,
+      { headers: ajaxHeaders, signal: AbortSignal.timeout(4500) }
+    );
+    if (!epsAjax.ok) return null;
+    const epsJson = await epsAjax.json().catch(() => null);
+    const epIdRegex = new RegExp(`data-number="${episode}"[^>]*data-id="(\\d+)"`, "i");
+    const epIdAltRegex = new RegExp(`data-id="(\\d+)"[^>]*data-number="${episode}"`, "i");
+    const epId = epsJson?.html?.match(epIdRegex)?.[1] || epsJson?.html?.match(epIdAltRegex)?.[1] || epsJson?.html?.match(/data-id="(\d+)"/i)?.[1];
+    if (!epId) return null;
+    const srvAjax = await fetch(
+      `${HIANIME_BASE}/ajax/server?episodeId=${encodeURIComponent(epId)}&sub=${dub === "sub" ? 1 : 0}&dub=${dub === "dub" ? 1 : 0}`,
+      { headers: ajaxHeaders, signal: AbortSignal.timeout(4500) }
+    );
+    if (!srvAjax.ok) return null;
+    const srvPayload = await srvAjax.json().catch(() => null);
+    const entries = (dub === "dub" ? srvPayload?.dub : srvPayload?.sub) || srvPayload?.sub || [];
+    for (const entry of entries) {
+      let embedBase = "";
+      if (entry.serverName === "s-1" && flixera) {
+        if (aniId) embedBase = `${flixera}/embed/ani/${aniId}/${dub}?autoplay=0&skipintro=0&skipoutro=0`;
+        else if (malId) embedBase = `${flixera}/embed/mal/${malId}/${dub}?autoplay=0&skipintro=0&skipoutro=0`;
+      } else if (entry.serverName === "s-2" && zcdn) {
+        embedBase = `${zcdn}/e/${epId}/${dub}?autoplay=0&skipintro=0&skipoutro=0`;
+      } else if (entry.serverName === "s-3" && cdn) {
+        if (aniId) embedBase = `${cdn}/embed/hd-2/ani/${aniId}/${dub}?k=1`;
+        else if (malId) embedBase = `${cdn}/embed/hd-2/mal/${malId}/${dub}?k=1`;
+      }
+      if (!embedBase) continue;
+      const extracted = await extractMediaFromEmbedUrl(embedBase, HIANIME_BASE, validateUrl);
+      if (extracted) {
+        return { ...extracted, provider: `zanix-${entry.serverName || "s1"}` };
+      }
+    }
+  } catch {
+  }
+  return null;
+}
+async function resolveHiAnimeStream(params) {
+  const {
+    anilistId = null,
+    malId = null,
+    tmdbId = null,
+    title = "",
+    episode = 1,
+    dub = "sub",
+    validateUrl
+  } = params;
+  const normEp = Math.max(1, Number(episode) || 1);
+  const normDub = dub === "dub" ? "dub" : "sub";
+  const cacheKey = `${anilistId || 0}:${malId || 0}:${tmdbId || 0}:${normEp}:${normDub}:${title.toLowerCase().trim()}`;
+  const hit = hianimeStreamCache.get(cacheKey);
+  if (hit && Date.now() - hit.cachedAt < STREAM_TTL_MS) {
+    return hit.value;
+  }
+  const ids = await resolveAnimeCrossIds({ anilistId, malId, tmdbId, title });
+  const targetTitle = title.trim();
+  let resolved = null;
+  if (ids.anilistId) {
+    try {
+      const embedUrl = `${ANIEMBED_BASE2}/e/${ids.anilistId}/${normEp}?lang=${normDub}&autoplay=1`;
+      const embedRes = await fetch(embedUrl, {
+        headers: {
+          "User-Agent": CHROME_UA,
+          Referer: `${ANIEMBED_BASE2}/`,
+          Accept: "text/html,application/xhtml+xml,*/*"
+        },
+        signal: AbortSignal.timeout(6e3)
+      });
+      if (embedRes.ok) {
+        const html = await embedRes.text();
+        const slugMatch = html.match(/dubProviders:[^\]]*\]\},id:"([a-z0-9-]+)"/i) || html.match(/\},id:"([a-z0-9]+-[a-z0-9-]+)"/i);
+        const animeSlug = slugMatch?.[1] || "";
+        if (animeSlug) {
+          const providers = normDub === "dub" ? ["yuki", "sora", "zuna", "nero"] : ["yuki", "zuna", "sora", "nero"];
+          for (const providerId of providers) {
+            try {
+              const srcUrl = `${ANIMEX_API_BASE2}/rest/api/sources?id=${encodeURIComponent(
+                animeSlug
+              )}&epNum=${encodeURIComponent(String(normEp))}&type=${encodeURIComponent(
+                normDub
+              )}&providerId=${encodeURIComponent(providerId)}`;
+              const apiRes = await fetch(srcUrl, {
+                headers: {
+                  "User-Agent": CHROME_UA,
+                  Origin: ANIEMBED_BASE2,
+                  Referer: `${ANIEMBED_BASE2}/`,
+                  Accept: "application/json"
+                },
+                signal: AbortSignal.timeout(5500)
+              });
+              if (!apiRes.ok) continue;
+              const data = await apiRes.json().catch(() => null);
+              const sources = Array.isArray(data?.sources) ? data.sources : [];
+              if (sources.length === 0) continue;
+              const apiHeaders = {};
+              if (data?.headers && typeof data.headers === "object") {
+                for (const [k, v] of Object.entries(data.headers)) {
+                  if (typeof v === "string" && v.trim()) {
+                    apiHeaders[k] = v.trim();
+                    if (k.toLowerCase() === "referer") {
+                      try {
+                        apiHeaders.Origin = new URL(v.trim()).origin;
+                      } catch {
+                      }
+                    }
+                  }
+                }
+              }
+              if (!apiHeaders.Referer) {
+                apiHeaders.Referer = `${ANIEMBED_BASE2}/`;
+                apiHeaders.Origin = ANIEMBED_BASE2;
+              }
+              const tracks = Array.isArray(data?.tracks) ? data.tracks : [];
+              const validSubs = tracks.filter((t) => {
+                if (!t?.url) return false;
+                const lk = `${t.kind || ""} ${t.label || ""}`.toLowerCase();
+                return !/thumb|storyboard|chapter/.test(lk) && !/thumbnail|storyboard/i.test(t.url);
+              });
+              const engSub = validSubs.find(
+                (t) => /en/i.test(String(t.lang || "")) || /english/i.test(String(t.label || "")) || t.default
+              ) || validSubs[0];
+              for (const s of sources) {
+                const rawUrl = String(s.url || s.file || "").trim();
+                if (!rawUrl) continue;
+                try {
+                  const safeStream = validateUrl(rawUrl, false).toString();
+                  const isHls = /mpegurl|m3u8/i.test(String(s.type || "")) || /\.m3u8(\?|$)|deeznuts\.txt/i.test(safeStream);
+                  const ok = await quickVerifyPlayableUrl(
+                    safeStream,
+                    apiHeaders,
+                    isHls ? "hls" : "mp4",
+                    validateUrl
+                  );
+                  if (!ok) continue;
+                  resolved = {
+                    url: safeStream,
+                    format: isHls ? "hls" : "mp4",
+                    headers: apiHeaders,
+                    subtitleUrl: engSub?.url ? validateUrl(engSub.url, false).toString() : void 0,
+                    provider: `hianime-${providerId}`
+                  };
+                  break;
+                } catch {
+                  continue;
+                }
+              }
+              if (resolved) break;
+            } catch {
+              continue;
+            }
+          }
+        }
+      }
+    } catch {
+    }
+  }
+  if (!resolved) {
+    resolved = await resolveFromHiAnimeApiOrZanix({
+      title: targetTitle,
+      episode: normEp,
+      dub: normDub,
+      aniId: ids.anilistId,
+      malId: ids.malId,
+      validateUrl
+    });
+  }
+  if (resolved) {
+    hianimeStreamCache.set(cacheKey, { value: resolved, cachedAt: Date.now() });
+    trimCache(hianimeStreamCache, 400);
+  }
+  return resolved;
+}
+
 // server/consumetEngine.ts
 var BROWSER_UA2 = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 var DEFAULT_CF_M3U8_WORKER_URL = "https://orange-pond-d48f.tanishqlalwani202.workers.dev";
@@ -1809,8 +2083,9 @@ function getAnimeApiBaseUrl() {
   const env = typeof process !== "undefined" && process.env ? process.env : void 0;
   const primary = (env?.ANIME_API_BASE_URL || "").trim().replace(/\/+$/, "");
   if (primary) return primary;
-  const worker = (env?.CF_M3U8_WORKER_URL || DEFAULT_CF_M3U8_WORKER_URL).trim().replace(/\/+$/, "");
-  return worker;
+  const worker = (env?.CF_M3U8_WORKER_URL || "").trim().replace(/\/+$/, "");
+  if (worker && worker !== DEFAULT_CF_M3U8_WORKER_URL) return worker;
+  return "";
 }
 async function resolveFromAnimeApi(params) {
   const { baseUrl, anilistId, title = "", episode, dub, validateUrl } = params;
@@ -1912,7 +2187,7 @@ async function resolveFromAnimeApi(params) {
   return null;
 }
 async function resolveConsumetAnimeStream(params) {
-  const { anilistId, tmdbId, title = "", episode = 1, dub = "sub", validateUrl } = params;
+  const { anilistId, malId, tmdbId, title = "", season = 1, episode = 1, dub = "sub", validateUrl } = params;
   try {
     const animeApiBase = getAnimeApiBaseUrl();
     if (animeApiBase) {
@@ -1925,12 +2200,31 @@ async function resolveConsumetAnimeStream(params) {
         validateUrl
       });
       if (primaryResult) {
-        return primaryResult;
+        return { ...primaryResult, directSegmentProxy: false };
       }
     }
-    const query = title ? encodeURIComponent(title) : anilistId ? String(anilistId) : String(tmdbId || "");
-    if (!query) return null;
-    let resolvedAniId = anilistId;
+    const hiResult = await resolveHiAnimeStream({
+      anilistId: Number(anilistId) || null,
+      malId: Number(malId) || null,
+      tmdbId: Number(tmdbId) || null,
+      title,
+      season,
+      episode,
+      dub,
+      validateUrl
+    });
+    if (hiResult) {
+      return {
+        url: hiResult.url,
+        format: hiResult.format,
+        headers: hiResult.headers,
+        subtitleUrl: hiResult.subtitleUrl,
+        durationSeconds: hiResult.durationSeconds ?? null,
+        provider: hiResult.provider,
+        directSegmentProxy: false
+      };
+    }
+    let resolvedAniId = Number(anilistId) || 0;
     if (!resolvedAniId && title) {
       try {
         const anilistRes = await fetch("https://graphql.anilist.co", {
@@ -1940,33 +2234,35 @@ async function resolveConsumetAnimeStream(params) {
             query: `query ($search: String) { Media (search: $search, type: ANIME) { id episodes } }`,
             variables: { search: title }
           }),
-          signal: AbortSignal.timeout(5e3)
+          signal: AbortSignal.timeout(4500)
         });
         if (anilistRes.ok) {
-          const json = await anilistRes.json();
-          resolvedAniId = json?.data?.Media?.id;
+          const json = await anilistRes.json().catch(() => null);
+          resolvedAniId = Number(json?.data?.Media?.id) || 0;
         }
       } catch {
       }
     }
-    const targetAniId = resolvedAniId || 1;
-    const aniembedUrl = `https://aniembed.se/embed/${targetAniId}/${episode}?dub=${dub}`;
-    const res = await fetch(aniembedUrl, {
-      headers: { "User-Agent": BROWSER_UA2, Referer: "https://aniembed.se/" },
-      signal: AbortSignal.timeout(7e3)
-    });
-    if (res.ok) {
-      const html = await res.text();
-      const sourceMatch = html.match(/https?:\/\/[^\s"'<>]+?\.(m3u8|mp4)(\?[^\s"'<>]+)?/i);
-      if (sourceMatch?.[0]) {
-        const streamUrl = validateUrl(sourceMatch[0], false).toString();
-        const isHls = streamUrl.includes(".m3u8");
-        return {
-          url: streamUrl,
-          format: isHls ? "hls" : "mp4",
-          headers: { "User-Agent": BROWSER_UA2, Referer: "https://aniembed.se/" },
-          provider: "consumet-aniembed"
-        };
+    if (resolvedAniId > 0) {
+      const aniembedUrl = `https://aniembed.se/e/${resolvedAniId}/${episode}?lang=${dub}`;
+      const res = await fetch(aniembedUrl, {
+        headers: { "User-Agent": BROWSER_UA2, Referer: "https://aniembed.se/" },
+        signal: AbortSignal.timeout(5500)
+      });
+      if (res.ok) {
+        const html = await res.text();
+        const sourceMatch = html.match(/https?:\/\/[^\s"'<>]+?\.(m3u8|mp4)(\?[^\s"'<>]+)?/i);
+        if (sourceMatch?.[0]) {
+          const streamUrl = validateUrl(sourceMatch[0], false).toString();
+          const isHls = /\.m3u8(\?|$)/i.test(streamUrl);
+          return {
+            url: streamUrl,
+            format: isHls ? "hls" : "mp4",
+            headers: { "User-Agent": BROWSER_UA2, Referer: "https://aniembed.se/" },
+            provider: "consumet-aniembed",
+            directSegmentProxy: false
+          };
+        }
       }
     }
   } catch {
@@ -3096,65 +3392,65 @@ ${converted}`;
 async function rewriteHlsPlaylist(env, playlistText, baseUrl, sid, ua = "", upstreamHeaders = {}) {
   const lines = playlistText.split(/\r?\n/);
   const uaHash = await computeUaHash(ua);
-  const exp = Date.now() + HARD_SESSION_MAX_MS;
-  const keyPromise = getStreamAesKey(env);
+  const now = Date.now();
+  const exp = now + HARD_SESSION_MAX_MS;
+  const keyPromise = Promise.resolve(await getStreamAesKey(env));
   let segIndex = 0;
-  const outLines = [];
-  for (const line of lines) {
+  const lineIndices = lines.map((line) => {
     const trimmed = line.trim();
-    if (!trimmed) {
-      outLines.push(line);
-      continue;
-    }
-    if (trimmed.startsWith("#")) {
-      const uriMatches = Array.from(line.matchAll(/URI="([^"]+)"/g));
-      if (uriMatches.length === 0) {
-        outLines.push(line);
-        continue;
-      }
-      let rebuilt = line;
-      for (const m of uriMatches) {
-        const uriVal = m[1];
-        let replacement = 'URI=""';
-        try {
-          const abs = new URL(uriVal, baseUrl).toString();
-          validatePublicUrl2(abs, false);
-          const segToken = await sealAesToken(keyPromise, "v1", {
-            sid,
-            url: abs,
-            uaHash,
-            exp,
-            iat: Date.now(),
-            headers: upstreamHeaders,
-            seqIndex: segIndex
-          });
-          replacement = `URI="/api/stream/hls-seg?t=${encodeURIComponent(segToken)}"`;
-        } catch {
-          replacement = 'URI=""';
+    if (!trimmed || trimmed.startsWith("#")) return segIndex;
+    return segIndex++;
+  });
+  const outLines = await Promise.all(
+    lines.map(async (line, idx) => {
+      const trimmed = line.trim();
+      if (!trimmed) return line;
+      const currentIdx = lineIndices[idx];
+      if (trimmed.startsWith("#")) {
+        const uriMatches = Array.from(line.matchAll(/URI="([^"]+)"/g));
+        if (uriMatches.length === 0) return line;
+        let rebuilt = line;
+        for (const m of uriMatches) {
+          const uriVal = m[1];
+          let replacement = 'URI=""';
+          try {
+            const abs = new URL(uriVal, baseUrl).toString();
+            validatePublicUrl2(abs, false);
+            const segToken = await sealAesToken(keyPromise, "v1", {
+              sid,
+              url: abs,
+              uaHash,
+              exp,
+              iat: now,
+              headers: upstreamHeaders,
+              seqIndex: currentIdx
+            });
+            replacement = `URI="/api/stream/hls-seg?t=${encodeURIComponent(segToken)}"`;
+          } catch {
+            replacement = 'URI=""';
+          }
+          rebuilt = rebuilt.replace(m[0], replacement);
         }
-        rebuilt = rebuilt.replace(m[0], replacement);
+        return rebuilt;
       }
-      outLines.push(rebuilt);
-      continue;
-    }
-    try {
-      const abs = new URL(trimmed, baseUrl).toString();
-      validatePublicUrl2(abs, false);
-      const currentIdx = segIndex++;
-      const segToken = await sealAesToken(keyPromise, "v1", {
-        sid,
-        url: abs,
-        uaHash,
-        exp,
-        iat: Date.now(),
-        headers: upstreamHeaders,
-        seqIndex: currentIdx
-      });
-      outLines.push(`/api/stream/hls-seg?t=${encodeURIComponent(segToken)}`);
-    } catch {
-      outLines.push(line);
-    }
-  }
+      try {
+        const abs = new URL(trimmed, baseUrl).toString();
+        validatePublicUrl2(abs, false);
+        const segToken = await sealAesToken(keyPromise, "v1", {
+          sid,
+          url: abs,
+          uaHash,
+          exp,
+          iat: now,
+          headers: upstreamHeaders,
+          seqIndex: currentIdx
+        });
+        return `/api/stream/hls-seg?t=${encodeURIComponent(segToken)}`;
+      } catch {
+        return line;
+      }
+    })
+  );
   return outLines.join("\n");
 }
 async function mintSessionAndCookie(request, env, params) {
@@ -3773,6 +4069,7 @@ async function handleApiRequestInner(context) {
     let tmdbIdNum = Number(body.tmdbId ?? 0) || 0;
     let tmdbMediaType = body.tmdbMediaType === "tv" || body.tmdbMediaType === "movie" ? body.tmdbMediaType : category === "tv_show" ? "tv" : category === "movie" ? "movie" : "";
     const anilistIdNum = Number(body.anilistId ?? 0) || null;
+    const malIdNum = Number(body.malId ?? 0) || null;
     const itemTitle = String(body.title || "").trim();
     let itemImdbId = String(body.imdbId || "").trim() || null;
     for (const candidateUrl of [sealed?.mediaUrl, sealed?.universalUrl, sealed?.embedUrl]) {
@@ -3796,7 +4093,8 @@ async function handleApiRequestInner(context) {
       sealed?.mediaUrl && !/sleepy\.lat/i.test(sealed.mediaUrl) ? sealed.mediaUrl : "",
       sealed?.universalUrl && !/sleepy\.lat/i.test(sealed.universalUrl) ? sealed.universalUrl : ""
     ].filter(Boolean);
-    const cfWorkerBase = (envStr(env, "CF_M3U8_WORKER_URL") || "https://orange-pond-d48f.tanishqlalwani202.workers.dev").replace(/\/+$/, "");
+    const rawCfWorker = envStr(env, "CF_M3U8_WORKER_URL").replace(/\/+$/, "");
+    const cfWorkerBase = rawCfWorker && rawCfWorker !== "https://orange-pond-d48f.tanishqlalwani202.workers.dev" ? rawCfWorker : "";
     for (const rawDirectUrl of directCandidates) {
       try {
         const targetUrl = validatePublicUrl2(unwrapWrapperPlayerUrl(rawDirectUrl), false).toString();
@@ -3856,10 +4154,11 @@ async function handleApiRequestInner(context) {
     const season = Math.max(1, Number(body.season) || 1);
     const episode = Math.max(1, Number(body.episode) || 1);
     const dub = body.dub === "dub" ? "dub" : "sub";
-    if (category === "anime" || anilistIdNum || tmdbIdNum || itemImdbId || itemTitle || category === "pdf" || category === "course" || category === "music") {
-      if (category === "anime" || anilistIdNum) {
+    if (category === "anime" || anilistIdNum || malIdNum || tmdbIdNum || itemImdbId || itemTitle || category === "pdf" || category === "course" || category === "music") {
+      if (category === "anime" || anilistIdNum || malIdNum) {
         resolved = await resolveConsumetAnimeStream({
           anilistId: anilistIdNum,
+          malId: malIdNum,
           tmdbId: tmdbIdNum,
           title: itemTitle,
           season,
@@ -3923,27 +4222,6 @@ async function handleApiRequestInner(context) {
         } catch {
         }
       }
-      if (category === "movie" || category === "tv_show" || category === "anime") {
-        const lastResort = await resolveLastResortEmbedFallback({
-          tmdbId: tmdbIdNum,
-          mediaType: tmdbMediaType,
-          season,
-          episode,
-          imdbId: itemImdbId,
-          anilistId: anilistIdNum,
-          category,
-          validateUrl: validatePublicUrl2
-        });
-        if (lastResort?.embedUrl) {
-          return jsonResponse({
-            status: "ready",
-            format: "embed",
-            rangeSupported: false,
-            embedUrl: lastResort.embedUrl,
-            pauseTimeoutSeconds: Math.floor(PAUSE_EXPIRY_MS / 1e3)
-          });
-        }
-      }
       return jsonResponse(
         {
           status: "error",
@@ -3964,7 +4242,7 @@ async function handleApiRequestInner(context) {
       sourceType: resolved.format === "pdf" ? "pdf" : "direct",
       mediaId
     });
-    const useDirectSegmentProxy = resolved.format === "hls" && Boolean(resolved.directSegmentProxy);
+    const useDirectSegmentProxy = resolved.format === "hls" && Boolean(resolved.directSegmentProxy) && Boolean(cfWorkerBase);
     let finalStreamUrl = `/api/stream/play?sid=${encodeURIComponent(sid)}&lt=${encodeURIComponent(leaseToken)}`;
     if (useDirectSegmentProxy) {
       const qs = new URLSearchParams({ url: resolved.url });

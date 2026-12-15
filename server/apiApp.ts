@@ -18,7 +18,6 @@ import {
   lookupTmdbAutoMagic,
   parseTmdbAdminInput,
   probeSealedMediaUrl,
-  resolveLastResortEmbedFallback,
   resolveTmdbIdFromImdbOrTitle,
   resolveVumetoStream,
 } from './vumetoEngine.ts';
@@ -1626,6 +1625,7 @@ export function createApiApp(): express.Application {
     tmdbId: number | null;
     tmdbMediaType: 'movie' | 'tv';
     anilistId: number | null;
+    malId: number | null;
     totalEpisodes: number | null;
     createdBy: string;
   }
@@ -1669,6 +1669,7 @@ export function createApiApp(): express.Application {
         tmdbId?: number;
         tmdbMediaType?: 'movie' | 'tv';
         anilistId?: number;
+        malId?: number;
         imdbId?: string;
         title?: string;
         description?: string;
@@ -1733,6 +1734,7 @@ export function createApiApp(): express.Application {
             tmdbId: tmdbNum || null,
             tmdbMediaType: mType,
             anilistId: typeof item.anilistId === 'number' ? item.anilistId : null,
+            malId: typeof item.malId === 'number' ? item.malId : null,
             totalEpisodes: typeof item.totalEpisodes === 'number' ? item.totalEpisodes : null,
             createdBy: '',
           };
@@ -2099,6 +2101,7 @@ export function createApiApp(): express.Application {
       tmdbId?: number | string | null;
       tmdbMediaType?: 'movie' | 'tv' | '';
       anilistId?: number | string | null;
+      malId?: number | string | null;
       season?: number;
       episode?: number;
       dub?: 'sub' | 'dub';
@@ -2174,6 +2177,7 @@ export function createApiApp(): express.Application {
         ? body.tmdbMediaType
         : catalogMatch?.tmdbMediaType || (category === 'tv_show' ? 'tv' : category === 'movie' ? 'movie' : '');
     const anilistIdNum = Number(body.anilistId ?? catalogMatch?.anilistId ?? 0) || null;
+    const malIdNum = Number(body.malId ?? catalogMatch?.malId ?? 0) || null;
     const itemTitle = String(body.title || catalogMatch?.title || '').trim();
     let itemImdbId = String(body.imdbId || catalogMatch?.imdbId || '').trim() || null;
 
@@ -2243,9 +2247,11 @@ export function createApiApp(): express.Application {
           sourceType: sealed?.sourceType || (detected === 'pdf' ? 'pdf' : 'direct'),
           mediaId,
         });
-        const cfWorkerBase = (process.env.CF_M3U8_WORKER_URL || 'https://orange-pond-d48f.tanishqlalwani202.workers.dev')
-          .trim()
-          .replace(/\/+$/, '');
+        const rawCfWorker = (process.env.CF_M3U8_WORKER_URL || '').trim().replace(/\/+$/, '');
+        const cfWorkerBase =
+          rawCfWorker && rawCfWorker !== 'https://orange-pond-d48f.tanishqlalwani202.workers.dev'
+            ? rawCfWorker
+            : '';
         const useWorkerProxyForSealed =
           format === 'hls' && (category === 'anime' || Boolean(anilistIdNum)) && Boolean(cfWorkerBase);
         const sealedStreamUrl = useWorkerProxyForSealed
@@ -2284,6 +2290,7 @@ export function createApiApp(): express.Application {
     if (
       category === 'anime' ||
       anilistIdNum ||
+      malIdNum ||
       tmdbIdNum ||
       itemImdbId ||
       itemTitle ||
@@ -2292,9 +2299,10 @@ export function createApiApp(): express.Application {
       category === 'music' ||
       catalogMatch
     ) {
-      if (category === 'anime' || anilistIdNum) {
+      if (category === 'anime' || anilistIdNum || malIdNum) {
         resolved = await resolveConsumetAnimeStream({
           anilistId: anilistIdNum,
+          malId: malIdNum,
           tmdbId: tmdbIdNum,
           title: itemTitle,
           season,
@@ -2353,7 +2361,7 @@ export function createApiApp(): express.Application {
       }
     }
 
-    // 4. Legacy sealed.embedUrl or verified last-resort embed fallback if all direct servers returned null
+    // 4. Legacy admin-configured sealed.embedUrl only if direct servers returned null (never ad-filled external embeds)
     if (!resolved) {
       const legacyEmbed = sealed?.embedUrl || capturedEmbedFallback;
       if (legacyEmbed) {
@@ -2368,29 +2376,6 @@ export function createApiApp(): express.Application {
           });
           return;
         } catch {}
-      }
-
-      if (category === 'movie' || category === 'tv_show' || category === 'anime') {
-        const lastResort = await resolveLastResortEmbedFallback({
-          tmdbId: tmdbIdNum,
-          mediaType: tmdbMediaType,
-          season,
-          episode,
-          imdbId: itemImdbId,
-          anilistId: anilistIdNum,
-          category,
-          validateUrl: validatePublicUrl,
-        });
-        if (lastResort?.embedUrl) {
-          res.json({
-            status: 'ready',
-            format: 'embed',
-            rangeSupported: false,
-            embedUrl: lastResort.embedUrl,
-            pauseTimeoutSeconds: Math.floor(PAUSE_EXPIRY_MS / 1000),
-          });
-          return;
-        }
       }
 
       res.status(404).json({
@@ -2414,11 +2399,13 @@ export function createApiApp(): express.Application {
       mediaId,
     });
 
-    const cfWorkerBase = (process.env.CF_M3U8_WORKER_URL || 'https://orange-pond-d48f.tanishqlalwani202.workers.dev')
-      .trim()
-      .replace(/\/+$/, '');
+    const rawCfWorker = (process.env.CF_M3U8_WORKER_URL || '').trim().replace(/\/+$/, '');
+    const cfWorkerBase =
+      rawCfWorker && rawCfWorker !== 'https://orange-pond-d48f.tanishqlalwani202.workers.dev'
+        ? rawCfWorker
+        : '';
     const useDirectSegmentProxy =
-      resolved.format === 'hls' && Boolean(resolved.directSegmentProxy);
+      resolved.format === 'hls' && Boolean(resolved.directSegmentProxy) && Boolean(cfWorkerBase);
 
     let finalStreamUrl = `/api/stream/play?sid=${encodeURIComponent(sid)}&lt=${encodeURIComponent(leaseToken)}`;
     if (useDirectSegmentProxy) {

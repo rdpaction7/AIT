@@ -5,6 +5,7 @@
  * All upstream provider calls and media URLs stay strictly on the server.
  */
 import type { SafeUrlValidator } from './vumetoEngine.ts';
+import { resolveHiAnimeStream } from './hianimeEngine.ts';
 
 const BROWSER_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -25,8 +26,9 @@ function getAnimeApiBaseUrl(): string {
   const env = typeof process !== 'undefined' && process.env ? process.env : undefined;
   const primary = (env?.ANIME_API_BASE_URL || '').trim().replace(/\/+$/, '');
   if (primary) return primary;
-  const worker = (env?.CF_M3U8_WORKER_URL || DEFAULT_CF_M3U8_WORKER_URL).trim().replace(/\/+$/, '');
-  return worker;
+  const worker = (env?.CF_M3U8_WORKER_URL || '').trim().replace(/\/+$/, '');
+  if (worker && worker !== DEFAULT_CF_M3U8_WORKER_URL) return worker;
+  return '';
 }
 
 interface AnimeApiSourceCandidate {
@@ -175,6 +177,7 @@ async function resolveFromAnimeApi(params: {
 
 export async function resolveConsumetAnimeStream(params: {
   anilistId?: number | string | null;
+  malId?: number | string | null;
   tmdbId?: number | string | null;
   title?: string;
   season?: number;
@@ -182,10 +185,10 @@ export async function resolveConsumetAnimeStream(params: {
   dub?: 'sub' | 'dub';
   validateUrl: SafeUrlValidator;
 }): Promise<ConsumetStreamResult | null> {
-  const { anilistId, tmdbId, title = '', episode = 1, dub = 'sub', validateUrl } = params;
+  const { anilistId, malId, tmdbId, title = '', season = 1, episode = 1, dub = 'sub', validateUrl } = params;
 
   try {
-    // 1. Primary Anime Server: aryaniiil/anime-api (FastAPI / Cloudflare Worker)
+    // 1. Optional custom Anime API endpoint (only when explicitly configured via env)
     const animeApiBase = getAnimeApiBaseUrl();
     if (animeApiBase) {
       const primaryResult = await resolveFromAnimeApi({
@@ -197,15 +200,35 @@ export async function resolveConsumetAnimeStream(params: {
         validateUrl,
       });
       if (primaryResult) {
-        return primaryResult;
+        return { ...primaryResult, directSegmentProxy: false };
       }
     }
 
-    // 2. Fallback: AniList + AniEmbed resolver
-    const query = title ? encodeURIComponent(title) : anilistId ? String(anilistId) : String(tmdbId || '');
-    if (!query) return null;
+    // 2. Direct HiAnime + AniEmbed/Animex + Zanix engine (supports AniList, MAL, TMDB & title cross-ID lookup)
+    const hiResult = await resolveHiAnimeStream({
+      anilistId: Number(anilistId) || null,
+      malId: Number(malId) || null,
+      tmdbId: Number(tmdbId) || null,
+      title,
+      season,
+      episode,
+      dub,
+      validateUrl,
+    });
+    if (hiResult) {
+      return {
+        url: hiResult.url,
+        format: hiResult.format,
+        headers: hiResult.headers,
+        subtitleUrl: hiResult.subtitleUrl,
+        durationSeconds: hiResult.durationSeconds ?? null,
+        provider: hiResult.provider,
+        directSegmentProxy: false,
+      };
+    }
 
-    let resolvedAniId = anilistId;
+    // 3. Last-chance direct HTML scan on corrected AniEmbed `/e/` path if AniList ID is resolved
+    let resolvedAniId = Number(anilistId) || 0;
     if (!resolvedAniId && title) {
       try {
         const anilistRes = await fetch('https://graphql.anilist.co', {
@@ -215,34 +238,38 @@ export async function resolveConsumetAnimeStream(params: {
             query: `query ($search: String) { Media (search: $search, type: ANIME) { id episodes } }`,
             variables: { search: title },
           }),
-          signal: AbortSignal.timeout(5000),
+          signal: AbortSignal.timeout(4500),
         });
         if (anilistRes.ok) {
-          const json = await anilistRes.json();
-          resolvedAniId = json?.data?.Media?.id;
+          const json = (await anilistRes.json().catch(() => null)) as {
+            data?: { Media?: { id?: number } };
+          } | null;
+          resolvedAniId = Number(json?.data?.Media?.id) || 0;
         }
       } catch {}
     }
 
-    const targetAniId = resolvedAniId || 1;
-    const aniembedUrl = `https://aniembed.se/embed/${targetAniId}/${episode}?dub=${dub}`;
-    const res = await fetch(aniembedUrl, {
-      headers: { 'User-Agent': BROWSER_UA, Referer: 'https://aniembed.se/' },
-      signal: AbortSignal.timeout(7000),
-    });
+    if (resolvedAniId > 0) {
+      const aniembedUrl = `https://aniembed.se/e/${resolvedAniId}/${episode}?lang=${dub}`;
+      const res = await fetch(aniembedUrl, {
+        headers: { 'User-Agent': BROWSER_UA, Referer: 'https://aniembed.se/' },
+        signal: AbortSignal.timeout(5500),
+      });
 
-    if (res.ok) {
-      const html = await res.text();
-      const sourceMatch = html.match(/https?:\/\/[^\s"'<>]+?\.(m3u8|mp4)(\?[^\s"'<>]+)?/i);
-      if (sourceMatch?.[0]) {
-        const streamUrl = validateUrl(sourceMatch[0], false).toString();
-        const isHls = streamUrl.includes('.m3u8');
-        return {
-          url: streamUrl,
-          format: isHls ? 'hls' : 'mp4',
-          headers: { 'User-Agent': BROWSER_UA, Referer: 'https://aniembed.se/' },
-          provider: 'consumet-aniembed',
-        };
+      if (res.ok) {
+        const html = await res.text();
+        const sourceMatch = html.match(/https?:\/\/[^\s"'<>]+?\.(m3u8|mp4)(\?[^\s"'<>]+)?/i);
+        if (sourceMatch?.[0]) {
+          const streamUrl = validateUrl(sourceMatch[0], false).toString();
+          const isHls = /\.m3u8(\?|$)/i.test(streamUrl);
+          return {
+            url: streamUrl,
+            format: isHls ? 'hls' : 'mp4',
+            headers: { 'User-Agent': BROWSER_UA, Referer: 'https://aniembed.se/' },
+            provider: 'consumet-aniembed',
+            directSegmentProxy: false,
+          };
+        }
       }
     }
   } catch {}

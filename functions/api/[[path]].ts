@@ -7,7 +7,6 @@ import {
   lookupTmdbAutoMagic,
   parseTmdbAdminInput,
   probeSealedMediaUrl,
-  resolveLastResortEmbedFallback,
   resolveTmdbIdFromImdbOrTitle,
   resolveVumetoStream,
 } from '../../server/vumetoEngine.ts';
@@ -1077,67 +1076,69 @@ async function rewriteHlsPlaylist(
 ): Promise<string> {
   const lines = playlistText.split(/\r?\n/);
   const uaHash = await computeUaHash(ua);
-  const exp = Date.now() + HARD_SESSION_MAX_MS;
-  const keyPromise = getStreamAesKey(env);
+  const now = Date.now();
+  const exp = now + HARD_SESSION_MAX_MS;
+  const keyPromise = Promise.resolve(await getStreamAesKey(env));
   let segIndex = 0;
 
-  const outLines: string[] = [];
-  for (const line of lines) {
+  const lineIndices = lines.map((line) => {
     const trimmed = line.trim();
-    if (!trimmed) {
-      outLines.push(line);
-      continue;
-    }
-    if (trimmed.startsWith('#')) {
-      const uriMatches = Array.from(line.matchAll(/URI="([^"]+)"/g));
-      if (uriMatches.length === 0) {
-        outLines.push(line);
-        continue;
-      }
-      let rebuilt = line;
-      for (const m of uriMatches) {
-        const uriVal = m[1];
-        let replacement = 'URI=""';
-        try {
-          const abs = new URL(uriVal, baseUrl).toString();
-          validatePublicUrl(abs, false);
-          const segToken = await sealAesToken(keyPromise, 'v1', {
-            sid,
-            url: abs,
-            uaHash,
-            exp,
-            iat: Date.now(),
-            headers: upstreamHeaders,
-            seqIndex: segIndex,
-          });
-          replacement = `URI="/api/stream/hls-seg?t=${encodeURIComponent(segToken)}"`;
-        } catch {
-          replacement = 'URI=""';
-        }
-        rebuilt = rebuilt.replace(m[0], replacement);
-      }
-      outLines.push(rebuilt);
-      continue;
-    }
+    if (!trimmed || trimmed.startsWith('#')) return segIndex;
+    return segIndex++;
+  });
 
-    try {
-      const abs = new URL(trimmed, baseUrl).toString();
-      validatePublicUrl(abs, false);
-      const currentIdx = segIndex++;
-      const segToken = await sealAesToken(keyPromise, 'v1', {
-        sid,
-        url: abs,
-        uaHash,
-        exp,
-        iat: Date.now(),
-        headers: upstreamHeaders,
-        seqIndex: currentIdx,
-      });
-      outLines.push(`/api/stream/hls-seg?t=${encodeURIComponent(segToken)}`);
-    } catch {
-      outLines.push(line);
-    }
-  }
+  const outLines = await Promise.all(
+    lines.map(async (line, idx) => {
+      const trimmed = line.trim();
+      if (!trimmed) return line;
+      const currentIdx = lineIndices[idx];
+
+      if (trimmed.startsWith('#')) {
+        const uriMatches = Array.from(line.matchAll(/URI="([^"]+)"/g));
+        if (uriMatches.length === 0) return line;
+        let rebuilt = line;
+        for (const m of uriMatches) {
+          const uriVal = m[1];
+          let replacement = 'URI=""';
+          try {
+            const abs = new URL(uriVal, baseUrl).toString();
+            validatePublicUrl(abs, false);
+            const segToken = await sealAesToken(keyPromise, 'v1', {
+              sid,
+              url: abs,
+              uaHash,
+              exp,
+              iat: now,
+              headers: upstreamHeaders,
+              seqIndex: currentIdx,
+            });
+            replacement = `URI="/api/stream/hls-seg?t=${encodeURIComponent(segToken)}"`;
+          } catch {
+            replacement = 'URI=""';
+          }
+          rebuilt = rebuilt.replace(m[0], replacement);
+        }
+        return rebuilt;
+      }
+
+      try {
+        const abs = new URL(trimmed, baseUrl).toString();
+        validatePublicUrl(abs, false);
+        const segToken = await sealAesToken(keyPromise, 'v1', {
+          sid,
+          url: abs,
+          uaHash,
+          exp,
+          iat: now,
+          headers: upstreamHeaders,
+          seqIndex: currentIdx,
+        });
+        return `/api/stream/hls-seg?t=${encodeURIComponent(segToken)}`;
+      } catch {
+        return line;
+      }
+    })
+  );
   return outLines.join('\n');
 }
 
@@ -1857,6 +1858,7 @@ async function handleApiRequestInner(context: PagesContext): Promise<Response> {
       tmdbId?: number | string | null;
       tmdbMediaType?: 'movie' | 'tv' | '';
       anilistId?: number | string | null;
+      malId?: number | string | null;
       season?: number;
       episode?: number;
       dub?: 'sub' | 'dub';
@@ -1883,6 +1885,7 @@ async function handleApiRequestInner(context: PagesContext): Promise<Response> {
         ? 'movie'
         : '';
     const anilistIdNum = Number(body.anilistId ?? 0) || null;
+    const malIdNum = Number(body.malId ?? 0) || null;
     const itemTitle = String(body.title || '').trim();
     let itemImdbId = String(body.imdbId || '').trim() || null;
 
@@ -1917,9 +1920,11 @@ async function handleApiRequestInner(context: PagesContext): Promise<Response> {
       sealed?.universalUrl && !/sleepy\.lat/i.test(sealed.universalUrl) ? sealed.universalUrl : '',
     ].filter(Boolean);
 
-    const cfWorkerBase = (
-      envStr(env, 'CF_M3U8_WORKER_URL') || 'https://orange-pond-d48f.tanishqlalwani202.workers.dev'
-    ).replace(/\/+$/, '');
+    const rawCfWorker = envStr(env, 'CF_M3U8_WORKER_URL').replace(/\/+$/, '');
+    const cfWorkerBase =
+      rawCfWorker && rawCfWorker !== 'https://orange-pond-d48f.tanishqlalwani202.workers.dev'
+        ? rawCfWorker
+        : '';
 
     for (const rawDirectUrl of directCandidates) {
       try {
@@ -2003,6 +2008,7 @@ async function handleApiRequestInner(context: PagesContext): Promise<Response> {
     if (
       category === 'anime' ||
       anilistIdNum ||
+      malIdNum ||
       tmdbIdNum ||
       itemImdbId ||
       itemTitle ||
@@ -2010,9 +2016,10 @@ async function handleApiRequestInner(context: PagesContext): Promise<Response> {
       category === 'course' ||
       category === 'music'
     ) {
-      if (category === 'anime' || anilistIdNum) {
+      if (category === 'anime' || anilistIdNum || malIdNum) {
         resolved = await resolveConsumetAnimeStream({
           anilistId: anilistIdNum,
+          malId: malIdNum,
           tmdbId: tmdbIdNum,
           title: itemTitle,
           season,
@@ -2086,28 +2093,6 @@ async function handleApiRequestInner(context: PagesContext): Promise<Response> {
         } catch {}
       }
 
-      if (category === 'movie' || category === 'tv_show' || category === 'anime') {
-        const lastResort = await resolveLastResortEmbedFallback({
-          tmdbId: tmdbIdNum,
-          mediaType: tmdbMediaType,
-          season,
-          episode,
-          imdbId: itemImdbId,
-          anilistId: anilistIdNum,
-          category,
-          validateUrl: validatePublicUrl,
-        });
-        if (lastResort?.embedUrl) {
-          return jsonResponse({
-            status: 'ready',
-            format: 'embed',
-            rangeSupported: false,
-            embedUrl: lastResort.embedUrl,
-            pauseTimeoutSeconds: Math.floor(PAUSE_EXPIRY_MS / 1000),
-          });
-        }
-      }
-
       return jsonResponse(
         {
           status: 'error',
@@ -2131,7 +2116,8 @@ async function handleApiRequestInner(context: PagesContext): Promise<Response> {
       mediaId,
     });
 
-    const useDirectSegmentProxy = resolved.format === 'hls' && Boolean(resolved.directSegmentProxy);
+    const useDirectSegmentProxy =
+      resolved.format === 'hls' && Boolean(resolved.directSegmentProxy) && Boolean(cfWorkerBase);
     let finalStreamUrl = `/api/stream/play?sid=${encodeURIComponent(sid)}&lt=${encodeURIComponent(leaseToken)}`;
     if (useDirectSegmentProxy) {
       const qs = new URLSearchParams({ url: resolved.url });

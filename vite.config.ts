@@ -5,6 +5,8 @@ import fs from 'fs';
 import path from 'path';
 import {defineConfig} from 'vite';
 
+const rootDir = import.meta.dirname || process.cwd();
+
 export default defineConfig(() => {
   return {
     plugins: [
@@ -20,7 +22,6 @@ export default defineConfig(() => {
           if (error) {
             return;
           }
-          const rootDir = import.meta.dirname || (typeof __dirname !== 'undefined' ? __dirname : process.cwd());
           const distDir = path.resolve(rootDir, 'dist');
           const srcAssets = path.resolve(rootDir, 'src/assets');
           const distAssets = path.resolve(distDir, 'src/assets');
@@ -46,7 +47,7 @@ export default defineConfig(() => {
 
           // Bundle unified Cloudflare Edge Worker directly into dist/_worker.js + dist/_routes.json
           // so Cloudflare Pages (including dist-only deploys) routes /api/* and /proxy_m3u8 cleanly.
-          const edgeWorkerEntry = path.resolve(__dirname, 'workers/edge-worker.ts');
+          const edgeWorkerEntry = path.resolve(rootDir, 'workers/edge-worker.ts');
           if (fs.existsSync(distDir) && fs.existsSync(edgeWorkerEntry)) {
             const workerDist = path.resolve(distDir, '_worker.js');
             await esbuild({
@@ -60,7 +61,7 @@ export default defineConfig(() => {
             });
 
             // Also keep standalone worker scripts synced for direct Cloudflare Workers deployments
-            const workersDir = path.resolve(__dirname, 'workers');
+            const workersDir = path.resolve(rootDir, 'workers');
             if (fs.existsSync(workersDir)) {
               fs.copyFileSync(workerDist, path.resolve(workersDir, 'anime-m3u8-worker.js'));
               fs.copyFileSync(workerDist, path.resolve(workersDir, 'playback-worker.js'));
@@ -88,7 +89,7 @@ export default defineConfig(() => {
     ],
     resolve: {
       alias: {
-        '@': path.resolve(__dirname, '.'),
+        '@': path.resolve(rootDir, '.'),
       },
     },
     server: {

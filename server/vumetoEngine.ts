@@ -149,12 +149,94 @@ function normalizeVumetoUrl(rawUrl: string): string {
   return `${VUMETO_BASE}/${s}`;
 }
 
+async function verifyHlsFirstSegment(
+  playlistUrl: string,
+  playlistText: string,
+  probeHdrs: Record<string, string>,
+  validateUrl: SafeUrlValidator,
+  timeoutMs: number
+): Promise<boolean> {
+  try {
+    let targetPlaylistUrl = playlistUrl;
+    let lines = playlistText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+
+    // If master playlist, resolve the first variant playlist first
+    if (lines.some((l) => l.startsWith('#EXT-X-STREAM-INF'))) {
+      const variantRef = lines.find((l) => !l.startsWith('#'));
+      if (!variantRef) return false;
+      const variantUrl = validateUrl(new URL(variantRef, targetPlaylistUrl).toString(), false).toString();
+      const varRes = await fetch(variantUrl, {
+        method: 'GET',
+        headers: probeHdrs,
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (!varRes.ok) {
+        await varRes.body?.cancel().catch(() => {});
+        return false;
+      }
+      const varTxt = await varRes.text().catch(() => '');
+      if (!varTxt.replace(/^\uFEFF/, '').trimStart().startsWith('#EXTM3U')) {
+        return false;
+      }
+      targetPlaylistUrl = variantUrl;
+      lines = varTxt.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    }
+
+    const firstSegRef = lines.find((l) => !l.startsWith('#'));
+    if (!firstSegRef) return false;
+    const firstSegUrl = validateUrl(new URL(firstSegRef, targetPlaylistUrl).toString(), false).toString();
+
+    const segHdrs: Record<string, string> = { ...probeHdrs, Range: 'bytes=0-2047' };
+    let segRes = await fetch(firstSegUrl, {
+      method: 'GET',
+      headers: segHdrs,
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if ((segRes.status === 403 || segRes.status === 416) && segHdrs.Range) {
+      await segRes.body?.cancel().catch(() => {});
+      const noRangeHdrs = { ...probeHdrs };
+      segRes = await fetch(firstSegUrl, {
+        method: 'GET',
+        headers: noRangeHdrs,
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    }
+    if (!segRes.ok && segRes.status !== 206) {
+      await segRes.body?.cancel().catch(() => {});
+      return false;
+    }
+    const segCt = (segRes.headers.get('content-type') || '').toLowerCase();
+    if (segCt.includes('text/html') || segCt.includes('application/json')) {
+      await segRes.body?.cancel().catch(() => {});
+      return false;
+    }
+
+    // Read up to ~1KB to confirm segment is real media (>512 bytes) and not a 70-byte stub PNG/WebP
+    const reader = segRes.body?.getReader();
+    if (!reader) return true;
+    let totalBytes = 0;
+    try {
+      while (totalBytes < 512) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) totalBytes += value.byteLength;
+      }
+    } finally {
+      await reader.cancel().catch(() => {});
+    }
+    return totalBytes >= 512;
+  } catch {
+    return false;
+  }
+}
+
 export async function quickProbeStreamUrl(
   url: string,
   headers: Record<string, string>,
   formatHint: 'hls' | 'mp4',
   validateUrl: SafeUrlValidator,
-  timeoutMs = 3200
+  timeoutMs = 3500,
+  verifyFirstSegment = false
 ): Promise<{ ok: boolean; isHevc?: boolean }> {
   try {
     const safeUrl = validateUrl(url, false).toString();
@@ -198,7 +280,12 @@ export async function quickProbeStreamUrl(
     if (isHls) {
       const txt = await res.text().catch(() => '');
       const valid = txt.replace(/^\uFEFF/, '').trimStart().startsWith('#EXTM3U');
-      return { ok: valid };
+      if (!valid) return { ok: false };
+      if (verifyFirstSegment) {
+        const segOk = await verifyHlsFirstSegment(safeUrl, txt, probeHdrs, validateUrl, timeoutMs);
+        return { ok: segOk };
+      }
+      return { ok: true };
     }
     await res.body?.cancel().catch(() => {});
     return { ok: true, isHevc: false };
@@ -517,17 +604,12 @@ async function resolveFromAniembed(
   }
 }
 
-let vidrockCryptoKeyPromise: Promise<CryptoKey> | null = null;
-
-function getVidrockCryptoKey(): Promise<CryptoKey> {
-  if (!vidrockCryptoKeyPromise) {
-    const keyBytes = new Uint8Array(VIDROCK_KEY_HEX.length / 2);
-    for (let i = 0; i < keyBytes.length; i += 1) {
-      keyBytes[i] = parseInt(VIDROCK_KEY_HEX.slice(i * 2, i * 2 + 2), 16);
-    }
-    vidrockCryptoKeyPromise = crypto.subtle.importKey('raw', keyBytes, { name: 'AES-GCM' }, false, ['decrypt']);
+async function getVidrockCryptoKey(): Promise<CryptoKey> {
+  const keyBytes = new Uint8Array(VIDROCK_KEY_HEX.length / 2);
+  for (let i = 0; i < keyBytes.length; i += 1) {
+    keyBytes[i] = parseInt(VIDROCK_KEY_HEX.slice(i * 2, i * 2 + 2), 16);
   }
-  return vidrockCryptoKeyPromise;
+  return crypto.subtle.importKey('raw', keyBytes, { name: 'AES-GCM' }, false, ['decrypt']);
 }
 
 function base64UrlToBytes(b64u: string): Uint8Array<ArrayBuffer> {
@@ -541,12 +623,12 @@ function base64UrlToBytes(b64u: string): Uint8Array<ArrayBuffer> {
   return out;
 }
 
-async function decryptVidrockToken(b64u: string): Promise<string> {
+async function decryptVidrockToken(b64u: string, keyOverride?: CryptoKey): Promise<string> {
   const raw = base64UrlToBytes(b64u);
   if (raw.length < 28) throw new Error('Invalid ciphertext');
   const iv = new Uint8Array(raw.buffer.slice(0, 12));
   const ctAndTag = new Uint8Array(raw.buffer.slice(12));
-  const key = await getVidrockCryptoKey();
+  const key = keyOverride || (await getVidrockCryptoKey());
   const plainBuf = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, ctAndTag);
   return new TextDecoder().decode(plainBuf);
 }
@@ -708,21 +790,27 @@ export async function resolveVidrockStream(params: {
   };
 
   try {
-    // Non-blocking subtitle lookup overlapped with Vidrock API + stream race
-    const subPromise = fetchOpenSubtitleUrl({
-      tmdbId,
-      mediaType,
-      season,
-      episode,
-      imdbId,
-      validateUrl,
-    });
-
-    const apiRes = await fetch(apiUrl, {
-      headers: { ...vidrockHeaders, Accept: 'application/json' },
-      signal: AbortSignal.timeout(4500),
-    });
-    if (!apiRes.ok) return null;
+    let apiRes: Response | null = null;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        const res = await fetch(apiUrl, {
+          headers: { ...vidrockHeaders, Accept: 'application/json' },
+          signal: AbortSignal.timeout(6000),
+        });
+        if (res.ok) {
+          apiRes = res;
+          break;
+        }
+        await res.body?.cancel().catch(() => {});
+        if (res.status === 404) return null;
+      } catch {
+        // Retry once after short pause
+      }
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 250));
+      }
+    }
+    if (!apiRes) return null;
 
     const json = (await apiRes.json().catch(() => null)) as Record<
       string,
@@ -744,11 +832,12 @@ export async function resolveVidrockStream(params: {
 
     const reqLang = String(language || '').toLowerCase().trim();
 
+    // Prioritize clean full-length MPEG-TS / multi-bitrate HLS CDNs; keep broken Astra last
     const serverOrder = [
+      'Atlas',
       'Lyra',
-      'Astra',
-      'Nova',
       'Elara',
+      'Nova',
       'Solara',
       'Vega',
       'Aether',
@@ -757,9 +846,9 @@ export async function resolveVidrockStream(params: {
       'Seren',
       'Aeris',
       'Vela',
-      'Atlas',
       'Orion',
       'Luna',
+      'Astra',
     ];
 
     const candidates: Array<{
@@ -767,20 +856,25 @@ export async function resolveVidrockStream(params: {
       url: string;
       format: 'hls' | 'mp4';
       score: number;
+      isPreview: boolean;
       language: string;
     }> = [];
+
+    const vidrockKey = await getVidrockCryptoKey();
 
     for (const [srv, entry] of Object.entries(json)) {
       if (!entry || typeof entry !== 'object' || !entry.url) continue;
       try {
         const rawEntryUrl = String(entry.url).trim();
+        if (!rawEntryUrl) continue;
         const decrypted = /^https?:\/\//i.test(rawEntryUrl)
           ? rawEntryUrl
-          : await decryptVidrockToken(rawEntryUrl);
+          : await decryptVidrockToken(rawEntryUrl, vidrockKey);
         const safeUrl = validateUrl(decrypted, false).toString();
         const isHls =
           String(entry.type || '').toLowerCase() === 'hls' ||
           /\.m3u8(\?|$)/i.test(safeUrl);
+        const isPreview = /_preview_/i.test(safeUrl);
         const lang = String(entry.language || '').trim();
         const langLower = lang.toLowerCase();
         const flag = String(entry.flag || '').toLowerCase();
@@ -811,7 +905,6 @@ export async function resolveVidrockStream(params: {
             langScore = 400;
           }
         } else {
-          // Default: English / Original first
           if (
             langLower.includes('english') ||
             langLower.includes('original') ||
@@ -835,18 +928,32 @@ export async function resolveVidrockStream(params: {
 
         const srvIdx = serverOrder.indexOf(srv);
         const srvScore = srvIdx >= 0 ? srvIdx : 50;
+        const previewPenalty = isPreview ? 1000 : 0;
 
         candidates.push({
           srv,
           url: safeUrl,
           format: isHls ? 'hls' : 'mp4',
-          score: langScore + srvScore,
+          score: previewPenalty + langScore + srvScore,
+          isPreview,
           language: lang || (flag === 'ind' ? 'Hindi' : 'English'),
         });
       } catch {
         continue;
       }
     }
+
+    if (candidates.length === 0) return null;
+
+    // Start subtitle lookup only after Vidrock returned valid candidate streams
+    const subPromise = fetchOpenSubtitleUrl({
+      tmdbId,
+      mediaType,
+      season,
+      episode,
+      imdbId,
+      validateUrl,
+    });
 
     candidates.sort((a, b) => a.score - b.score);
 
@@ -858,7 +965,8 @@ export async function resolveVidrockStream(params: {
         vidrockHeaders,
         unwrapped.format,
         validateUrl,
-        2800
+        4000,
+        true
       );
       if (!check.ok || check.isHevc) throw new Error('probe_failed');
       return {
@@ -868,34 +976,39 @@ export async function resolveVidrockStream(params: {
       };
     };
 
-    // Separate matching language candidates from other candidates
-    const matchingLangCandidates =
+    const fullCandidates = candidates.filter((c) => !c.isPreview);
+    const previewCandidates = candidates.filter((c) => c.isPreview);
+
+    const matchingFull =
       reqLang && reqLang !== 'default' && reqLang !== 'auto'
-        ? candidates.filter((c) => c.score < 100)
+        ? fullCandidates.filter((c) => c.score < 100)
         : [];
-    const fallbackCandidates = candidates.filter((c) => !matchingLangCandidates.includes(c));
+    const remainingFull = fullCandidates.filter((c) => !matchingFull.includes(c));
 
     let winner: any = null;
-    if (matchingLangCandidates.length > 0) {
-      // Race only candidates matching the user's selected language
-      winner = await Promise.any(matchingLangCandidates.map(probeCandidate)).catch(() => null);
+    if (matchingFull.length > 0) {
+      for (let i = 0; i < matchingFull.length; i += 4) {
+        winner = await Promise.any(matchingFull.slice(i, i + 4).map(probeCandidate)).catch(() => null);
+        if (winner) break;
+      }
     }
 
-    if (!winner) {
-      // Fallback to top candidates of available languages
-      winner = await Promise.any(fallbackCandidates.slice(0, 5).map(probeCandidate)).catch(() => null);
-      if (!winner && fallbackCandidates.length > 5) {
-        for (let i = 5; i < fallbackCandidates.length; i += 4) {
-          winner = await Promise.any(fallbackCandidates.slice(i, i + 4).map(probeCandidate)).catch(() => null);
-          if (winner) break;
-        }
+    if (!winner && remainingFull.length > 0) {
+      for (let i = 0; i < remainingFull.length; i += 4) {
+        winner = await Promise.any(remainingFull.slice(i, i + 4).map(probeCandidate)).catch(() => null);
+        if (winner) break;
       }
+    }
+
+    // Only use a preview stream if zero full-length streams succeeded
+    if (!winner && previewCandidates.length > 0) {
+      winner = await Promise.any(previewCandidates.slice(0, 3).map(probeCandidate)).catch(() => null);
     }
 
     if (winner) {
       const subUrl = await Promise.race([
         subPromise,
-        new Promise<undefined>((r) => setTimeout(() => r(undefined), 350)),
+        new Promise<undefined>((r) => setTimeout(() => r(undefined), 450)),
       ]);
       const resolvedLang =
         winner.language ||
@@ -913,6 +1026,10 @@ export async function resolveVidrockStream(params: {
       };
     }
 
+    await Promise.race([
+      subPromise,
+      new Promise<undefined>((r) => setTimeout(() => r(undefined), 50)),
+    ]);
     return null;
   } catch {
     return null;
@@ -1306,8 +1423,8 @@ async function resolveServer1Cinepro(params: {
     if (ext) return ext;
   }
 
-  // Primary Server 1 provider: vidrock (with language switching)
-  const vidrock = await resolveVidrockStream({
+  // Primary Server 1 provider: vidrock (with language switching & segment liveness verification)
+  return resolveVidrockStream({
     tmdbId,
     mediaType,
     season,
@@ -1316,103 +1433,9 @@ async function resolveServer1Cinepro(params: {
     language,
     validateUrl,
   });
-  if (vidrock) return vidrock;
-
-  // Secondary Server 1 providers from cinepro-org/core raced in parallel (fast 2.5s cap)
-  const icefyAttempt = async (): Promise<ResolvedVumetoStream> => {
-    const url =
-      mediaType === 'tv'
-        ? `https://streams.icefy.top/tv/${tmdbId}/${season}/${episode}`
-        : `https://streams.icefy.top/movie/${tmdbId}`;
-    const hdrs = { 'User-Agent': BROWSER_UA, Referer: 'https://icefy.top/', Origin: 'https://icefy.top' };
-    const r = await fetch(url, { headers: { ...hdrs, Accept: 'application/json' }, signal: AbortSignal.timeout(2500) });
-    if (!r.ok) throw new Error('icefy_fail');
-    const json = (await r.json().catch(() => null)) as any;
-    const sources = Array.isArray(json?.sources) ? json.sources : json?.url ? [{ url: json.url }] : [];
-    for (const src of sources) {
-      const u = String(src?.url || src?.file || '').trim();
-      if (!u) continue;
-      const safe = validateUrl(u, false).toString();
-      const fmt: 'hls' | 'mp4' = /\.m3u8(\?|$)/i.test(safe) ? 'hls' : 'mp4';
-      const check = await quickProbeStreamUrl(safe, hdrs, fmt, validateUrl, 2400);
-      if (check.ok) {
-        return { url: safe, format: fmt, headers: hdrs, provider: 'cinepro-icefy', directSegmentProxy: false };
-      }
-    }
-    throw new Error('icefy_empty');
-  };
-
-  const videasyAttempt = async (): Promise<ResolvedVumetoStream> => {
-    const qs = new URLSearchParams({
-      tmdbId: String(tmdbId),
-      mediaType,
-      ...(title ? { title } : {}),
-      ...(releaseYear ? { year: String(releaseYear) } : {}),
-      ...(mediaType === 'tv' ? { seasonId: String(season), episodeId: String(episode) } : {}),
-    });
-    const r = await fetch(`https://api.videasy.net/cdn/sources-with-title?${qs.toString()}`, {
-      headers: { 'User-Agent': BROWSER_UA, Origin: 'https://player.videasy.net', Referer: 'https://player.videasy.net/' },
-      signal: AbortSignal.timeout(2600),
-    });
-    if (!r.ok) throw new Error('videasy_fail');
-    const encText = await r.text();
-    if (!encText) throw new Error('videasy_empty');
-    const decRes = await fetch('https://enc-dec.app/api/dec-videasy', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'User-Agent': BROWSER_UA },
-      body: JSON.stringify({ text: encText, id: String(tmdbId) }),
-      signal: AbortSignal.timeout(2200),
-    });
-    if (!decRes.ok) throw new Error('videasy_dec_fail');
-    const decJson = (await decRes.json().catch(() => null)) as { result?: { sources?: Array<{ url?: string }> } } | null;
-    const sources = Array.isArray(decJson?.result?.sources) ? decJson.result.sources : [];
-    const hdrs = { 'User-Agent': BROWSER_UA, Referer: 'https://player.videasy.net/' };
-    for (const s of sources) {
-      if (!s?.url) continue;
-      const safe = validateUrl(s.url, false).toString();
-      const fmt: 'hls' | 'mp4' = /\.m3u8(\?|$)/i.test(safe) ? 'hls' : 'mp4';
-      const check = await quickProbeStreamUrl(safe, hdrs, fmt, validateUrl, 2400);
-      if (check.ok) {
-        return { url: safe, format: fmt, headers: hdrs, provider: 'cinepro-videasy', directSegmentProxy: false };
-      }
-    }
-    throw new Error('videasy_no_live');
-  };
-
-  const vidzeeAttempt = async (): Promise<ResolvedVumetoStream> => {
-    const keyRes = await fetch('https://core.vidzee.wtf/api-key', {
-      headers: { 'User-Agent': BROWSER_UA, Referer: 'https://player.vidzee.wtf/' },
-      signal: AbortSignal.timeout(2200),
-    });
-    if (!keyRes.ok) throw new Error('vidzee_key_fail');
-    const apiKey = (await keyRes.text()).trim();
-    if (!apiKey) throw new Error('vidzee_no_key');
-    const srvUrl =
-      mediaType === 'tv'
-        ? `https://player.vidzee.wtf/api/server?id=${tmdbId}&sr=0&ss=${season}&ep=${episode}`
-        : `https://player.vidzee.wtf/api/server?id=${tmdbId}&sr=0`;
-    const r = await fetch(srvUrl, {
-      headers: { 'User-Agent': BROWSER_UA, 'x-api-key': apiKey, Referer: 'https://player.vidzee.wtf/' },
-      signal: AbortSignal.timeout(2400),
-    });
-    if (!r.ok) throw new Error('vidzee_fail');
-    const json = (await r.json().catch(() => null)) as { url?: Array<{ link?: string }> } | null;
-    const link = json?.url?.[0]?.link;
-    if (!link) throw new Error('vidzee_empty');
-    const safe = validateUrl(link, false).toString();
-    const fmt: 'hls' | 'mp4' = /\.m3u8(\?|$)/i.test(safe) ? 'hls' : 'mp4';
-    const hdrs = { 'User-Agent': BROWSER_UA, Referer: 'https://player.vidzee.wtf/' };
-    const check = await quickProbeStreamUrl(safe, hdrs, fmt, validateUrl, 2400);
-    if (check.ok) {
-      return { url: safe, format: fmt, headers: hdrs, provider: 'cinepro-vidzee', directSegmentProxy: false };
-    }
-    throw new Error('vidzee_dead');
-  };
-
-  return await Promise.any([icefyAttempt(), videasyAttempt(), vidzeeAttempt()]).catch(() => null);
 }
 
-// --- Server 2: byteful/StreamProvider (Cinezo / Hexa / Sflix + optional STREAM_PROVIDER_BASE_URL) ---
+// --- Server 2: optional external STREAM_PROVIDER_BASE_URL ---
 async function resolveServer2StreamProvider(params: {
   tmdbId: number;
   mediaType: 'movie' | 'tv';
@@ -1423,47 +1446,25 @@ async function resolveServer2StreamProvider(params: {
   const { tmdbId, mediaType, season, episode, validateUrl } = params;
 
   const base = getEnv('STREAM_PROVIDER_BASE_URL').replace(/\/+$/, '');
-  if (base) {
-    const ext = await resolveFromExternalServiceJson({
-      urls:
-        mediaType === 'tv'
-          ? [
-              `${base}/tv/${tmdbId}/${season}/${episode}`,
-              `${base}/api/streams?type=tv&tmdbId=${tmdbId}&season=${season}&episode=${episode}`,
-            ]
-          : [
-              `${base}/movie/${tmdbId}`,
-              `${base}/api/streams?type=movie&tmdbId=${tmdbId}`,
-            ],
-      providerName: 'stream-provider',
-      validateUrl,
-    });
-    if (ext) return ext;
-  }
+  if (!base) return null;
 
-  // Fast headless HTTP checks for StreamProvider targets (cinezo / hexa) so Server 3 triggers immediately if gated
-  const cinezoProbe = async (): Promise<ResolvedVumetoStream> => {
-    const apiUrl =
+  return resolveFromExternalServiceJson({
+    urls:
       mediaType === 'tv'
-        ? `https://api.cinezo.net/tv/${tmdbId}/${season}/${episode}`
-        : `https://api.cinezo.net/movie/${tmdbId}`;
-    const hdrs = { 'User-Agent': BROWSER_UA, Origin: 'https://cinezo.net', Referer: 'https://cinezo.net/' };
-    const r = await fetch(apiUrl, { headers: hdrs, signal: AbortSignal.timeout(2200) });
-    if (!r.ok) throw new Error('cinezo_fail');
-    const json = (await r.json().catch(() => null)) as any;
-    const raw = json?.url || json?.stream || json?.sources?.[0]?.url;
-    if (!raw) throw new Error('cinezo_empty');
-    const safe = validateUrl(String(raw), false).toString();
-    const fmt: 'hls' | 'mp4' = /\.m3u8(\?|$)/i.test(safe) ? 'hls' : 'mp4';
-    const check = await quickProbeStreamUrl(safe, hdrs, fmt, validateUrl, 2200);
-    if (!check.ok) throw new Error('cinezo_dead');
-    return { url: safe, format: fmt, headers: hdrs, provider: 'streamprovider-cinezo', directSegmentProxy: false };
-  };
-
-  return await cinezoProbe().catch(() => null);
+        ? [
+            `${base}/tv/${tmdbId}/${season}/${episode}`,
+            `${base}/api/streams?type=tv&tmdbId=${tmdbId}&season=${season}&episode=${episode}`,
+          ]
+        : [
+            `${base}/movie/${tmdbId}`,
+            `${base}/api/streams?type=movie&tmdbId=${tmdbId}`,
+          ],
+    providerName: 'stream-provider',
+    validateUrl,
+  });
 }
 
-// --- Server 3: DivineChile/vidsrc-scraper (vidsrc DOM chain + optional VIDSRC_SCRAPER_BASE_URL) ---
+// --- Server 3: optional external VIDSRC_SCRAPER_BASE_URL ---
 async function resolveServer3VidsrcScraper(params: {
   tmdbId: number;
   mediaType: 'movie' | 'tv';
@@ -1474,71 +1475,24 @@ async function resolveServer3VidsrcScraper(params: {
   const { tmdbId, mediaType, season, episode, validateUrl } = params;
 
   const base = getEnv('VIDSRC_SCRAPER_BASE_URL').replace(/\/+$/, '');
-  if (base) {
-    const ext = await resolveFromExternalServiceJson({
-      urls:
-        mediaType === 'tv'
-          ? [
-              `${base}/tv/${tmdbId}?s=${season}&e=${episode}`,
-              `${base}/vidsrc/${tmdbId}?s=${season}&e=${episode}`,
-              `${base}/api/scrape?tmdb=${tmdbId}&season=${season}&episode=${episode}`,
-            ]
-          : [
-              `${base}/movie/${tmdbId}`,
-              `${base}/vidsrc/${tmdbId}`,
-              `${base}/api/scrape?tmdb=${tmdbId}`,
-            ],
-      providerName: 'vidsrc-scraper',
-      validateUrl,
-    });
-    if (ext) return ext;
-  }
+  if (!base) return null;
 
-  const domains = ['https://vsembed.ru', 'https://vidsrc2.ru', 'https://vidsrc.ir', 'https://vidsrc.tw'];
-
-  const scrapeDomain = async (domain: string): Promise<ResolvedVumetoStream> => {
-    const embedUrl =
+  return resolveFromExternalServiceJson({
+    urls:
       mediaType === 'tv'
-        ? `${domain}/embed/tv?tmdb=${tmdbId}&season=${season}&episode=${episode}`
-        : `${domain}/embed/movie/${tmdbId}`;
-    const res = await fetch(embedUrl, {
-      headers: { 'User-Agent': BROWSER_UA, Accept: 'text/html,*/*', Referer: `${domain}/` },
-      signal: AbortSignal.timeout(2600),
-    });
-    if (!res.ok) throw new Error('vidsrc_http_fail');
-    const html = await res.text();
-    if (!html || /domain is for sale|sedo|hugedomains/i.test(html)) {
-      throw new Error('vidsrc_parked');
-    }
-
-    const rcpMatch =
-      html.match(/<iframe[^>]+src=["']([^"']*?(?:rcp|cloudnestra|player)[^"']*)["']/i) ||
-      html.match(/data-api=["']([^"']+)["']/i);
-    if (!rcpMatch?.[1]) throw new Error('vidsrc_no_rcp');
-
-    const nextUrl = new URL(rcpMatch[1], domain).toString();
-    validateUrl(nextUrl, false);
-    const stepRes = await fetch(nextUrl, {
-      headers: { 'User-Agent': BROWSER_UA, Referer: embedUrl },
-      signal: AbortSignal.timeout(2600),
-    });
-    if (!stepRes.ok) throw new Error('vidsrc_rcp_fail');
-    const stepBody = await stepRes.text();
-
-    const m3u8Match = stepBody.match(/https?:\/\/[^\s"'<>\\]+?\.m3u8(?:\?[^\s"'<>\\]+)?/i);
-    if (m3u8Match?.[0]) {
-      const candidate = m3u8Match[0].replace(/\{v\d+\}/g, 'cloudnestra.com');
-      const safe = validateUrl(candidate, false).toString();
-      const hdrs = { 'User-Agent': BROWSER_UA, Referer: nextUrl, Origin: new URL(nextUrl).origin };
-      const check = await quickProbeStreamUrl(safe, hdrs, 'hls', validateUrl, 2400);
-      if (check.ok) {
-        return { url: safe, format: 'hls', headers: hdrs, provider: 'vidsrc-scraper', directSegmentProxy: false };
-      }
-    }
-    throw new Error('vidsrc_turnstile_or_no_m3u8');
-  };
-
-  return await Promise.any(domains.map(scrapeDomain)).catch(() => null);
+        ? [
+            `${base}/tv/${tmdbId}?s=${season}&e=${episode}`,
+            `${base}/vidsrc/${tmdbId}?s=${season}&e=${episode}`,
+            `${base}/api/scrape?tmdb=${tmdbId}&season=${season}&episode=${episode}`,
+          ]
+        : [
+            `${base}/movie/${tmdbId}`,
+            `${base}/vidsrc/${tmdbId}`,
+            `${base}/api/scrape?tmdb=${tmdbId}`,
+          ],
+    providerName: 'vidsrc-scraper',
+    validateUrl,
+  });
 }
 
 export async function resolveLastResortEmbedFallback(params: {
@@ -1651,68 +1605,18 @@ export async function resolveVumetoStream(params: {
 
   let resolved: ResolvedVumetoStream | null = null;
 
-  // For Anime: check Vumeto's anime embed + aniembed/pp.animex.one (with 503 busy retry polling)
-  if (category === 'anime') {
-    const attempts: Array<{ idType: 'tmdb' | 'anilist'; idVal: number }> = [];
-    if (tmdbId) attempts.push({ idType: 'tmdb', idVal: tmdbId });
-    if (anilistId) attempts.push({ idType: 'anilist', idVal: anilistId });
-
-    for (const attempt of attempts) {
-      const formatStr = tmdbMediaType === 'movie' ? 'movie' : 'tv';
-      const embedPath = `/embed/anime/${attempt.idType}/${attempt.idVal}/${normEp}?season=${normSeason}&format=${formatStr}&dub=${normDub}`;
-      const embedUrl = `${VUMETO_BASE}${embedPath}`;
-      try {
-        const htmlRes = await fetch(embedUrl, {
-          headers: { 'User-Agent': BROWSER_UA, Accept: 'text/html,*/*' },
-          signal: AbortSignal.timeout(5500),
-        });
-        if (!htmlRes.ok) continue;
-        const html = await htmlRes.text();
-        const meta = parseMetaAttr(html, 'vumeto-session');
-        if (!meta.content) continue;
-
-        const resolveUrl = `${VUMETO_BASE}/_player/anime/resolve?idType=${attempt.idType}&id=${attempt.idVal}&episode=${normEp}&season=${normSeason}&format=${formatStr}&dub=${normDub}`;
-        let rRes = await fetch(resolveUrl, {
-          headers: buildVumetoApiHeaders(embedUrl, meta.content),
-          signal: AbortSignal.timeout(5500),
-        });
-        if (rRes.status === 503) {
-          await rRes.body?.cancel().catch(() => {});
-          await new Promise((r) => setTimeout(r, 850));
-          rRes = await fetch(resolveUrl, {
-            headers: buildVumetoApiHeaders(embedUrl, meta.content),
-            signal: AbortSignal.timeout(5500),
-          });
-        }
-        if (!rRes.ok) continue;
-        const json = (await rRes.json().catch(() => null)) as {
-          target?: { animeId?: string };
-          sources?: Array<{ url?: string; label?: string; type?: string }>;
-        } | null;
-        const sources = Array.isArray(json?.sources) ? json.sources : [];
-        const animeSlugHint = String(json?.target?.animeId || '').trim();
-
-        const matchingSource =
-          sources.find((s) => String(s.url || '').includes(`lang=${normDub}`)) ||
-          sources[0];
-        if ((matchingSource?.url && matchingSource.url.includes('aniembed.se')) || animeSlugHint) {
-          resolved = await resolveFromAniembed(
-            matchingSource?.url || `${ANIEMBED_BASE}/e/${attempt.idVal}/${normEp}?lang=${normDub}`,
-            normEp,
-            normDub,
-            validateUrl,
-            animeSlugHint
-          );
-          if (resolved) break;
-        }
-      } catch {
-        continue;
-      }
-    }
+  // For Anime: query aniembed.se + pp.animex.one directly when anilistId is present
+  if (category === 'anime' && anilistId) {
+    resolved = await resolveFromAniembed(
+      `${ANIEMBED_BASE}/e/${anilistId}/${normEp}?lang=${normDub}`,
+      normEp,
+      normDub,
+      validateUrl
+    );
   }
 
-  // Strict Waterfall:
-  // Server 1 (cinepro-org/core) -> Server 2 (byteful/StreamProvider) -> Server 3 (DivineChile/vidsrc-scraper) -> Server 4 (vumeto)
+  // Strict Waterfall for TMDB-backed media:
+  // Server 1 (cinepro-vidrock) -> optional env Server 2 -> optional env Server 3
   if (!resolved && tmdbId) {
     const mediaType: 'movie' | 'tv' = isMovie ? 'movie' : 'tv';
 
@@ -1739,16 +1643,6 @@ export async function resolveVumetoStream(params: {
 
     if (!resolved) {
       resolved = await resolveServer3VidsrcScraper({
-        tmdbId,
-        mediaType,
-        season: normSeason,
-        episode: normEp,
-        validateUrl,
-      });
-    }
-
-    if (!resolved) {
-      resolved = await resolveStandardVumeto({
         tmdbId,
         mediaType,
         season: normSeason,

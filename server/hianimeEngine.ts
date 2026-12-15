@@ -575,6 +575,82 @@ export async function fetchJikanMangaMetadata(query: string): Promise<{
   };
 }
 
+async function verifyHiAnimeHlsSegment(
+  playlistUrl: string,
+  playlistText: string,
+  hdrs: Record<string, string>,
+  validateUrl: SafeUrlValidator
+): Promise<boolean> {
+  try {
+    let targetPlaylistUrl = playlistUrl;
+    let lines = playlistText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+
+    if (lines.some((l) => l.startsWith('#EXT-X-STREAM-INF'))) {
+      const variantRef = lines.find((l) => !l.startsWith('#'));
+      if (!variantRef) return false;
+      const variantUrl = validateUrl(new URL(variantRef, targetPlaylistUrl).toString(), false).toString();
+      const varRes = await fetch(variantUrl, {
+        method: 'GET',
+        headers: hdrs,
+        signal: AbortSignal.timeout(4500),
+      });
+      if (!varRes.ok) {
+        await varRes.body?.cancel().catch(() => {});
+        return false;
+      }
+      const varTxt = await varRes.text().catch(() => '');
+      if (!varTxt.replace(/^\uFEFF/, '').trimStart().startsWith('#EXTM3U')) {
+        return false;
+      }
+      targetPlaylistUrl = variantUrl;
+      lines = varTxt.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    }
+
+    const firstSegRef = lines.find((l) => !l.startsWith('#'));
+    if (!firstSegRef) return false;
+    const firstSegUrl = validateUrl(new URL(firstSegRef, targetPlaylistUrl).toString(), false).toString();
+
+    let segRes = await fetch(firstSegUrl, {
+      method: 'GET',
+      headers: { ...hdrs, Range: 'bytes=0-2047' },
+      signal: AbortSignal.timeout(4500),
+    });
+    if (segRes.status === 403 || segRes.status === 416) {
+      await segRes.body?.cancel().catch(() => {});
+      segRes = await fetch(firstSegUrl, {
+        method: 'GET',
+        headers: hdrs,
+        signal: AbortSignal.timeout(4500),
+      });
+    }
+    if (!segRes.ok && segRes.status !== 206) {
+      await segRes.body?.cancel().catch(() => {});
+      return false;
+    }
+    const segCt = (segRes.headers.get('content-type') || '').toLowerCase();
+    if (segCt.includes('text/html') || segCt.includes('application/json')) {
+      await segRes.body?.cancel().catch(() => {});
+      return false;
+    }
+
+    const reader = segRes.body?.getReader();
+    if (!reader) return true;
+    let totalBytes = 0;
+    try {
+      while (totalBytes < 512) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) totalBytes += value.byteLength;
+      }
+    } finally {
+      await reader.cancel().catch(() => {});
+    }
+    return totalBytes >= 512;
+  } catch {
+    return false;
+  }
+}
+
 async function quickVerifyPlayableUrl(
   url: string,
   headers: Record<string, string>,
@@ -591,18 +667,31 @@ async function quickVerifyPlayableUrl(
     };
     if (!isHls) hdrs.Range = 'bytes=0-1';
 
-    const res = await fetch(safeUrl, {
+    let res = await fetch(safeUrl, {
       method: 'GET',
       headers: hdrs,
       signal: AbortSignal.timeout(4500),
     });
+    if (!isHls && (res.status === 403 || res.status === 416) && hdrs.Range) {
+      await res.body?.cancel().catch(() => {});
+      const noRangeHdrs = { ...hdrs };
+      delete noRangeHdrs.Range;
+      res = await fetch(safeUrl, {
+        method: 'GET',
+        headers: noRangeHdrs,
+        signal: AbortSignal.timeout(4500),
+      });
+    }
     if (!res.ok && res.status !== 206) {
       await res.body?.cancel().catch(() => {});
       return false;
     }
     if (isHls) {
       const txt = await res.text().catch(() => '');
-      return txt.trimStart().startsWith('#EXTM3U');
+      if (!txt.replace(/^\uFEFF/, '').trimStart().startsWith('#EXTM3U')) {
+        return false;
+      }
+      return await verifyHiAnimeHlsSegment(safeUrl, txt, hdrs, validateUrl);
     }
     await res.body?.cancel().catch(() => {});
     return true;
@@ -861,18 +950,10 @@ export async function resolveHiAnimeStream(params: {
   const ids = await resolveAnimeCrossIds({ anilistId, malId, tmdbId, title });
   const targetTitle = title.trim();
 
-  // 1. Try HiAnime-API / Zanix server cluster
-  let resolved = await resolveFromHiAnimeApiOrZanix({
-    title: targetTitle,
-    episode: normEp,
-    dub: normDub,
-    aniId: ids.anilistId,
-    malId: ids.malId,
-    validateUrl,
-  });
+  let resolved: HiAnimeStreamResult | null = null;
 
-  // 2. Fallback to AniEmbed/Animex secondary cluster (`zuna`, `yuki`, `sora`, `nero`) using AniList ID
-  if (!resolved && ids.anilistId) {
+  // 1. Primary fast path: AniEmbed/Animex (`yuki`, `zuna`, `sora`, `nero`) when AniList ID is known
+  if (ids.anilistId) {
     try {
       const embedUrl = `${ANIEMBED_BASE}/e/${ids.anilistId}/${normEp}?lang=${normDub}&autoplay=1`;
       const embedRes = await fetch(embedUrl, {
@@ -881,7 +962,7 @@ export async function resolveHiAnimeStream(params: {
           Referer: `${ANIEMBED_BASE}/`,
           Accept: 'text/html,application/xhtml+xml,*/*',
         },
-        signal: AbortSignal.timeout(6500),
+        signal: AbortSignal.timeout(6000),
       });
       if (embedRes.ok) {
         const html = await embedRes.text();
@@ -892,7 +973,7 @@ export async function resolveHiAnimeStream(params: {
 
         if (animeSlug) {
           const providers =
-            normDub === 'dub' ? ['yuki', 'sora', 'zuna', 'nero'] : ['zuna', 'yuki', 'sora', 'nero'];
+            normDub === 'dub' ? ['yuki', 'sora', 'zuna', 'nero'] : ['yuki', 'zuna', 'sora', 'nero'];
           for (const providerId of providers) {
             try {
               const srcUrl = `${ANIMEX_API_BASE}/rest/api/sources?id=${encodeURIComponent(
@@ -908,7 +989,7 @@ export async function resolveHiAnimeStream(params: {
                   Referer: `${ANIEMBED_BASE}/`,
                   Accept: 'application/json',
                 },
-                signal: AbortSignal.timeout(6000),
+                signal: AbortSignal.timeout(5500),
               });
               if (!apiRes.ok) continue;
 
@@ -987,6 +1068,18 @@ export async function resolveHiAnimeStream(params: {
         }
       }
     } catch {}
+  }
+
+  // 2. Fallback: HiAnime-API / Zanix server cluster
+  if (!resolved) {
+    resolved = await resolveFromHiAnimeApiOrZanix({
+      title: targetTitle,
+      episode: normEp,
+      dub: normDub,
+      aniId: ids.anilistId,
+      malId: ids.malId,
+      validateUrl,
+    });
   }
 
   if (resolved) {
