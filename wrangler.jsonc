@@ -1,7 +1,8 @@
 {
-  "name": "ait",
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "luffi",
   "compatibility_date": "2026-12-01",
-  "main": ".cloudflare/edge-worker.mjs",
+  "main": "dist/_worker.js",
   "assets": {
     "directory": "./dist",
     "binding": "ASSETS",

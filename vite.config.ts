@@ -20,8 +20,9 @@ export default defineConfig(() => {
           if (error) {
             return;
           }
-          const distDir = path.resolve(__dirname, 'dist');
-          const srcAssets = path.resolve(__dirname, 'src/assets');
+          const rootDir = import.meta.dirname || (typeof __dirname !== 'undefined' ? __dirname : process.cwd());
+          const distDir = path.resolve(rootDir, 'dist');
+          const srcAssets = path.resolve(rootDir, 'src/assets');
           const distAssets = path.resolve(distDir, 'src/assets');
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
             fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
@@ -64,6 +65,9 @@ export default defineConfig(() => {
               fs.copyFileSync(workerDist, path.resolve(workersDir, 'anime-m3u8-worker.js'));
               fs.copyFileSync(workerDist, path.resolve(workersDir, 'playback-worker.js'));
             }
+
+            fs.writeFileSync(path.resolve(rootDir, '.assetsignore'), '_worker.js\n_routes.json\n.assetsignore\n', 'utf8');
+            fs.writeFileSync(path.resolve(distDir, '.assetsignore'), '_worker.js\n_routes.json\n.assetsignore\n', 'utf8');
 
             fs.writeFileSync(
               path.resolve(distDir, '_routes.json'),
