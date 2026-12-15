@@ -456,8 +456,10 @@ export default function App({ onSignedOut }: { onSignedOut?: () => void } = {}) 
       setAuthError(formatAuthError(err));
     });
 
+    let prevAuthUid: string | null = null;
     const unsub = onAuthStateChanged(auth, (firebaseUser) => {
       if (firebaseUser && !isAllowedAuthSession(firebaseUser)) {
+        prevAuthUid = null;
         void signOut(auth);
         void logoutLicenseSession();
         setUser(null);
@@ -484,9 +486,12 @@ export default function App({ onSignedOut }: { onSignedOut?: () => void } = {}) 
       setUser(firebaseUser);
       setAuthReady(true);
       if (firebaseUser) {
+        prevAuthUid = firebaseUser.uid;
         setAuthError(null);
         void loadUserData(firebaseUser);
       } else {
+        const hadUser = Boolean(prevAuthUid);
+        prevAuthUid = null;
         setProfile(null);
         setLibraryEntries([]);
         setSearchHistory([]);
@@ -495,7 +500,9 @@ export default function App({ onSignedOut }: { onSignedOut?: () => void } = {}) 
         setUserEntitlement(null);
         setAudioQueue([]);
         setAudioIndex(0);
-        void fetch('/api/player/revoke', { method: 'POST', credentials: 'include' }).catch(() => {});
+        if (hadUser) {
+          void fetch('/api/player/revoke', { method: 'POST', credentials: 'include' }).catch(() => {});
+        }
       }
       void refreshPremiumState();
     });

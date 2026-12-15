@@ -832,15 +832,15 @@ export async function resolveVidrockStream(params: {
 
     const reqLang = String(language || '').toLowerCase().trim();
 
-    // Prioritize clean full-length MPEG-TS / multi-bitrate HLS CDNs; keep broken Astra last
+    // Prioritize CORS-open full-length CDNs (Lyra/Elara/Vega/Aether) for 1-request playback, then Atlas/Nova; keep broken Astra last
     const serverOrder = [
-      'Atlas',
       'Lyra',
       'Elara',
-      'Nova',
-      'Solara',
       'Vega',
       'Aether',
+      'Atlas',
+      'Nova',
+      'Solara',
       'Altair',
       'Cyra',
       'Seren',
@@ -985,17 +985,27 @@ export async function resolveVidrockStream(params: {
         : [];
     const remainingFull = fullCandidates.filter((c) => !matchingFull.includes(c));
 
+    const probeBatchBest = async (batch: (typeof candidates)[number][]) => {
+      const settled = await Promise.allSettled(batch.map(probeCandidate));
+      const winners = settled
+        .filter((r): r is PromiseFulfilledResult<Awaited<ReturnType<typeof probeCandidate>>> => r.status === 'fulfilled')
+        .map((r) => r.value);
+      if (winners.length === 0) return null;
+      winners.sort((a, b) => a.score - b.score);
+      return winners[0];
+    };
+
     let winner: any = null;
     if (matchingFull.length > 0) {
       for (let i = 0; i < matchingFull.length; i += 4) {
-        winner = await Promise.any(matchingFull.slice(i, i + 4).map(probeCandidate)).catch(() => null);
+        winner = await probeBatchBest(matchingFull.slice(i, i + 4));
         if (winner) break;
       }
     }
 
     if (!winner && remainingFull.length > 0) {
       for (let i = 0; i < remainingFull.length; i += 4) {
-        winner = await Promise.any(remainingFull.slice(i, i + 4).map(probeCandidate)).catch(() => null);
+        winner = await probeBatchBest(remainingFull.slice(i, i + 4));
         if (winner) break;
       }
     }

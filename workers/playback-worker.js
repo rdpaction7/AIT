@@ -607,13 +607,13 @@ async function resolveVidrockStream(params) {
     }
     const reqLang = String(language || "").toLowerCase().trim();
     const serverOrder = [
-      "Atlas",
       "Lyra",
       "Elara",
-      "Nova",
-      "Solara",
       "Vega",
       "Aether",
+      "Atlas",
+      "Nova",
+      "Solara",
       "Altair",
       "Cyra",
       "Seren",
@@ -702,16 +702,23 @@ async function resolveVidrockStream(params) {
     const previewCandidates = candidates.filter((c) => c.isPreview);
     const matchingFull = reqLang && reqLang !== "default" && reqLang !== "auto" ? fullCandidates.filter((c) => c.score < 100) : [];
     const remainingFull = fullCandidates.filter((c) => !matchingFull.includes(c));
+    const probeBatchBest = async (batch) => {
+      const settled = await Promise.allSettled(batch.map(probeCandidate));
+      const winners = settled.filter((r) => r.status === "fulfilled").map((r) => r.value);
+      if (winners.length === 0) return null;
+      winners.sort((a, b) => a.score - b.score);
+      return winners[0];
+    };
     let winner = null;
     if (matchingFull.length > 0) {
       for (let i = 0; i < matchingFull.length; i += 4) {
-        winner = await Promise.any(matchingFull.slice(i, i + 4).map(probeCandidate)).catch(() => null);
+        winner = await probeBatchBest(matchingFull.slice(i, i + 4));
         if (winner) break;
       }
     }
     if (!winner && remainingFull.length > 0) {
       for (let i = 0; i < remainingFull.length; i += 4) {
-        winner = await Promise.any(remainingFull.slice(i, i + 4).map(probeCandidate)).catch(() => null);
+        winner = await probeBatchBest(remainingFull.slice(i, i + 4));
         if (winner) break;
       }
     }
@@ -3389,7 +3396,7 @@ function convertSrtToVtt(srtText) {
 
 ${converted}`;
 }
-async function rewriteHlsPlaylist(env, playlistText, baseUrl, sid, ua = "", upstreamHeaders = {}) {
+async function rewriteHlsPlaylist(env, playlistText, baseUrl, sid, ua = "", upstreamHeaders = {}, originPrefix = "") {
   const lines = playlistText.split(/\r?\n/);
   const uaHash = await computeUaHash(ua);
   const now = Date.now();
@@ -3425,7 +3432,7 @@ async function rewriteHlsPlaylist(env, playlistText, baseUrl, sid, ua = "", upst
               headers: upstreamHeaders,
               seqIndex: currentIdx
             });
-            replacement = `URI="/api/stream/hls-seg?t=${encodeURIComponent(segToken)}"`;
+            replacement = `URI="${originPrefix}/api/stream/hls-seg?t=${encodeURIComponent(segToken)}"`;
           } catch {
             replacement = 'URI=""';
           }
@@ -3445,13 +3452,208 @@ async function rewriteHlsPlaylist(env, playlistText, baseUrl, sid, ua = "", upst
           headers: upstreamHeaders,
           seqIndex: currentIdx
         });
-        return `/api/stream/hls-seg?t=${encodeURIComponent(segToken)}`;
+        return `${originPrefix}/api/stream/hls-seg?t=${encodeURIComponent(segToken)}`;
       } catch {
         return line;
       }
     })
   );
   return outLines.join("\n");
+}
+function rewriteDirectBrowserPlaylist(playlistText, baseUrl) {
+  return playlistText.split(/\r?\n/).map((line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return line;
+    if (trimmed.startsWith("#")) {
+      return line.replace(/URI="([^"]+)"/g, (_match, uriVal) => {
+        try {
+          const abs = new URL(uriVal, baseUrl).toString();
+          validatePublicUrl2(abs, false);
+          return `URI="${abs}"`;
+        } catch {
+          return 'URI=""';
+        }
+      });
+    }
+    try {
+      const abs = new URL(trimmed, baseUrl).toString();
+      validatePublicUrl2(abs, false);
+      return abs;
+    } catch {
+      return line;
+    }
+  }).join("\n");
+}
+async function checkDirectBrowserCors(url, reqOrigin, rangeBytes = false) {
+  try {
+    const safe = validatePublicUrl2(url, false).toString();
+    const hdrs = {
+      "User-Agent": BROWSER_UA4,
+      Accept: "*/*",
+      Origin: reqOrigin,
+      Referer: `${reqOrigin}/`
+    };
+    if (rangeBytes) hdrs.Range = "bytes=0-1";
+    const res = await fetch(safe, {
+      method: "GET",
+      headers: hdrs,
+      signal: AbortSignal.timeout(2500)
+    });
+    const acao = (res.headers.get("access-control-allow-origin") || "").trim();
+    const corsOk = acao === "*" || acao === reqOrigin;
+    if (!res.ok && res.status !== 206 || !corsOk) {
+      await res.body?.cancel().catch(() => {
+      });
+      return { ok: false, finalUrl: res.url || safe };
+    }
+    if (rangeBytes) {
+      await res.body?.cancel().catch(() => {
+      });
+      return { ok: true, finalUrl: res.url || safe };
+    }
+    const text = await res.text().catch(() => "");
+    return { ok: true, responseText: text, finalUrl: res.url || safe };
+  } catch {
+    return { ok: false, finalUrl: url };
+  }
+}
+async function prepareInlineHlsAndSubtitles(request, env, reqOrigin, params) {
+  const { sid, targetUrl, headers, subtitleUrl = "", format, skipPlaylist = false } = params;
+  const ua = request.headers.get("user-agent") || "";
+  const subTask = (async () => {
+    if (!subtitleUrl) return void 0;
+    try {
+      const { response: subRes, finalUrl } = await safeFetchWithRedirects2(subtitleUrl, {
+        method: "GET",
+        headers: {
+          "User-Agent": BROWSER_UA4,
+          ...headers.Referer ? { Referer: headers.Referer } : {}
+        },
+        signal: AbortSignal.timeout(2500)
+      });
+      if (!subRes.ok) {
+        await subRes.body?.cancel().catch(() => {
+        });
+        return void 0;
+      }
+      const text = await subRes.text();
+      if (!text || text.length > 512 * 1024) return void 0;
+      return finalUrl.toLowerCase().includes(".srt") || !text.trimStart().startsWith("WEBVTT") ? convertSrtToVtt(text) : text;
+    } catch {
+      return void 0;
+    }
+  })();
+  const hlsTask = (async () => {
+    if (format !== "hls" || skipPlaylist) {
+      return { directBrowser: false };
+    }
+    try {
+      validatePublicUrl2(targetUrl, false);
+      const { response: upstream, finalUrl } = await safeFetchWithRedirects2(targetUrl, {
+        method: "GET",
+        headers: buildUpstreamHeaders(targetUrl, void 0, { customHeaders: headers }),
+        signal: AbortSignal.timeout(5e3)
+      });
+      if (!upstream.ok) {
+        await upstream.body?.cancel().catch(() => {
+        });
+        return { directBrowser: false };
+      }
+      const text = await upstream.text();
+      if (!isPlaylistBody(text) || text.length > 2 * 1024 * 1024) {
+        return { directBrowser: false };
+      }
+      const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+      const isMaster = lines.some((l) => l.startsWith("#EXT-X-STREAM-INF"));
+      const nonCommentLines = lines.filter((l) => !l.startsWith("#"));
+      let directBrowser = false;
+      let singleVariantText = "";
+      let singleVariantUrl = "";
+      if (isMaster && nonCommentLines.length > 0) {
+        const firstVariantUrl = validatePublicUrl2(
+          new URL(nonCommentLines[0], finalUrl).toString(),
+          false
+        ).toString();
+        const varCors = await checkDirectBrowserCors(firstVariantUrl, reqOrigin, false);
+        if (varCors.ok && varCors.responseText && isPlaylistBody(varCors.responseText)) {
+          const vLines = varCors.responseText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+          const firstSegRef = vLines.find((l) => !l.startsWith("#"));
+          if (firstSegRef) {
+            const firstSegUrl = validatePublicUrl2(
+              new URL(firstSegRef, varCors.finalUrl).toString(),
+              false
+            ).toString();
+            const segCors = await checkDirectBrowserCors(firstSegUrl, reqOrigin, true);
+            directBrowser = segCors.ok;
+          }
+          if (nonCommentLines.length === 1) {
+            singleVariantText = varCors.responseText;
+            singleVariantUrl = varCors.finalUrl;
+          }
+        }
+      } else if (nonCommentLines.length > 0) {
+        const firstSegUrl = validatePublicUrl2(
+          new URL(nonCommentLines[0], finalUrl).toString(),
+          false
+        ).toString();
+        const segCors = await checkDirectBrowserCors(firstSegUrl, reqOrigin, true);
+        directBrowser = segCors.ok;
+      }
+      if (directBrowser) {
+        const chosenText2 = singleVariantText || text;
+        const chosenBase2 = singleVariantUrl || finalUrl;
+        return {
+          inlinePlaylist: rewriteDirectBrowserPlaylist(chosenText2, chosenBase2),
+          directBrowser: true
+        };
+      }
+      if (isMaster && nonCommentLines.length === 1 && !singleVariantText) {
+        try {
+          const vUrl = validatePublicUrl2(new URL(nonCommentLines[0], finalUrl).toString(), false).toString();
+          const { response: vRes, finalUrl: vFinal } = await safeFetchWithRedirects2(vUrl, {
+            method: "GET",
+            headers: buildUpstreamHeaders(vUrl, void 0, { customHeaders: headers }),
+            signal: AbortSignal.timeout(4e3)
+          });
+          if (vRes.ok) {
+            const vTxt = await vRes.text();
+            if (isPlaylistBody(vTxt) && vTxt.length <= 2 * 1024 * 1024) {
+              singleVariantText = vTxt;
+              singleVariantUrl = vFinal;
+            }
+          } else {
+            await vRes.body?.cancel().catch(() => {
+            });
+          }
+        } catch {
+        }
+      }
+      const chosenText = singleVariantText || text;
+      const chosenBase = singleVariantUrl || finalUrl;
+      const rewritten = await rewriteHlsPlaylist(
+        env,
+        chosenText,
+        chosenBase,
+        sid,
+        ua,
+        headers,
+        reqOrigin
+      );
+      return {
+        inlinePlaylist: rewritten,
+        directBrowser: false
+      };
+    } catch {
+      return { directBrowser: false };
+    }
+  })();
+  const [inlineSubtitleVtt, hlsResult] = await Promise.all([subTask, hlsTask]);
+  return {
+    inlinePlaylist: hlsResult.inlinePlaylist,
+    inlineSubtitleVtt,
+    directBrowser: hlsResult.directBrowser,
+    disableSessionHeartbeat: hlsResult.directBrowser
+  };
 }
 async function mintSessionAndCookie(request, env, params) {
   const sid = randomBase64Url(18);
@@ -4128,18 +4330,29 @@ async function handleApiRequestInner(context) {
           url: targetUrl,
           ...hdrs.Referer ? { referer: hdrs.Referer } : {}
         }).toString()}` : `/api/stream/play?sid=${encodeURIComponent(sid2)}&lt=${encodeURIComponent(leaseToken2)}`;
+        const inlineSealed = await prepareInlineHlsAndSubtitles(request, env, reqUrl.origin, {
+          sid: sid2,
+          targetUrl,
+          headers: hdrs,
+          subtitleUrl: sealed?.subtitleUrl || "",
+          format,
+          skipPlaylist: useWorkerProxyForSealed
+        });
         return jsonResponse(
           {
             status: "ready",
             sessionId: sid2,
             streamUrl: sealedStreamUrl,
-            ...sealed?.subtitleUrl ? {
+            ...inlineSealed.inlinePlaylist ? { inlinePlaylist: inlineSealed.inlinePlaylist } : {},
+            ...inlineSealed.inlineSubtitleVtt ? { inlineSubtitleVtt: inlineSealed.inlineSubtitleVtt } : sealed?.subtitleUrl ? {
               subtitleUrl: `/api/stream/sub?sid=${encodeURIComponent(sid2)}&lt=${encodeURIComponent(leaseToken2)}`
             } : {},
+            directBrowser: inlineSealed.directBrowser,
+            disableSessionHeartbeat: inlineSealed.disableSessionHeartbeat,
             format,
             seekSupported: format !== "hls" && format !== "pdf",
             rangeSupported: format !== "hls" && format !== "pdf",
-            hasSubtitle: Boolean(sealed?.subtitleUrl),
+            hasSubtitle: Boolean(inlineSealed.inlineSubtitleVtt || sealed?.subtitleUrl),
             pauseTimeoutSeconds: Math.floor(PAUSE_EXPIRY_MS / 1e3)
           },
           200,
@@ -4250,20 +4463,31 @@ async function handleApiRequestInner(context) {
       if (refHeader) qs.set("referer", refHeader);
       finalStreamUrl = cfWorkerBase ? `${cfWorkerBase}/proxy_m3u8?${qs.toString()}` : `/api/proxy_m3u8?${qs.toString()}`;
     }
+    const inlineResolved = await prepareInlineHlsAndSubtitles(request, env, reqUrl.origin, {
+      sid,
+      targetUrl: resolved.url,
+      headers: resolved.headers,
+      subtitleUrl: effectiveSubtitleUrl,
+      format: resolved.format,
+      skipPlaylist: useDirectSegmentProxy
+    });
     const responseFormat = category === "music" ? "audio" : resolved.format;
     return jsonResponse(
       {
         status: "ready",
         sessionId: sid,
         streamUrl: finalStreamUrl,
-        ...effectiveSubtitleUrl ? {
+        ...inlineResolved.inlinePlaylist ? { inlinePlaylist: inlineResolved.inlinePlaylist } : {},
+        ...inlineResolved.inlineSubtitleVtt ? { inlineSubtitleVtt: inlineResolved.inlineSubtitleVtt } : effectiveSubtitleUrl ? {
           subtitleUrl: `/api/stream/sub?sid=${encodeURIComponent(sid)}&lt=${encodeURIComponent(leaseToken)}`
         } : {},
+        directBrowser: inlineResolved.directBrowser,
+        disableSessionHeartbeat: inlineResolved.disableSessionHeartbeat,
         format: responseFormat,
         durationSeconds: resolved.durationSeconds ?? null,
         seekSupported: resolved.format !== "hls" && resolved.format !== "pdf",
         rangeSupported: resolved.format !== "hls" && resolved.format !== "pdf",
-        hasSubtitle: Boolean(effectiveSubtitleUrl),
+        hasSubtitle: Boolean(inlineResolved.inlineSubtitleVtt || effectiveSubtitleUrl),
         pauseTimeoutSeconds: Math.floor(PAUSE_EXPIRY_MS / 1e3),
         language: resolved.language || body.language || (category === "anime" ? dub === "dub" ? "English (Dub)" : "Japanese (Sub)" : "English"),
         availableLanguages: resolved.availableLanguages || (category === "anime" ? ["Japanese (Sub)", "English (Dub)"] : ["English"])

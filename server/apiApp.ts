@@ -786,7 +786,8 @@ function rewriteHlsPlaylist(
   sid: string,
   ua = '',
   upstreamHeaders: Record<string, string> = {},
-  degradeQuality?: '1080p' | '720p' | '480p'
+  degradeQuality?: '1080p' | '720p' | '480p',
+  originPrefix = ''
 ): string {
   const lines = playlistText.split(/\r?\n/);
   const uaHash = computeUaHash(ua);
@@ -900,7 +901,7 @@ function rewriteHlsPlaylist(
               degradeQuality,
               seqIndex: segIndex,
             });
-            return `URI="/api/stream/hls-seg?t=${encodeURIComponent(segToken)}"`;
+            return `URI="${originPrefix}/api/stream/hls-seg?t=${encodeURIComponent(segToken)}"`;
           } catch {
             return `URI=""`;
           }
@@ -921,7 +922,7 @@ function rewriteHlsPlaylist(
           degradeQuality,
           seqIndex: currentIdx,
         });
-        return `/api/stream/hls-seg?t=${encodeURIComponent(segToken)}`;
+        return `${originPrefix}/api/stream/hls-seg?t=${encodeURIComponent(segToken)}`;
       } catch {
         return line;
       }
@@ -937,6 +938,237 @@ function rewriteHlsPlaylist(
   }
 
   return rewritten;
+}
+
+function rewriteDirectBrowserPlaylist(playlistText: string, baseUrl: string): string {
+  return playlistText
+    .split(/\r?\n/)
+    .map((line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return line;
+      if (trimmed.startsWith('#')) {
+        return line.replace(/URI="([^"]+)"/g, (_match, uriVal: string) => {
+          try {
+            const abs = new URL(uriVal, baseUrl).toString();
+            validatePublicUrl(abs, false);
+            return `URI="${abs}"`;
+          } catch {
+            return 'URI=""';
+          }
+        });
+      }
+      try {
+        const abs = new URL(trimmed, baseUrl).toString();
+        validatePublicUrl(abs, false);
+        return abs;
+      } catch {
+        return line;
+      }
+    })
+    .join('\n');
+}
+
+async function checkDirectBrowserCorsNode(
+  url: string,
+  reqOrigin: string,
+  rangeBytes = false
+): Promise<{ ok: boolean; responseText?: string; finalUrl: string }> {
+  try {
+    const safe = validatePublicUrl(url, false).toString();
+    const hdrs: Record<string, string> = {
+      'User-Agent': BROWSER_UA,
+      Accept: '*/*',
+      Origin: reqOrigin,
+      Referer: `${reqOrigin}/`,
+    };
+    if (rangeBytes) hdrs.Range = 'bytes=0-1';
+    const res = await fetch(safe, {
+      method: 'GET',
+      headers: hdrs,
+      signal: AbortSignal.timeout(2500),
+    });
+    const acao = (res.headers.get('access-control-allow-origin') || '').trim();
+    const corsOk = acao === '*' || acao === reqOrigin;
+    if ((!res.ok && res.status !== 206) || !corsOk) {
+      await res.body?.cancel().catch(() => {});
+      return { ok: false, finalUrl: res.url || safe };
+    }
+    if (rangeBytes) {
+      await res.body?.cancel().catch(() => {});
+      return { ok: true, finalUrl: res.url || safe };
+    }
+    const text = await res.text().catch(() => '');
+    return { ok: true, responseText: text, finalUrl: res.url || safe };
+  } catch {
+    return { ok: false, finalUrl: url };
+  }
+}
+
+async function prepareInlineHlsAndSubtitlesNode(
+  req: express.Request,
+  params: {
+    sid: string;
+    targetUrl: string;
+    headers: Record<string, string>;
+    subtitleUrl?: string;
+    format: string;
+    skipPlaylist?: boolean;
+  }
+): Promise<{
+  inlinePlaylist?: string;
+  inlineSubtitleVtt?: string;
+  directBrowser: boolean;
+  disableSessionHeartbeat: boolean;
+}> {
+  const { sid, targetUrl, headers, subtitleUrl = '', format, skipPlaylist = false } = params;
+  const ua = typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : '';
+  const proto = req.protocol || 'http';
+  const host = req.get('host') || 'localhost:3000';
+  const reqOrigin = `${proto}://${host}`;
+
+  const subTask = (async (): Promise<string | undefined> => {
+    if (!subtitleUrl) return undefined;
+    try {
+      const { response: subRes, finalUrl } = await safeFetchWithRedirects(subtitleUrl, {
+        method: 'GET',
+        headers: {
+          'User-Agent': BROWSER_UA,
+          ...(headers.Referer ? { Referer: headers.Referer } : {}),
+        },
+        signal: AbortSignal.timeout(2500),
+      });
+      if (!subRes.ok) {
+        await subRes.body?.cancel().catch(() => {});
+        return undefined;
+      }
+      const text = await subRes.text();
+      if (!text || text.length > 512 * 1024) return undefined;
+      return finalUrl.toLowerCase().includes('.srt') || !text.trimStart().startsWith('WEBVTT')
+        ? convertSrtToVtt(text)
+        : text;
+    } catch {
+      return undefined;
+    }
+  })();
+
+  const hlsTask = (async (): Promise<{
+    inlinePlaylist?: string;
+    directBrowser: boolean;
+  }> => {
+    if (format !== 'hls' || skipPlaylist) {
+      return { directBrowser: false };
+    }
+    try {
+      validatePublicUrl(targetUrl, false);
+      const { response: upstream, finalUrl } = await safeFetchWithRedirects(targetUrl, {
+        method: 'GET',
+        headers: buildUpstreamHeaders(targetUrl, undefined, { customHeaders: headers }),
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!upstream.ok) {
+        await upstream.body?.cancel().catch(() => {});
+        return { directBrowser: false };
+      }
+      const text = await upstream.text();
+      if (!isPlaylistBody(text) || text.length > 2 * 1024 * 1024) {
+        return { directBrowser: false };
+      }
+
+      const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+      const isMaster = lines.some((l) => l.startsWith('#EXT-X-STREAM-INF'));
+      const nonCommentLines = lines.filter((l) => !l.startsWith('#'));
+
+      let directBrowser = false;
+      let singleVariantText = '';
+      let singleVariantUrl = '';
+
+      if (isMaster && nonCommentLines.length > 0) {
+        const firstVariantUrl = validatePublicUrl(
+          new URL(nonCommentLines[0], finalUrl).toString(),
+          false
+        ).toString();
+        const varCors = await checkDirectBrowserCorsNode(firstVariantUrl, reqOrigin, false);
+        if (varCors.ok && varCors.responseText && isPlaylistBody(varCors.responseText)) {
+          const vLines = varCors.responseText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+          const firstSegRef = vLines.find((l) => !l.startsWith('#'));
+          if (firstSegRef) {
+            const firstSegUrl = validatePublicUrl(
+              new URL(firstSegRef, varCors.finalUrl).toString(),
+              false
+            ).toString();
+            const segCors = await checkDirectBrowserCorsNode(firstSegUrl, reqOrigin, true);
+            directBrowser = segCors.ok;
+          }
+          if (nonCommentLines.length === 1) {
+            singleVariantText = varCors.responseText;
+            singleVariantUrl = varCors.finalUrl;
+          }
+        }
+      } else if (nonCommentLines.length > 0) {
+        const firstSegUrl = validatePublicUrl(
+          new URL(nonCommentLines[0], finalUrl).toString(),
+          false
+        ).toString();
+        const segCors = await checkDirectBrowserCorsNode(firstSegUrl, reqOrigin, true);
+        directBrowser = segCors.ok;
+      }
+
+      if (directBrowser) {
+        const chosenText = singleVariantText || text;
+        const chosenBase = singleVariantUrl || finalUrl;
+        return {
+          inlinePlaylist: rewriteDirectBrowserPlaylist(chosenText, chosenBase),
+          directBrowser: true,
+        };
+      }
+
+      if (isMaster && nonCommentLines.length === 1 && !singleVariantText) {
+        try {
+          const vUrl = validatePublicUrl(new URL(nonCommentLines[0], finalUrl).toString(), false).toString();
+          const { response: vRes, finalUrl: vFinal } = await safeFetchWithRedirects(vUrl, {
+            method: 'GET',
+            headers: buildUpstreamHeaders(vUrl, undefined, { customHeaders: headers }),
+            signal: AbortSignal.timeout(4000),
+          });
+          if (vRes.ok) {
+            const vTxt = await vRes.text();
+            if (isPlaylistBody(vTxt) && vTxt.length <= 2 * 1024 * 1024) {
+              singleVariantText = vTxt;
+              singleVariantUrl = vFinal;
+            }
+          } else {
+            await vRes.body?.cancel().catch(() => {});
+          }
+        } catch {}
+      }
+
+      const chosenText = singleVariantText || text;
+      const chosenBase = singleVariantUrl || finalUrl;
+      const rewritten = rewriteHlsPlaylist(
+        chosenText,
+        chosenBase,
+        sid,
+        ua,
+        headers,
+        undefined,
+        reqOrigin
+      );
+      return {
+        inlinePlaylist: rewritten,
+        directBrowser: false,
+      };
+    } catch {
+      return { directBrowser: false };
+    }
+  })();
+
+  const [inlineSubtitleVtt, hlsResult] = await Promise.all([subTask, hlsTask]);
+  return {
+    inlinePlaylist: hlsResult.inlinePlaylist,
+    inlineSubtitleVtt,
+    directBrowser: hlsResult.directBrowser,
+    disableSessionHeartbeat: hlsResult.directBrowser,
+  };
 }
 
 function buildProxyM3u8Link(proxyPath: string, targetUrl: string, referer: string): string {
@@ -2260,19 +2492,32 @@ export function createApiApp(): express.Application {
               ...(hdrs.Referer ? { referer: hdrs.Referer } : {}),
             }).toString()}`
           : `/api/stream/play?sid=${encodeURIComponent(sid)}&lt=${encodeURIComponent(leaseToken)}`;
+        const inlineSealed = await prepareInlineHlsAndSubtitlesNode(req, {
+          sid,
+          targetUrl,
+          headers: hdrs,
+          subtitleUrl: sealed?.subtitleUrl || '',
+          format,
+          skipPlaylist: useWorkerProxyForSealed,
+        });
         res.json({
           status: 'ready',
           sessionId: sid,
           streamUrl: sealedStreamUrl,
-          ...(sealed?.subtitleUrl
+          ...(inlineSealed.inlinePlaylist ? { inlinePlaylist: inlineSealed.inlinePlaylist } : {}),
+          ...(inlineSealed.inlineSubtitleVtt
+            ? { inlineSubtitleVtt: inlineSealed.inlineSubtitleVtt }
+            : sealed?.subtitleUrl
             ? {
                 subtitleUrl: `/api/stream/sub?sid=${encodeURIComponent(sid)}&lt=${encodeURIComponent(leaseToken)}`,
               }
             : {}),
+          directBrowser: inlineSealed.directBrowser,
+          disableSessionHeartbeat: inlineSealed.disableSessionHeartbeat,
           format,
           seekSupported: format !== 'hls' && format !== 'pdf',
           rangeSupported: format !== 'hls' && format !== 'pdf',
-          hasSubtitle: Boolean(sealed?.subtitleUrl),
+          hasSubtitle: Boolean(inlineSealed.inlineSubtitleVtt || sealed?.subtitleUrl),
           pauseTimeoutSeconds: Math.floor(PAUSE_EXPIRY_MS / 1000),
         });
         return;
@@ -2417,22 +2662,36 @@ export function createApiApp(): express.Application {
         : `/api/proxy_m3u8?${qs.toString()}`;
     }
 
+    const inlineResolved = await prepareInlineHlsAndSubtitlesNode(req, {
+      sid,
+      targetUrl: resolved.url,
+      headers: resolved.headers,
+      subtitleUrl: effectiveSubtitleUrl,
+      format: resolved.format,
+      skipPlaylist: useDirectSegmentProxy,
+    });
+
     const responseFormat = category === 'music' ? 'audio' : resolved.format;
 
     res.json({
       status: 'ready',
       sessionId: sid,
       streamUrl: finalStreamUrl,
-      ...(effectiveSubtitleUrl
+      ...(inlineResolved.inlinePlaylist ? { inlinePlaylist: inlineResolved.inlinePlaylist } : {}),
+      ...(inlineResolved.inlineSubtitleVtt
+        ? { inlineSubtitleVtt: inlineResolved.inlineSubtitleVtt }
+        : effectiveSubtitleUrl
         ? {
             subtitleUrl: `/api/stream/sub?sid=${encodeURIComponent(sid)}&lt=${encodeURIComponent(leaseToken)}`,
           }
         : {}),
+      directBrowser: inlineResolved.directBrowser,
+      disableSessionHeartbeat: inlineResolved.disableSessionHeartbeat,
       format: responseFormat,
       durationSeconds: resolved.durationSeconds ?? null,
       seekSupported: resolved.format !== 'hls' && resolved.format !== 'pdf',
       rangeSupported: resolved.format !== 'hls' && resolved.format !== 'pdf',
-      hasSubtitle: Boolean(effectiveSubtitleUrl),
+      hasSubtitle: Boolean(inlineResolved.inlineSubtitleVtt || effectiveSubtitleUrl),
       pauseTimeoutSeconds: Math.floor(PAUSE_EXPIRY_MS / 1000),
       language:
         resolved.language ||

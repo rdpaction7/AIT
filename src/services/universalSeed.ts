@@ -89,7 +89,7 @@ function mapRawEntriesToMediaItems(raw: RawCatalogEntry[]): MediaItem[] {
 export async function fetchCatalogStatsAsync(force = false): Promise<CatalogStatsSnapshot | null> {
   if (!force && statsInFlight) return statsInFlight;
   const run = (async () => {
-    const endpoints = ['/api/catalog/stats', '/data/catalog-stats.json'];
+    const endpoints = ['/data/catalog-stats.json', '/api/catalog/stats'];
     for (const ep of endpoints) {
       try {
         const res = await fetch(ep, { cache: 'no-store' });

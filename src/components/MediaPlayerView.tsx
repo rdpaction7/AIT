@@ -165,6 +165,7 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
   const pausedAtRef = useRef<number | null>(null);
   const pauseTimeoutMsRef = useRef<number>(DEFAULT_PAUSE_TIMEOUT_MS);
   const sessionExpiredRef = useRef<boolean>(false);
+  const disableSessionHeartbeatRef = useRef<boolean>(false);
   const heartbeatIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const pauseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -201,6 +202,7 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
     if (sessionIdRef.current === sidToRevoke) {
       sessionIdRef.current = '';
     }
+    if (disableSessionHeartbeatRef.current) return;
     const targetRevokeUrl = activePlaybackBaseRef.current
       ? `${activePlaybackBaseRef.current}/api/player/revoke`
       : '/api/player/revoke';
@@ -435,21 +437,63 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
   const isJellyfin = Boolean(item.isJellyfin && item.jellyfinStreamUrl);
 
   const [streamOffsetSeconds, setStreamOffsetSeconds] = useState(0);
+  const [inlinePlaylistBlobUrl, setInlinePlaylistBlobUrl] = useState('');
+  const [inlineSubtitleBlobUrl, setInlineSubtitleBlobUrl] = useState('');
+
+  useEffect(() => {
+    if (!probe || probe.status !== 'ready' || !probe.inlinePlaylist || !Hls.isSupported()) {
+      setInlinePlaylistBlobUrl('');
+      return;
+    }
+    const blob = new Blob([probe.inlinePlaylist], { type: 'application/vnd.apple.mpegurl' });
+    const objUrl = URL.createObjectURL(blob);
+    setInlinePlaylistBlobUrl(objUrl);
+    return () => {
+      URL.revokeObjectURL(objUrl);
+    };
+  }, [probe]);
+
+  useEffect(() => {
+    if (!probe || probe.status !== 'ready' || !probe.inlineSubtitleVtt) {
+      setInlineSubtitleBlobUrl('');
+      return;
+    }
+    const blob = new Blob([probe.inlineSubtitleVtt], { type: 'text/vtt;charset=utf-8' });
+    const objUrl = URL.createObjectURL(blob);
+    setInlineSubtitleBlobUrl(objUrl);
+    return () => {
+      URL.revokeObjectURL(objUrl);
+    };
+  }, [probe]);
 
   const streamPlayUrl = useMemo(() => {
     if (isJellyfin) return item.jellyfinStreamUrl || '';
     if (!probe || probe.status !== 'ready') return '';
+    if (probe.inlinePlaylist && Hls.isSupported()) {
+      return inlinePlaylistBlobUrl;
+    }
     return probe.streamUrl || '';
-  }, [isJellyfin, item.jellyfinStreamUrl, probe]);
+  }, [isJellyfin, item.jellyfinStreamUrl, probe, inlinePlaylistBlobUrl]);
 
   const subtitleProxyUrl = useMemo(() => {
     if (!effectiveHasSubtitle || !probe || probe.status !== 'ready') return '';
+    if (probe.inlineSubtitleVtt) {
+      return inlineSubtitleBlobUrl;
+    }
     return probe.subtitleUrl || '';
-  }, [effectiveHasSubtitle, probe]);
+  }, [effectiveHasSubtitle, probe, inlineSubtitleBlobUrl]);
 
-  // Active-only 25s Heartbeat + 30-Minute Pause Expiry Enforcement
+  // Low-frequency heartbeat only for server-proxied segments; skipped for direct-browser 1-request streams
   useEffect(() => {
-    if (isJellyfin || isPdf || isMusic || probe?.format === 'embed') return;
+    if (
+      isJellyfin ||
+      isPdf ||
+      isMusic ||
+      probe?.format === 'embed' ||
+      probe?.disableSessionHeartbeat
+    ) {
+      return;
+    }
 
     if (isPlaying && sessionIdRef.current && !sessionExpiredRef.current) {
       if (
@@ -501,10 +545,9 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
         } catch {}
       };
 
-      void sendHeartbeat();
       heartbeatIntervalRef.current = setInterval(() => {
         void sendHeartbeat();
-      }, 25000);
+      }, 15 * 60 * 1000);
     } else {
       if (heartbeatIntervalRef.current) {
         clearInterval(heartbeatIntervalRef.current);
@@ -549,6 +592,7 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
     if (sessionIdRef.current) {
       revokePlayerSession(sessionIdRef.current, false);
     }
+    disableSessionHeartbeatRef.current = false;
     if (hlsRef.current) {
       hlsRef.current.destroy();
       hlsRef.current = null;
@@ -745,6 +789,7 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
       }
 
       sessionIdRef.current = data.sessionId || '';
+      disableSessionHeartbeatRef.current = Boolean(data.disableSessionHeartbeat);
       activePlaybackBaseRef.current = usedWorkerBase;
       if (usedWorkerBase) {
         if (data.streamUrl && data.streamUrl.startsWith('/')) {

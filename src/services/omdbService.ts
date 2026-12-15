@@ -94,6 +94,8 @@ export async function lookupTmdbAutoMagicAdmin(
   return data;
 }
 
+const seasonEpisodesCache = new Map<string, Promise<import('../types').SeasonEpisodesResponse>>();
+
 export async function fetchSeasonEpisodesPublic(params: {
   tmdbId?: number | null;
   category: string;
@@ -115,14 +117,30 @@ export async function fetchSeasonEpisodesPublic(params: {
   if (params.malId) qs.set('malId', String(params.malId));
   if (params.title) qs.set('title', params.title);
 
-  const res = await fetchWith429Retry(`/api/tmdb/seasons?${qs.toString()}`);
-  const data = await safeParseJsonResponse<
-    import('../types').SeasonEpisodesResponse & { error?: string }
-  >(res, 'Unable to load seasons and episodes.');
-  if (!res.ok) {
-    throw new Error(data.error || 'Unable to load seasons and episodes.');
+  const cacheKey = qs.toString();
+  const cached = seasonEpisodesCache.get(cacheKey);
+  if (cached) return cached;
+
+  const task = (async () => {
+    const res = await fetchWith429Retry(`/api/tmdb/seasons?${cacheKey}`);
+    const data = await safeParseJsonResponse<
+      import('../types').SeasonEpisodesResponse & { error?: string }
+    >(res, 'Unable to load seasons and episodes.');
+    if (!res.ok) {
+      throw new Error(data.error || 'Unable to load seasons and episodes.');
+    }
+    return data;
+  })().catch((err) => {
+    seasonEpisodesCache.delete(cacheKey);
+    throw err;
+  });
+
+  if (seasonEpisodesCache.size > 100) {
+    const firstKey = seasonEpisodesCache.keys().next().value;
+    if (firstKey) seasonEpisodesCache.delete(firstKey);
   }
-  return data;
+  seasonEpisodesCache.set(cacheKey, task);
+  return task;
 }
 
 /**

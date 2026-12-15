@@ -253,6 +253,10 @@ export interface StreamProbeResult {
   sessionId?: string;
   streamUrl?: string;
   subtitleUrl?: string;
+  inlinePlaylist?: string;
+  inlineSubtitleVtt?: string;
+  directBrowser?: boolean;
+  disableSessionHeartbeat?: boolean;
   format?: string;
   rangeSupported?: boolean;
   transcoded?: boolean;
