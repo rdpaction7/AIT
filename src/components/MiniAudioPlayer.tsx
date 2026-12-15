@@ -30,6 +30,14 @@ interface MiniAudioPlayerProps {
 
 const DEFAULT_PAUSE_TIMEOUT_MS = 30 * 60 * 1000;
 
+const DEFAULT_PLAYBACK_WORKER = (
+  (typeof window !== 'undefined' &&
+    ((window as unknown as { LUFFI_PLAYBACK_WORKER_URL?: string }).LUFFI_PLAYBACK_WORKER_URL || '')) ||
+  import.meta.env.VITE_PLAYBACK_WORKER_URL ||
+  import.meta.env.VITE_CF_M3U8_WORKER_URL ||
+  'https://orange-pond-d48f.tanishqlalwani202.workers.dev'
+).replace(/\/+$/, '');
+
 export const MiniAudioPlayer: React.FC<MiniAudioPlayerProps> = ({
   queue,
   currentIndex,
@@ -58,6 +66,7 @@ export const MiniAudioPlayer: React.FC<MiniAudioPlayerProps> = ({
   const resumeAtRef = useRef<number>(0);
 
   const sessionIdRef = useRef<string>('');
+  const activePlaybackBaseRef = useRef<string>('');
   const pausedAtRef = useRef<number | null>(null);
   const pauseTimeoutMsRef = useRef<number>(DEFAULT_PAUSE_TIMEOUT_MS);
   const sessionExpiredRef = useRef<boolean>(false);
@@ -84,16 +93,19 @@ export const MiniAudioPlayer: React.FC<MiniAudioPlayerProps> = ({
     if (sessionIdRef.current === sidToRevoke) {
       sessionIdRef.current = '';
     }
+    const targetRevokeUrl = activePlaybackBaseRef.current
+      ? `${activePlaybackBaseRef.current}/api/player/revoke`
+      : '/api/player/revoke';
     if (useBeacon && typeof navigator !== 'undefined' && navigator.sendBeacon) {
       try {
         navigator.sendBeacon(
-          '/api/player/revoke',
+          targetRevokeUrl,
           new Blob([JSON.stringify({ sid: sidToRevoke })], { type: 'text/plain' })
         );
         return;
       } catch {}
     }
-    void fetch('/api/player/revoke', {
+    void fetch(targetRevokeUrl, {
       method: 'POST',
       credentials: 'include',
       keepalive: true,
@@ -161,7 +173,10 @@ export const MiniAudioPlayer: React.FC<MiniAudioPlayerProps> = ({
         const sid = sessionIdRef.current;
         if (!sid || sessionExpiredRef.current) return;
         try {
-          const r = await fetch('/api/player/heartbeat', {
+          const targetHeartbeatUrl = activePlaybackBaseRef.current
+            ? `${activePlaybackBaseRef.current}/api/player/heartbeat`
+            : '/api/player/heartbeat';
+          const r = await fetch(targetHeartbeatUrl, {
             method: 'POST',
             credentials: 'include',
             headers: { 'Content-Type': 'application/json' },
@@ -250,22 +265,74 @@ export const MiniAudioPlayer: React.FC<MiniAudioPlayerProps> = ({
           Authorization: `Bearer ${token}`,
         };
 
-        const sessionRes = await fetch('/api/player/session', {
-          method: 'POST',
-          credentials: 'include',
-          headers,
-          body: JSON.stringify({
-            mediaId: track.id,
-            category: track.category,
-            title: track.title,
-            imdbId: track.imdbId ?? null,
-            tmdbId: track.tmdbId ?? null,
-            tmdbMediaType: track.tmdbMediaType || '',
-            streamRef: track.streamRef || undefined,
-            forceRefresh: forceRefreshRef.current,
-          }),
-        });
+        let sessionRes: Response;
+        let usedWorkerBase = '';
+        try {
+          sessionRes = await fetch('/api/player/session', {
+            method: 'POST',
+            credentials: 'include',
+            headers,
+            body: JSON.stringify({
+              mediaId: track.id,
+              category: track.category,
+              title: track.title,
+              imdbId: track.imdbId ?? null,
+              tmdbId: track.tmdbId ?? null,
+              tmdbMediaType: track.tmdbMediaType || '',
+              streamRef: track.streamRef || undefined,
+              forceRefresh: forceRefreshRef.current,
+            }),
+          });
+        } catch (netErr) {
+          if (!cancelled && DEFAULT_PLAYBACK_WORKER) {
+            try {
+              usedWorkerBase = DEFAULT_PLAYBACK_WORKER;
+              sessionRes = await fetch(`${DEFAULT_PLAYBACK_WORKER}/api/player/session`, {
+                method: 'POST',
+                headers,
+                body: JSON.stringify({
+                  mediaId: track.id,
+                  category: track.category,
+                  title: track.title,
+                  imdbId: track.imdbId ?? null,
+                  tmdbId: track.tmdbId ?? null,
+                  tmdbMediaType: track.tmdbMediaType || '',
+                  streamRef: track.streamRef || undefined,
+                  forceRefresh: forceRefreshRef.current,
+                }),
+              });
+            } catch {
+              throw netErr;
+            }
+          } else {
+            throw netErr;
+          }
+        }
         forceRefreshRef.current = false;
+
+        if (cancelled) return;
+
+        // Handle 405 Method Not Allowed (static asset host)
+        if (sessionRes.status === 405 && DEFAULT_PLAYBACK_WORKER) {
+          try {
+            usedWorkerBase = DEFAULT_PLAYBACK_WORKER;
+            sessionRes = await fetch(`${DEFAULT_PLAYBACK_WORKER}/api/player/session`, {
+              method: 'POST',
+              headers,
+              body: JSON.stringify({
+                mediaId: track.id,
+                category: track.category,
+                title: track.title,
+                imdbId: track.imdbId ?? null,
+                tmdbId: track.tmdbId ?? null,
+                tmdbMediaType: track.tmdbMediaType || '',
+                streamRef: track.streamRef || undefined,
+              }),
+            });
+          } catch {}
+        }
+
+        if (cancelled) return;
 
         const sessionData = (await sessionRes.json().catch(() => null)) as {
           status?: string;
@@ -299,9 +366,13 @@ export const MiniAudioPlayer: React.FC<MiniAudioPlayerProps> = ({
         }
 
         sessionIdRef.current = sessionData.sessionId || '';
+        activePlaybackBaseRef.current = usedWorkerBase;
         pauseTimeoutMsRef.current =
           (sessionData.pauseTimeoutSeconds || 1800) * 1000;
         resolvedUrl = sessionData.streamUrl;
+        if (usedWorkerBase && resolvedUrl && resolvedUrl.startsWith('/')) {
+          resolvedUrl = `${usedWorkerBase}${resolvedUrl}`;
+        }
       }
 
       if (cancelled || !resolvedUrl) return;

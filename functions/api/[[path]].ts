@@ -310,26 +310,37 @@ function formatCookie(
   return parts.join('; ');
 }
 
+function isAllowedPlaybackOrigin(origin: string, reqHost: string): boolean {
+  if (!origin) return true;
+  try {
+    const host = new URL(origin).hostname.toLowerCase();
+    return (
+      host === reqHost ||
+      host === 'luffi.tech' ||
+      host.endsWith('.luffi.tech') ||
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host.endsWith('.pages.dev') ||
+      host.endsWith('.workers.dev') ||
+      host.endsWith('.run.app')
+    );
+  } catch {
+    return false;
+  }
+}
+
 function isAllowedSameOriginPost(request: Request): boolean {
-  const secFetchSite = (request.headers.get('sec-fetch-site') || '').toLowerCase();
-  if (secFetchSite === 'cross-site') return false;
   const reqHost = new URL(request.url).host.toLowerCase();
   const origin = (request.headers.get('origin') || '').trim();
-  if (origin) {
-    try {
-      return new URL(origin).host.toLowerCase() === reqHost;
-    } catch {
-      return false;
-    }
+  if (origin && isAllowedPlaybackOrigin(origin, reqHost)) {
+    return true;
   }
   const referer = (request.headers.get('referer') || '').trim();
-  if (referer) {
-    try {
-      return new URL(referer).host.toLowerCase() === reqHost;
-    } catch {
-      return false;
-    }
+  if (referer && isAllowedPlaybackOrigin(referer, reqHost)) {
+    return true;
   }
+  const secFetchSite = (request.headers.get('sec-fetch-site') || '').toLowerCase();
+  if (secFetchSite === 'cross-site') return false;
   return true;
 }
 
@@ -342,8 +353,11 @@ function isBlockedExtractionRequest(
 ): boolean {
   const ua = (request.headers.get('user-agent') || '').trim();
   if (!ua || BLOCKED_DOWNLOADER_UA_RE.test(ua)) return true;
+  const origin = (request.headers.get('origin') || request.headers.get('referer') || '').trim();
+  const reqHost = new URL(request.url).hostname.toLowerCase();
+  const isAllowedCaller = isAllowedPlaybackOrigin(origin, reqHost);
   const secFetchSite = (request.headers.get('sec-fetch-site') || '').toLowerCase();
-  if (secFetchSite === 'cross-site') return true;
+  if (secFetchSite === 'cross-site' && !isAllowedCaller) return true;
   const secFetchDest = (request.headers.get('sec-fetch-dest') || '').toLowerCase();
   if (secFetchDest === 'document') return true;
   const secFetchMode = (request.headers.get('sec-fetch-mode') || '').toLowerCase();
@@ -359,7 +373,8 @@ function applyStreamSecurityHeaders(headers: Headers): void {
   headers.set('X-Robots-Tag', 'noindex, noarchive, nosnippet');
   headers.set('Cache-Control', 'no-store, no-cache, must-revalidate, private');
   headers.set('Pragma', 'no-cache');
-  headers.set('Cross-Origin-Resource-Policy', 'same-origin');
+  headers.set('Cross-Origin-Resource-Policy', 'cross-origin');
+  headers.set('Access-Control-Allow-Origin', '*');
 }
 
 function isBlockedHost(hostname: string): boolean {
@@ -1446,7 +1461,32 @@ const DEFAULT_PREMIUM_TIERS: PremiumTier[] = [
   },
 ];
 
-export async function onRequest(context: PagesContext): Promise<Response> {
+function applyCors(request: Request, response: Response): Response {
+  const origin = (request.headers.get('origin') || '').trim();
+  const reqHost = new URL(request.url).hostname.toLowerCase();
+  let allowedOrigin = '*';
+  if (origin && isAllowedPlaybackOrigin(origin, reqHost)) {
+    allowedOrigin = origin;
+  }
+  const headers = new Headers(response.headers);
+  headers.set('Access-Control-Allow-Origin', allowedOrigin);
+  headers.set('Access-Control-Allow-Methods', 'GET, POST, OPTIONS, HEAD');
+  headers.set(
+    'Access-Control-Allow-Headers',
+    'Content-Type, Authorization, Range, x-luffi-device-id, x-luffi-edge-token'
+  );
+  if (allowedOrigin !== '*') {
+    headers.set('Access-Control-Allow-Credentials', 'true');
+    headers.set('Vary', 'Origin');
+  }
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
+async function handleApiRequestInner(context: PagesContext): Promise<Response> {
   const { request, env } = context;
   const reqUrl = new URL(request.url);
   const path = reqUrl.pathname;
@@ -3029,4 +3069,9 @@ export async function onRequest(context: PagesContext): Promise<Response> {
   }
 
   return jsonResponse({ error: 'Not found.' }, 404);
+}
+
+export async function onRequest(context: PagesContext): Promise<Response> {
+  const res = await handleApiRequestInner(context);
+  return applyCors(context.request, res);
 }

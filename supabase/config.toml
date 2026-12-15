@@ -8,3 +8,6 @@ verify_jwt = false
 
 [functions.rapid-endpoint]
 verify_jwt = false
+
+[functions.generate-keys]
+verify_jwt = false

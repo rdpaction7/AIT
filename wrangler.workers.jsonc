@@ -1,7 +1,7 @@
 {
-  "name": "luffi",
+  "name": "ait",
   "compatibility_date": "2026-12-01",
-  "main": "dist/_worker.js",
+  "main": ".cloudflare/edge-worker.mjs",
   "assets": {
     "directory": "./dist",
     "binding": "ASSETS",

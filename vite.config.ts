@@ -47,15 +47,23 @@ export default defineConfig(() => {
           // so Cloudflare Pages (including dist-only deploys) routes /api/* and /proxy_m3u8 cleanly.
           const edgeWorkerEntry = path.resolve(__dirname, 'workers/edge-worker.ts');
           if (fs.existsSync(distDir) && fs.existsSync(edgeWorkerEntry)) {
+            const workerDist = path.resolve(distDir, '_worker.js');
             await esbuild({
               entryPoints: [edgeWorkerEntry],
-              outfile: path.resolve(distDir, '_worker.js'),
+              outfile: workerDist,
               bundle: true,
               format: 'esm',
               platform: 'browser',
               target: 'es2022',
               logLevel: 'silent',
             });
+
+            // Also keep standalone worker scripts synced for direct Cloudflare Workers deployments
+            const workersDir = path.resolve(__dirname, 'workers');
+            if (fs.existsSync(workersDir)) {
+              fs.copyFileSync(workerDist, path.resolve(workersDir, 'anime-m3u8-worker.js'));
+              fs.copyFileSync(workerDist, path.resolve(workersDir, 'playback-worker.js'));
+            }
 
             fs.writeFileSync(
               path.resolve(distDir, '_routes.json'),

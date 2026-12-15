@@ -1,0 +1,11 @@
+{
+  "name": "ait",
+  "compatibility_date": "2026-12-01",
+  "main": ".cloudflare/edge-worker.mjs",
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*", "/proxy_m3u8"]
+  }
+}

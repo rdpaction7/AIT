@@ -58,6 +58,14 @@ interface MediaPlayerViewProps {
 }
 
 const SPEED_VALUES = [0.5, 0.75, 1, 1.25, 1.5, 2];
+
+const DEFAULT_PLAYBACK_WORKER = (
+  (typeof window !== 'undefined' &&
+    ((window as unknown as { LUFFI_PLAYBACK_WORKER_URL?: string }).LUFFI_PLAYBACK_WORKER_URL || '')) ||
+  import.meta.env.VITE_PLAYBACK_WORKER_URL ||
+  import.meta.env.VITE_CF_M3U8_WORKER_URL ||
+  'https://orange-pond-d48f.tanishqlalwani202.workers.dev'
+).replace(/\/+$/, '');
 const DEFAULT_PAUSE_TIMEOUT_MS = 30 * 60 * 1000;
 
 function parseTmdbEpisodeId(epId?: string): { season: number; episode: number } | null {
@@ -153,6 +161,7 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
 
   // Playback security, 30m pause expiry & recovery state
   const sessionIdRef = useRef<string>('');
+  const activePlaybackBaseRef = useRef<string>('');
   const pausedAtRef = useRef<number | null>(null);
   const pauseTimeoutMsRef = useRef<number>(DEFAULT_PAUSE_TIMEOUT_MS);
   const sessionExpiredRef = useRef<boolean>(false);
@@ -192,16 +201,19 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
     if (sessionIdRef.current === sidToRevoke) {
       sessionIdRef.current = '';
     }
+    const targetRevokeUrl = activePlaybackBaseRef.current
+      ? `${activePlaybackBaseRef.current}/api/player/revoke`
+      : '/api/player/revoke';
     if (useBeacon && typeof navigator !== 'undefined' && navigator.sendBeacon) {
       try {
         navigator.sendBeacon(
-          '/api/player/revoke',
+          targetRevokeUrl,
           new Blob([JSON.stringify({ sid: sidToRevoke })], { type: 'text/plain' })
         );
         return;
       } catch {}
     }
-    void fetch('/api/player/revoke', {
+    void fetch(targetRevokeUrl, {
       method: 'POST',
       credentials: 'include',
       keepalive: true,
@@ -467,7 +479,10 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
               if (t) headers.Authorization = `Bearer ${t}`;
             } catch {}
           }
-          const res = await fetch('/api/player/heartbeat', {
+          const targetHeartbeatUrl = activePlaybackBaseRef.current
+            ? `${activePlaybackBaseRef.current}/api/player/heartbeat`
+            : '/api/player/heartbeat';
+          const res = await fetch(targetHeartbeatUrl, {
             method: 'POST',
             credentials: 'include',
             headers,
@@ -625,6 +640,7 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
       forceRefreshOnProbeRef.current = false;
 
       let res: Response;
+      let usedWorkerBase = '';
       try {
         res = await fetch('/api/player/session', {
           method: 'POST',
@@ -633,11 +649,42 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
           body: JSON.stringify(payload),
         });
       } catch (networkErr) {
-        if (attempt < 2 && !cancelled) {
-          await new Promise((r) => setTimeout(r, 800 * (attempt + 1)));
-          return requestSession(attempt + 1);
+        if (!cancelled && DEFAULT_PLAYBACK_WORKER) {
+          try {
+            usedWorkerBase = DEFAULT_PLAYBACK_WORKER;
+            res = await fetch(`${DEFAULT_PLAYBACK_WORKER}/api/player/session`, {
+              method: 'POST',
+              headers,
+              body: JSON.stringify(payload),
+            });
+          } catch {
+            if (attempt < 2 && !cancelled) {
+              await new Promise((r) => setTimeout(r, 800 * (attempt + 1)));
+              return requestSession(attempt + 1);
+            }
+            throw networkErr;
+          }
+        } else {
+          if (attempt < 2 && !cancelled) {
+            await new Promise((r) => setTimeout(r, 800 * (attempt + 1)));
+            return requestSession(attempt + 1);
+          }
+          throw networkErr;
         }
-        throw networkErr;
+      }
+
+      if (cancelled) return;
+
+      // Handle 405 Method Not Allowed (static asset host like Cloudflare Pages)
+      if (res.status === 405 && DEFAULT_PLAYBACK_WORKER) {
+        try {
+          usedWorkerBase = DEFAULT_PLAYBACK_WORKER;
+          res = await fetch(`${DEFAULT_PLAYBACK_WORKER}/api/player/session`, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify(payload),
+          });
+        } catch {}
       }
 
       if (cancelled) return;
@@ -698,6 +745,15 @@ export const MediaPlayerView: React.FC<MediaPlayerViewProps> = ({
       }
 
       sessionIdRef.current = data.sessionId || '';
+      activePlaybackBaseRef.current = usedWorkerBase;
+      if (usedWorkerBase) {
+        if (data.streamUrl && data.streamUrl.startsWith('/')) {
+          data.streamUrl = `${usedWorkerBase}${data.streamUrl}`;
+        }
+        if (data.subtitleUrl && data.subtitleUrl.startsWith('/')) {
+          data.subtitleUrl = `${usedWorkerBase}${data.subtitleUrl}`;
+        }
+      }
       pauseTimeoutMsRef.current = (data.pauseTimeoutSeconds || 1800) * 1000;
       pausedAtRef.current = null;
       if (data.language && !userExplicitLanguageRef.current && data.language !== selectedLanguage) {
