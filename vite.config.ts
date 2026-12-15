@@ -1,5 +1,6 @@
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
+import {build as esbuild} from 'esbuild';
 import fs from 'fs';
 import path from 'path';
 import {defineConfig} from 'vite';
@@ -15,7 +16,7 @@ export default defineConfig(() => {
       {
         name: 'copy-unbundled-src-assets',
         apply: 'build',
-        closeBundle(error?: Error): void {
+        async closeBundle(error?: Error): Promise<void> {
           if (error) {
             return;
           }
@@ -40,6 +41,35 @@ export default defineConfig(() => {
             fs.mkdirSync(termsDir, {recursive: true});
             fs.writeFileSync(path.resolve(termsDir, 'index.html'), indexHtml, 'utf8');
             fs.writeFileSync(path.resolve(distDir, 'terms.html'), indexHtml, 'utf8');
+          }
+
+          // Bundle unified Cloudflare Edge Worker directly into dist/_worker.js + dist/_routes.json
+          // so Cloudflare Pages (including dist-only deploys) routes /api/* and /proxy_m3u8 cleanly.
+          const edgeWorkerEntry = path.resolve(__dirname, 'workers/edge-worker.ts');
+          if (fs.existsSync(distDir) && fs.existsSync(edgeWorkerEntry)) {
+            await esbuild({
+              entryPoints: [edgeWorkerEntry],
+              outfile: path.resolve(distDir, '_worker.js'),
+              bundle: true,
+              format: 'esm',
+              platform: 'browser',
+              target: 'es2022',
+              logLevel: 'silent',
+            });
+
+            fs.writeFileSync(
+              path.resolve(distDir, '_routes.json'),
+              JSON.stringify(
+                {
+                  version: 1,
+                  include: ['/api/*', '/proxy_m3u8'],
+                  exclude: [],
+                },
+                null,
+                2
+              ),
+              'utf8'
+            );
           }
         },
       },

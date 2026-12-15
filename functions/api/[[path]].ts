@@ -1471,6 +1471,19 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     }
   }
 
+  // Handle OPTIONS preflight cleanly without 404/405
+  if (method === 'OPTIONS') {
+    return new Response(null, {
+      status: 204,
+      headers: {
+        Allow: 'GET, POST, OPTIONS',
+        'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+        'Access-Control-Allow-Headers':
+          'Content-Type, Authorization, Range, x-luffi-device-id, x-luffi-edge-token',
+      },
+    });
+  }
+
   // 1. Health endpoint
   if (path === '/api/health' && method === 'GET') {
     return jsonResponse({
